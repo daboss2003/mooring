@@ -138,6 +138,11 @@ type ResignCounts struct {
 // keys are left, and versions that verify under neither stay as they are. It never runs a statement
 // while rows are open, writes a tag only if the row is unchanged since it was read, and can be stopped
 // and run again at any point.
+//
+// Intentional: every version that verifies under the previous key is signed again, including one written
+// by whoever else held that key. Owner decision (2026-12-21, "re-sign what verifies"): a key change is
+// routine, and history and rollbacks must survive it. After a leak the docs say to deploy each app and not
+// to roll back to a version made before the change.
 func (s *Store) ResignFrom(ctx context.Context, prevEncKey []byte) (ResignCounts, error) {
 	var n ResignCounts
 	// encryption_key_previous decodes to a 32-byte key (config refuses any other length): another

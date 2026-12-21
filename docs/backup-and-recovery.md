@@ -518,7 +518,9 @@ At every start with `encryption_key_previous` set, before anything else uses the
   `h:` value. A search does not match events stored before the change.
 - If the old key leaked, also change the secrets Mooring stores (app environment values, git
   credentials, webhook secrets, alert channel settings, the GitHub connection), then deploy each
-  app. A key change does not change them.
+  app. A key change does not change them. A stored `mooring.yaml` version written with the leaked
+  key verifies under it and is signed again too: do not roll back to a version made before the
+  change.
 
 ### Go back to the old key
 
