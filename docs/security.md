@@ -183,7 +183,7 @@ Sign-ins, lockouts, allowlist and role denials, config reloads, deploys, secret 
 | Reload keeps the running config | `systemctl reload mooring` runs `mooring config check` first. A refused file fails the reload and the service keeps the config it has. |
 | Messages carry no values | Validation errors name the key and what is expected. They never print a value read from the file. |
 | Not written by the dashboard | No dashboard route reads or writes the file. It is read at start and on reload (SIGHUP). |
-| Key must match the database | A value sealed with the master key is stored in the database. When the configured key cannot open it, `mooring serve` exits with status 78. `mooring verify-key` runs the same check. |
+| Key must match the database | A value sealed with the master key is stored in the database. When neither `encryption_key` nor `encryption_key_previous` opens it, `mooring serve` exits with status 78. `mooring verify-key` runs the same check. Only `serve` writes it: on a new database, and when a key change completes. |
 
 A missing file exits with status 1 and the unit retries every 2s.
 
@@ -212,7 +212,7 @@ Rendered config files, secret files and certificate copies inside an app's run d
 
 A container can create links, FIFOs and device nodes in the folders it mounts from the run dir. Mooring never writes, creates or removes anything in the run dir through a symbolic link: it opens each folder on the path without following links, and writes a file by creating a new one next to it and renaming it into place. A link, FIFO or device in the way fails that app's deploy with a message naming the path. Other apps are not affected. Docker itself follows links in a bind source each time it starts a container; [the start check](#the-start-check) covers that.
 
-Key rotation: put the old key in `encryption_key_previous` and the new key in `encryption_key`. A value that does not open with the current key is tried with the previous one. New writes use the current key. Existing values are not re-encrypted in bulk.
+Key rotation: put the new key in `encryption_key` and the old key in `encryption_key_previous`, then restart. A value that does not open with the current key is tried with the previous one, and new writes use the current key. At each start with `encryption_key_previous` set, Mooring encrypts every stored value that opens only with the previous key again with the current key, signs again the stored `mooring.yaml` versions and the Caddy build record that verify only under the previous key, and then, in one transaction, stores the key check under the current key and records the change as done. Before the first of these steps it records the change as moving, by a fingerprint of each key (HMAC-SHA256 under the key), never the key. While a change is moving, the service starts only with its two keys, either way round; a start without `encryption_key_previous`, or with another pair, exits with status 78. A stored value or version that neither key opens is left as it is. A key change does not change the secrets themselves: if the old key leaked, change them and deploy each app. Backups and security-log archives made before the change need the old key. See [the master key and key rotation](./backup-and-recovery.md#the-master-key-and-key-rotation).
 
 Losing `encryption_key` makes every encrypted value and every backup unreadable. Keep a copy of `config.yaml` separate from the database backups. See [Backup and recovery](./backup-and-recovery.md).
 
@@ -542,7 +542,7 @@ Mooring collects app, edge, host and its own audit logs, redacts secrets, stores
 | Encrypted archives | Mooring-state backups (`.mbk`) and app volume snapshots are AES-256-GCM streams keyed with the master key. Tampering, reordering and truncation are detected on restore. |
 | File modes | The backup directory is `0700`, archives are `0600`. |
 | Off-server copies | Only encrypted archives are uploaded to S3. The key is not uploaded. |
-| Restore | `mooring restore` needs the same `encryption_key` and `--force`. Archive contents are treated as hostile on restore (path confinement, size checks). |
+| Restore | `mooring restore` needs the key the backup was made with, as `encryption_key` or `encryption_key_previous`, and `--force`. Archive contents are treated as hostile on restore (path confinement, size checks). |
 | Security-log archive | Segments uploaded to S3 are encrypted in the same format, with a seal object that records each segment's hash chain. |
 
 App volume backups are off by default (`backups.enabled`). See [Backup and recovery](./backup-and-recovery.md).

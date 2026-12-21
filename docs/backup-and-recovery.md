@@ -17,8 +17,9 @@ See also: [Alerts](./alerting.md) · [`config.yaml` reference](./host-file.md) �
 
 - Every backup is one encrypted `.mbk` file under `<data_dir>/backups/`, encrypted with
   `encryption_key` from `config.yaml` (AES-256-GCM).
-- A backup can only be restored with the `encryption_key` it was made with. Keep that key in a
-  place that is not the server and not the bucket.
+- A backup can only be restored with the key it was made with, as `encryption_key` or
+  `encryption_key_previous` ([the master key](#the-master-key-and-key-rotation)). Keep that key in
+  a place that is not the server and not the bucket.
 - `config.yaml` is not part of any backup.
 - A Mooring-state backup holds the whole of Mooring's state. One app cannot be restored from it
   separately.
@@ -61,7 +62,9 @@ Needs the `owner` role.
 5. Deploy each app. Mooring writes their files again and requests their certificates.
 
 - The file is decrypted and checked before anything is replaced. A wrong key or a damaged file
-  fails with `decrypt archive (wrong master key, or corrupt/tampered backup)`.
+  fails with `decrypt archive (wrong master key, or corrupt/tampered backup)`; with
+  `encryption_key_previous` set, `decrypt archive (made with neither encryption_key nor
+  encryption_key_previous, or corrupt/tampered backup)`.
 - Without `--force` the command checks the file, changes nothing and prints
   `this REPLACES the current database at <path>. Stop the service first, then re-run with --force`.
 - The database that was there is kept next to it as `mooring.db.pre-restore-<time>`.
@@ -410,30 +413,138 @@ Restoring replaces the contents of the volume.
 | `--force` | Required to restore. Without it the command names the volume and changes nothing. |
 | `--config <path>` | The config file. Default `/etc/mooring/config.yaml`. |
 
-The file is decrypted and checked in full before the volume is written. A wrong key or a damaged
-file changes nothing.
+The file is decrypted and checked in full before the volume is written, with `encryption_key` or,
+when that does not open it, `encryption_key_previous`. A wrong key or a damaged file changes
+nothing.
 
 ## The master key and key rotation
 
 `encryption_key` in `config.yaml` is the master key: 32 bytes, base64. `encryption_key_previous`
-is an optional second key of the same form.
+is an optional second key of the same form: the key used before a key change.
+`sudo mooring config check` refuses an `encryption_key_previous` that is not 32 bytes of base64.
 
 | What | Key used |
 |---|---|
 | Values Mooring stores encrypted (secrets, credentials) | Written with `encryption_key`. Read with `encryption_key`, then with `encryption_key_previous` when it is set. |
-| The key check at start | Passes when the stored check value opens with either key. It is then stored again under `encryption_key`. |
-| `.mbk` backups | Written and read with `encryption_key` only. |
-| Security-log archive objects | `mooring security-logs decrypt` tries `encryption_key`, then `encryption_key_previous`. |
+| Stored `mooring.yaml` versions | Each carries an HMAC keyed from `encryption_key`. A version whose HMAC does not verify under `encryption_key` is not used for a deploy or a rollback. |
+| The Caddy build record (`<data_dir>/bin/caddy.sums`) | An HMAC keyed from `encryption_key`. A record that verifies with `encryption_key_previous` is accepted. |
+| The key check | A known value sealed with the master key and stored in the database. `serve`, `verify-key`, `token` and `secret import` check it. Only `serve` writes it: on a new database, and when a key change completes. |
+| The key-change record | The settings row `key_change`: which change of `encryption_key` the database is in or last completed (`moving` or `done`). It names the two keys by a fingerprint (HMAC-SHA256 under the key), never by the key. Only `serve` writes it. |
+| `.mbk` backups | Written with `encryption_key`. `restore` and `restore-volume` try `encryption_key`, then `encryption_key_previous`. |
+| Security-log archive objects and seals | Written with `encryption_key`. `mooring security-logs verify` and `decrypt` try `encryption_key`, then `encryption_key_previous`. |
+| Hashed personal data in security logs (`h:…`) | Keyed from `encryption_key`. Not changed by a key change. |
 
-- When neither key opens the stored check value, Mooring does not start:
-  `KEY MISMATCH: the configured encryption_key does not match this DB`.
-- `sudo mooring verify-key` runs the key check and prints `verify-key: OK — key matches the DB`.
-- A backup made before a key change restores only with the key it was made with as
-  `encryption_key`. Take a new Mooring-state backup after changing the key.
-- `sudo mooring config check` refuses an `encryption_key_previous` that is not 32 bytes of base64.
-- Each stored `mooring.yaml` version carries an HMAC keyed from `encryption_key` only. After a
-  change of `encryption_key`, every stored version fails its integrity check: a rollback to it is
-  refused, and an app that has no compose file can't be started or restarted
-  (`its stored definition fails its integrity check …`). Deploy each app once to store its file
-  under the new key. See
-  [apps Mooring can't start or deploy again](./installation.md#apps-mooring-cant-start-or-deploy-again).
+### Change the key
+
+1. Print a new key:
+
+   ```bash
+   sudo mooring gen-key
+   ```
+
+2. Open `config.yaml` with `sudo mooring config edit`. Put the new key in `encryption_key` and the
+   old key in `encryption_key_previous`:
+
+   ```yaml
+   encryption_key: "<new key>"
+   encryption_key_previous: "<old key>"
+   ```
+
+3. Restart the service:
+
+   ```bash
+   sudo systemctl restart mooring
+   ```
+
+4. Read the start log:
+
+   ```bash
+   sudo journalctl -u mooring | grep 'key change'
+   ```
+
+   ```text
+   level=INFO msg="key change: the move to encryption_key is complete" values_rekeyed=42 values_unreadable=0 versions_resigned=12 versions_invalid=0
+   level=INFO msg="key change: encryption_key_previous is no longer needed by the database; remove it from config.yaml, and keep a copy offline while backups or security-log archives made with it are kept"
+   ```
+
+   `sudo mooring verify-key` then prints
+   `verify-key: OK — the key change is complete; encryption_key_previous is no longer needed.`
+5. Remove `encryption_key_previous` from `config.yaml` and restart the service.
+6. Keep a copy of the old key outside the server while backups or security-log archives made
+   before the change are kept. They can be read only with it.
+
+At every start with `encryption_key_previous` set, before anything else uses the database, Mooring:
+
+1. Records the change as `moving`, from `encryption_key_previous` to `encryption_key`.
+2. Encrypts again with `encryption_key` every stored value that opens only with
+   `encryption_key_previous`.
+3. Signs again with `encryption_key` every stored `mooring.yaml` version that verifies only under
+   `encryption_key_previous`. The version's content does not change.
+4. Writes the Caddy build record again with `encryption_key` when it verifies only under
+   `encryption_key_previous`. While the service runs as root, a record that exists fails this
+   step: `the Caddy build record can't be signed again while the service runs as root; start it as
+   its service user`.
+5. When steps 2 to 4 succeeded, stores the key check under `encryption_key` and records the change
+   as `done`, in one transaction.
+
+| Start log line | Meaning |
+|---|---|
+| `INFO key change: the move to encryption_key is complete` | Steps 1 to 5 succeeded. `values_rekeyed` and `versions_resigned` count what was moved at this start: `0` when nothing was left. |
+| `INFO key change: encryption_key_previous is no longer needed by the database; …` | The change is recorded as `done`. Remove `encryption_key_previous` from `config.yaml`. |
+| `WARN key change: stored values that open with neither encryption_key nor encryption_key_previous are left as they are` with `<table>=<count>` | Values neither key opens, counted by database table (`env_blobs`, `app_git`, `alert_channels`, …). The key change completes. |
+| `WARN key change: stored mooring.yaml versions that verify under neither encryption_key nor encryption_key_previous are left as they are, and stay refused` with `count` | A rollback to those versions stays refused. Deploy the app to store a new version. The key change completes. |
+| `ERROR key change: moving the data to encryption_key did not finish; …` with `err` | A step failed; `err` names it. The service starts and reads with both keys. The change stays `moving`, and the next start runs the steps again. |
+| `INFO edge: the Caddy build record was made with encryption_key_previous; wrote it again with encryption_key` | Step 4 rewrote the record. |
+
+- The steps run at every start while `encryption_key_previous` is set. A stop or a crash during
+  them loses nothing: the next start does the rest.
+- While the change is `moving`, the service starts only with its two keys:
+  `encryption_key` the new key and `encryption_key_previous` the old key, or the other way round.
+  Any other keys are refused (exit status `78`):
+
+  | `msg` | When |
+  |---|---|
+  | `a change of encryption_key has not finished; not starting` | `encryption_key_previous` is not set. |
+  | `encryption_key and encryption_key_previous are not the two keys of the unfinished key change; not starting` | `encryption_key_previous` is set, and the pair is not the change's. |
+
+  `detail` says which configured key is the old or the new key of the change. The `hint` is
+  `set encryption_key to the new key and encryption_key_previous to the old key, or the other way
+  round to go back to the old key, then: sudo systemctl restart mooring`.
+- Finish one key change before starting the next.
+- When neither key opens the key check, Mooring does not start:
+  `encryption_key does not match the database; not starting`
+  ([exit status 78](./troubleshooting.md#the-service-does-not-start)).
+- Hashed personal data in security logs: after a change the same value hashes to a different
+  `h:` value. A search does not match events stored before the change.
+- If the old key leaked, also change the secrets Mooring stores (app environment values, git
+  credentials, webhook secrets, alert channel settings, the GitHub connection), then deploy each
+  app. A key change does not change them.
+
+### Go back to the old key
+
+While a change is `moving`, swap the two keys: the old key in `encryption_key`, the new key in
+`encryption_key_previous`, then restart. The start records the change the other way round and
+moves every value back to the old key. When the start log says the move is complete, remove
+`encryption_key_previous`. Backups and security-log archives made while the new key was set are
+encrypted with it: keep a copy of the new key offline while you keep them.
+
+### Upgrading during a key change
+
+A version before the key-change record (v0.35.x and earlier) did not move stored values. Upgrading
+with `encryption_key_previous` set: keep it set until this version's start log says
+`key change: the move to encryption_key is complete`. Until then `sudo mooring verify-key` does not
+say the change is complete.
+
+### Backups and archives made with an old key
+
+- `restore` and `restore-volume` try `encryption_key`, then `encryption_key_previous`. With the
+  previous key they print `the backup was made with encryption_key_previous; decrypted with it`.
+- A Mooring-state backup holds the database as it was when the backup was taken. A backup taken
+  before the start log says `encryption_key_previous is no longer needed` can hold values under
+  the old key, including a backup taken after `encryption_key` was changed. After restoring one,
+  start the service with the old key as `encryption_key_previous`; the start moves the data to
+  `encryption_key`.
+- Take a new Mooring-state backup after the start log says `encryption_key_previous` is no longer
+  needed.
+- Security-log archive objects and seals made before the change need the old key as
+  `encryption_key_previous` to be read ([Read the archive](./security-logs.md#read-the-archive)).

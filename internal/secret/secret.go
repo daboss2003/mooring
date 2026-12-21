@@ -143,3 +143,31 @@ func (c *Cipher) Open(blob []byte) ([]byte, error) {
 	}
 	return nil, ErrDecrypt
 }
+
+// HasPrevious reports whether the cipher holds a previous key (encryption_key_previous).
+func (c *Cipher) HasPrevious() bool { return c.previous != nil }
+
+// Rekey returns blob sealed under the current key. A blob that opens under the current key comes back
+// as it is (changed=false); one that opens only under the previous key is sealed again under the
+// current key (changed=true); one that opens under neither is ErrDecrypt.
+func (c *Cipher) Rekey(blob []byte) (out []byte, changed bool, err error) {
+	if len(blob) < nonceLen+16 {
+		return nil, false, ErrDecrypt
+	}
+	nonce, ct := blob[:nonceLen], blob[nonceLen:]
+	if _, err := c.current.Open(nil, nonce, ct, nil); err == nil {
+		return blob, false, nil
+	}
+	if c.previous == nil {
+		return nil, false, ErrDecrypt
+	}
+	pt, err := c.previous.Open(nil, nonce, ct, nil)
+	if err != nil {
+		return nil, false, ErrDecrypt
+	}
+	out, err = c.Seal(pt)
+	if err != nil {
+		return nil, false, err
+	}
+	return out, true, nil
+}

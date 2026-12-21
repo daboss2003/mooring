@@ -65,7 +65,7 @@ A `duration` is a number and a unit, `s`, `m` or `h` (`90s`, `10m`, `1h30m`), or
 |---|---|---|---|---|---|
 | `bind_addr` | string | `127.0.0.1:9000` | A loopback IP address and a port. | Address the dashboard listens on. Reached through an SSH tunnel. | restart |
 | `encryption_key` | string | required | Base64 of 32 bytes (`mooring gen-key`). | Master key. Encrypts the secrets Mooring stores and its backups. | restart |
-| `encryption_key_previous` | string | none | Base64 of 32 bytes. | The master key used before. Data encrypted with it can still be read. | restart |
+| `encryption_key_previous` | string | none | Base64 of 32 bytes. | The master key used before a key change. Data encrypted with it can still be read, and each start moves that data to `encryption_key`. Remove it when the start log says it is no longer needed. See [the master key and key rotation](./backup-and-recovery.md#the-master-key-and-key-rotation). | restart |
 | `ip_allowlist` | list of strings | required | IP addresses and CIDRs, at least one. No entry ending in `/0` with a dashboard hostname. | Addresses that may reach the dashboard. Others get a 404. | reload |
 | `trust_proxy` | bool | `false` | `true` needs `trusted_proxies`. | The dashboard takes the client address from `X-Forwarded-For` when the peer is in `trusted_proxies`. See [Proxy keys](#proxy-keys). | reload |
 | `trusted_proxies` | list of strings | none | IP addresses and CIDRs, `/24` or narrower (IPv6: `/120`). None may overlap `ip_allowlist`. Refused with `trust_proxy: false`. | The proxy in front of the dashboard with `edge.mode: external`. | reload |

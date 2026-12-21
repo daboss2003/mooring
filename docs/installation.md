@@ -895,7 +895,7 @@ The reasons an app has no usable compose file:
 
 | Reason | Fix |
 |---|---|
-| `its stored definition fails its integrity check (after a change of the master key, encryption_key, every stored definition does)` | Deploy the app. See [the master key and key rotation](./backup-and-recovery.md#the-master-key-and-key-rotation). |
+| `its stored definition fails its integrity check (it is not signed with encryption_key)` | After a change of `encryption_key`, set `encryption_key_previous` to the old key and restart: the start signs the stored definitions again. Otherwise deploy the app. See [the master key and key rotation](./backup-and-recovery.md#the-master-key-and-key-rotation). |
 | `its stored definition can't be read by this version of Mooring` | Deploy the app. |
 | `there is no stored definition of its deployed version` | Deploy the app. |
 | `something in its app directory (a link, or a file where a directory goes, that a container may have left) is in the way of one of its mounts` | Remove it from `/var/lib/mooring-apps/<slug>/`, then deploy. A deploy names the path. |

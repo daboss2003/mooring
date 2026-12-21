@@ -10,9 +10,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/daboss2003/mooring/internal/config"
 	"github.com/daboss2003/mooring/internal/crypto"
+	"github.com/daboss2003/mooring/internal/secret"
 	"github.com/daboss2003/mooring/internal/store"
 	"golang.org/x/term"
 )
@@ -151,7 +153,11 @@ func cmdVerifyKey(args []string) error {
 	if err != nil {
 		return err
 	}
-	cipher, err := openCipher(cfg)
+	cur, prev, err := configKeys(cfg)
+	if err != nil {
+		return err
+	}
+	cipher, err := secret.NewCipher(cur, prev)
 	if err != nil {
 		return err
 	}
@@ -161,15 +167,43 @@ func cmdVerifyKey(args []string) error {
 	}
 	defer db.Close()
 
-	res, err := verifyOrInitSentinel(cipher, db)
+	// verify-key reads the key check and the key-change record and writes neither (only serve does).
+	// It exits 0 exactly when serve would start with these keys.
+	res, err := checkSentinel(cipher, db)
+	if err != nil {
+		if errors.Is(err, errKeyMismatch) {
+			return fmt.Errorf("%w. %s", err, verifyKeyMismatchHint(prev != nil))
+		}
+		return err
+	}
+	rec, err := readKeyChange(db)
 	if err != nil {
 		return err
 	}
-	switch res {
-	case sentinelInitialized:
-		fmt.Println("verify-key: initialized key-check sentinel for this DB")
+	const unfinished = "the key change has not finished: start the service with encryption_key set to the new key and encryption_key_previous to the old key"
+	switch {
+	case rec != nil && rec.State == keyChangeMoving && keyChangePair(rec, cur, prev):
+		fmt.Println("verify-key: " + unfinished + " (the configured keys are the change's two keys).")
+	case rec != nil && rec.State == keyChangeMoving:
+		return fmt.Errorf("%w: %s; the configured keys are not the change's two keys: %s",
+			errKeyChangeUnfinished, strings.TrimPrefix(unfinished, "the key change has not finished: "), keyChangeSides(rec, cur, prev))
+	case res == sentinelAbsent:
+		fmt.Println("verify-key: this database has no key check yet; the service stores one at its next start")
+	case prev != nil && res == sentinelOK && rec != nil && rec.State == keyChangeDone && rec.To == keyFingerprint(cur) && rec.From == keyFingerprint(prev):
+		fmt.Println("verify-key: OK — the key change is complete; encryption_key_previous is no longer needed.")
+		fmt.Println("Remove it from config.yaml, and keep a copy offline while backups or security-log archives made with it are kept.")
+	case prev != nil:
+		fmt.Println("verify-key: the key change is not recorded as finished: start the service once with encryption_key_previous set; the start log says when it is complete.")
 	default:
 		fmt.Println("verify-key: OK — key matches the DB")
 	}
 	return nil
+}
+
+// verifyKeyMismatchHint is what verify-key adds to a key mismatch.
+func verifyKeyMismatchHint(hasPrevious bool) string {
+	if hasPrevious {
+		return "encryption_key_previous does not match it either"
+	}
+	return "If you changed encryption_key, set encryption_key_previous to the old key and start the service: it moves the data to the new key"
 }

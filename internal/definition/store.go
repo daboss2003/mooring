@@ -34,13 +34,20 @@ type Store struct {
 
 // NewStore derives two domain-separated HMAC keys from the encryption key, one per tag form.
 func NewStore(db *store.DB, encKey []byte) *Store {
+	key, meantKey := tagKeys(encKey)
+	return &Store{db: db, key: key, meantKey: meantKey}
+}
+
+// tagKeys derives the key of each tag form from an encryption key: key for rowMAC, meantKey for
+// rowMACMeant. NewStore and ResignFrom both derive through it.
+func tagKeys(encKey []byte) (key, meantKey []byte) {
 	derive := func(label string) []byte {
 		h := sha256.New()
 		h.Write([]byte(label + "\x00"))
 		h.Write(encKey)
 		return h.Sum(nil)
 	}
-	return &Store{db: db, key: derive("mooring/definition-hmac/v1"), meantKey: derive("mooring/definition-hmac/v2")}
+	return derive("mooring/definition-hmac/v1"), derive("mooring/definition-hmac/v2")
 }
 
 func mac(key, b []byte) []byte {
@@ -116,6 +123,154 @@ func (s *Store) verifyRow(canon, tag []byte, commit string) (legacy, ok bool) {
 		return true, true
 	}
 	return false, false
+}
+
+// ResignCounts is what ResignFrom did with the stored versions.
+type ResignCounts struct {
+	Resigned int // verified under the keys derived from the previous encryption key; signed again
+	Current  int // already verify under this store's keys
+	Invalid  int // verify under neither: left as they are, and reads keep refusing them
+}
+
+// ResignFrom signs again, under this store's keys, every stored version whose tag verifies under the
+// keys derived from prevEncKey (encryption_key_previous, decoded), keeping the form it has: a version
+// written before redirect_http took effect stays in that form. Versions that verify under this store's
+// keys are left, and versions that verify under neither stay as they are. It never runs a statement
+// while rows are open, writes a tag only if the row is unchanged since it was read, and can be stopped
+// and run again at any point.
+func (s *Store) ResignFrom(ctx context.Context, prevEncKey []byte) (ResignCounts, error) {
+	var n ResignCounts
+	// encryption_key_previous decodes to a 32-byte key (config refuses any other length): another
+	// length is not a key these versions were signed under.
+	if len(prevEncKey) != 32 {
+		return n, fmt.Errorf("definition: the previous encryption key is %d bytes, want 32", len(prevEncKey))
+	}
+	key, meantKey := tagKeys(prevEncKey)
+	prev := &Store{key: key, meantKey: meantKey}
+	ids, err := s.versionIDs(ctx)
+	if err != nil {
+		return n, fmt.Errorf("definition: listing stored versions: %w", err)
+	}
+	for len(ids) > 0 {
+		if err := ctx.Err(); err != nil {
+			return n, fmt.Errorf("definition: signing stored versions again: %w", err)
+		}
+		batch := ids[:min(resignBatchSize, len(ids))]
+		ids = ids[len(batch):]
+		got, err := s.resignVersions(ctx, prev, batch)
+		if err != nil {
+			// A stop during a batch fails one of its statements or its commit: report the stop.
+			if cerr := ctx.Err(); cerr != nil {
+				err = cerr
+			}
+			return n, fmt.Errorf("definition: signing stored versions again: %w", err)
+		}
+		n.Resigned += got.Resigned
+		n.Current += got.Current
+		n.Invalid += got.Invalid
+	}
+	return n, nil
+}
+
+// resignBatchSize is how many versions one ResignFrom transaction handles: while it holds the one
+// connection every other statement waits, and a stop undoes at most this many.
+var resignBatchSize = 64
+
+// Test hooks, nil outside tests. resignReadHook runs in a batch's transaction between the read of a
+// version that verified under the previous keys and the write of its new tag; resignRowHook runs
+// after each version is handled.
+var (
+	resignReadHook func(tx *sql.Tx, id int64)
+	resignRowHook  func(id int64)
+)
+
+// versionIDs lists the id of every stored version, oldest first, and closes its rows before returning.
+func (s *Store) versionIDs(ctx context.Context) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM definition_versions ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// resignVersions handles ids in one transaction, so an error or a stop leaves the whole batch as it was.
+func (s *Store) resignVersions(ctx context.Context, prev *Store, ids []int64) (ResignCounts, error) {
+	var n ResignCounts
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ResignCounts{}, err
+	}
+	defer func() { _ = tx.Rollback() }() // after Commit it does nothing
+	for _, id := range ids {
+		if err := s.resignVersion(ctx, tx, prev, id, &n); err != nil {
+			return ResignCounts{}, err
+		}
+		if resignRowHook != nil {
+			resignRowHook(id)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return ResignCounts{}, err
+	}
+	return n, nil
+}
+
+// resignVersion counts one version and, if it verifies only under prev, writes its tag under s's key
+// of the same form. A version deleted since the ids were listed, or changed between this read and the
+// write, is not counted: the next run handles what it holds then.
+func (s *Store) resignVersion(ctx context.Context, tx *sql.Tx, prev *Store, id int64, n *ResignCounts) error {
+	var yamlText, commit string
+	var tag []byte
+	err := tx.QueryRowContext(ctx, `SELECT yaml, hmac, commit_sha FROM definition_versions WHERE id=?`, id).Scan(&yamlText, &tag, &commit)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	canon := []byte(yamlText)
+	if _, ok := s.verifyRow(canon, tag, commit); ok {
+		n.Current++
+		return nil
+	}
+	legacy, ok := prev.verifyRow(canon, tag, commit)
+	if !ok {
+		n.Invalid++
+		return nil
+	}
+	newTag := s.rowMACMeant(canon, commit)
+	if legacy {
+		newTag = s.rowMAC(canon, commit)
+	}
+	if resignReadHook != nil {
+		resignReadHook(tx, id)
+	}
+	// Intentional: the columns are compared as bytes, the way verifyRow saw them. A plain = never
+	// matches a value stored as TEXT against one bound as a BLOB (or the reverse), and such a version
+	// would be skipped on every run while every read accepts it.
+	res, err := tx.ExecContext(ctx, `UPDATE definition_versions SET hmac=? WHERE id=?
+		AND CAST(hmac AS BLOB)=? AND CAST(yaml AS BLOB)=CAST(? AS BLOB) AND CAST(commit_sha AS BLOB)=CAST(? AS BLOB)`,
+		newTag, id, tag, yamlText, commit)
+	if err != nil {
+		return err
+	}
+	k, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if k == 1 {
+		n.Resigned++
+	}
+	return nil
 }
 
 // dropUnmeantPlainHTTP forgets redirect_http: false on every route of a definition read from a

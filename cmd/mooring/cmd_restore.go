@@ -86,9 +86,9 @@ func restoreRun(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	key, err := config.DecodeKey(cfg.EncryptionKey)
+	keys, err := restoreKeys(cfg)
 	if err != nil {
-		return fmt.Errorf("decode master key: %w", err)
+		return err
 	}
 
 	archive, source := *from, *from
@@ -100,8 +100,70 @@ func restoreRun(ctx context.Context, args []string, stdout io.Writer) error {
 		defer os.Remove(path)
 		archive, source = path, src
 	}
-	return restoreDB(cfg, key, archive, source, *force, stdout)
+	return restoreDB(cfg, keys, archive, source, *force, stdout)
 }
+
+// archiveKeys are the keys a backup is tried with: encryption_key, then encryption_key_previous
+// (prev nil when it is not set).
+type archiveKeys struct{ cur, prev []byte }
+
+// restoreKeys decodes cfg's encryption_key and encryption_key_previous.
+func restoreKeys(cfg *config.Config) (archiveKeys, error) {
+	var k archiveKeys
+	var err error
+	if k.cur, err = config.DecodeKey(cfg.EncryptionKey); err != nil {
+		return k, fmt.Errorf("decode master key: %w", err)
+	}
+	if cfg.EncryptionKeyPrevious != "" {
+		if k.prev, err = config.DecodeKey(cfg.EncryptionKeyPrevious); err != nil {
+			return k, fmt.Errorf("decode encryption_key_previous: %w", err)
+		}
+	}
+	return k, nil
+}
+
+// errKeyOpens stops a probe decrypt at the first chunk: the key opened it.
+var errKeyOpens = errors.New("the key opens the backup")
+
+// firstChunkProbe is the decrypt output of a probe: it takes nothing, so a probe writes nowhere.
+type firstChunkProbe struct{}
+
+func (firstChunkProbe) Write([]byte) (int, error) { return 0, errKeyOpens }
+
+// pick returns the key the backup at path was made with: encryption_key, else encryption_key_previous
+// (usedPrev). Each key is tried on the backup's first chunk, read from the start of the file; nothing
+// is written. backup.ErrCorrupt when neither key opens it (a wrong key, or a damaged file).
+func (k archiveKeys) pick(path string) (key []byte, usedPrev bool, err error) {
+	for i, key := range [][]byte{k.cur, k.prev} {
+		if key == nil {
+			continue
+		}
+		f, err := os.Open(path) // #nosec G304 -- the backup the operator names (--from, a catalogued backup) or the one restore downloaded; only read
+		if err != nil {
+			return nil, false, fmt.Errorf("open archive: %w", err)
+		}
+		err = backup.Decrypt(firstChunkProbe{}, f, key)
+		_ = f.Close() // read-only: nothing to lose
+		switch {
+		case err == nil, errors.Is(err, errKeyOpens):
+			return key, i == 1, nil
+		case !errors.Is(err, backup.ErrCorrupt):
+			return nil, false, fmt.Errorf("read archive: %w", err)
+		}
+	}
+	return nil, false, backup.ErrCorrupt
+}
+
+// decryptFailure is the error of a backup that does not decrypt.
+func (k archiveKeys) decryptFailure(err error) error {
+	if k.prev != nil {
+		return fmt.Errorf("decrypt archive (made with neither encryption_key nor encryption_key_previous, or corrupt/tampered backup): %w", err)
+	}
+	return fmt.Errorf("decrypt archive (wrong master key, or corrupt/tampered backup): %w", err)
+}
+
+// madeWithPreviousNote is printed when a backup was made with encryption_key_previous.
+const madeWithPreviousNote = "the backup was made with encryption_key_previous; decrypted with it"
 
 // fetchStateBackup downloads the state backup which names ("latest", or a name from the list or
 // the start of one) from backups.s3 into a 0600 temp file in the data dir, and returns its path and
@@ -205,11 +267,21 @@ func pickStateBackup(objs []s3.Object, prefix, which string) (s3.Object, error) 
 
 // restoreDB decrypts archive, checks it is a compatible Mooring database, and (with force) swaps
 // it in for the live one. source is how the archive is named in the output.
-func restoreDB(cfg *config.Config, key []byte, archive, source string, force bool, stdout io.Writer) error {
+func restoreDB(cfg *config.Config, keys archiveKeys, archive, source string, force bool, stdout io.Writer) error {
 	dbPath := filepath.Join(cfg.DataDir, "mooring.db")
 	tmp := dbPath + ".restore-tmp"
 
-	// 1. Decrypt the archive to a temp file.
+	// 1. Decrypt the archive to a temp file, with the key that opens its first chunk.
+	key, usedPrev, err := keys.pick(archive)
+	if errors.Is(err, backup.ErrCorrupt) {
+		return keys.decryptFailure(err)
+	}
+	if err != nil {
+		return err
+	}
+	if usedPrev {
+		fmt.Fprintln(stdout, madeWithPreviousNote)
+	}
 	enc, err := os.Open(archive) // #nosec G304 -- the archive the operator names with --from, or the one this command downloaded; it is only read and decrypted
 	if err != nil {
 		return fmt.Errorf("open archive: %w", err)
@@ -224,7 +296,7 @@ func restoreDB(cfg *config.Config, key []byte, archive, source string, force boo
 	if err := backup.Decrypt(out, enc, key); err != nil {
 		_ = out.Close()
 		_ = os.Remove(tmp)
-		return fmt.Errorf("decrypt archive (wrong master key, or corrupt/tampered backup): %w", err)
+		return keys.decryptFailure(err)
 	}
 	if err := out.Close(); err != nil {
 		_ = os.Remove(tmp)

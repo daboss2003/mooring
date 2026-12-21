@@ -66,7 +66,7 @@ func cmdSecretImport(args []string) error {
 		return err
 	}
 	defer db.Close()
-	if err := checkKeySentinel(cfg, db); err != nil {
+	if err := checkKeyForSecretWrite(cfg, db); err != nil {
 		return err
 	}
 	cipher, err := openCipher(cfg)

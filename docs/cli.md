@@ -32,7 +32,7 @@ See also: [`config.yaml` reference](./host-file.md) · [Checking and editing `co
 | [`gen-key`](#mooring-gen-key) | Prints a new master key. | no |
 | [`hash-password`](#mooring-hash-password) | Prints the hash of a password. | no |
 | [`gen-totp`](#mooring-gen-totp) | Prints a new TOTP secret. | no |
-| [`verify-key`](#mooring-verify-key) | Checks that `encryption_key` opens the database. | yes |
+| [`verify-key`](#mooring-verify-key) | Checks the configured keys against the database and the key change. | yes |
 | [`version`](#mooring-version) | Prints the version. | no |
 | [`help`](#mooring-help) | Prints the command list. | no |
 
@@ -89,7 +89,9 @@ does not restart on `78`. On `1` it starts the service again every 2 seconds.
 | `config.yaml` is group-readable and its group is neither `root` nor the service's | `78` | `config.yaml belongs to another group than the service's; not starting` |
 | `config.yaml` is refused | `78` | `config.yaml is not valid; not starting` (with `file`, `line` and `problems`) |
 | `data_dir`, `<data_dir>-apps` or, with `edge.mode: managed`, `/var/lib/caddy` is missing or not writable | `1` | `a required directory is missing or not writable; not starting` |
-| `encryption_key` does not open the database | `78` | `encryption_key does not match the database; not starting` |
+| Neither `encryption_key` nor `encryption_key_previous` opens the database | `78` | `encryption_key does not match the database; not starting` |
+| A key change is unfinished and `encryption_key_previous` is not set | `78` | `a change of encryption_key has not finished; not starting` |
+| A key change is unfinished and the two configured keys are not its keys | `78` | `encryption_key and encryption_key_previous are not the two keys of the unfinished key change; not starting` |
 | `setup.enabled: true` without a working sandbox | `78` | `setup.enabled is set but this host has no working sandbox; not starting` |
 
 Every other start failure exits `1`. Do what the `hint` says; after status `78` run
@@ -705,7 +707,12 @@ app's environment from the store ([Importing a `.env` file](./env-import.md)).
 | Exit status | Meaning |
 |---|---|
 | `0` | The entries were stored. |
-| `1` | A flag is missing, the file cannot be read or parsed, an entry is refused, or `encryption_key` does not match the database. |
+| `1` | A flag is missing, the file cannot be read or parsed, an entry is refused, neither `encryption_key` nor `encryption_key_previous` opens the database, or a [key change](./backup-and-recovery.md#the-master-key-and-key-rotation) is not complete. |
+
+While `encryption_key_previous` is set, the import runs only after the service's start log has said
+`key change: the move to encryption_key is complete` for these two keys. Before that it stores nothing
+and prints `encryption_key_previous is set and the change to encryption_key is not recorded as complete: start the service (sudo systemctl restart mooring) and wait for its log to say the move is complete, then run this again`.
+While a key change is unfinished, keys the service would refuse are refused here too.
 
 Without `--confirm-rotations`, entries that would change a stored secret are listed and left as
 they are; the other entries are applied. The entries are applied to the values stored at that
@@ -729,7 +736,7 @@ sudo mooring restore --from-s3 latest|list|NAME --force [--config PATH]
 ```
 
 Replaces Mooring's database with the one in an encrypted backup (`.mbk`). Stop the service first.
-The backup must have been made with the same `encryption_key`.
+The backup must have been made with `encryption_key` or `encryption_key_previous`.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -748,7 +755,7 @@ Give `--from` or `--from-s3`, not both.
 | Step | Detail |
 |---|---|
 | Download (`--from-s3`) | Into `data_dir`, which needs about twice the backup's size free. The download is removed afterwards. |
-| Decrypt | With `encryption_key`. A wrong key or a damaged file fails here; nothing is replaced. |
+| Decrypt | With `encryption_key`, or `encryption_key_previous` when `encryption_key` does not open the backup. Then it prints `the backup was made with encryption_key_previous; decrypted with it`. A wrong key or a damaged file fails here; nothing is replaced. |
 | Check | The file must be a Mooring database this version can open. A database of a newer version is refused. |
 | Replace | The current database is kept as `mooring.db.pre-restore-<unix time>`. |
 
@@ -795,7 +802,8 @@ sudo mooring restore-volume --backup ID --force [--volume NAME] [--config PATH]
 ```
 
 Replaces the contents of one Docker volume with a volume backup. Stop the app's containers first.
-The backup must have been made with the same `encryption_key`.
+The backup must have been made with `encryption_key` or `encryption_key_previous`; with the
+previous key it prints `the backup was made with encryption_key_previous; decrypted with it`.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -1061,19 +1069,32 @@ A changed secret is applied by `sudo systemctl reload mooring`.
 sudo mooring verify-key [--config PATH]
 ```
 
-Checks that `encryption_key` in `config.yaml` opens the database in `data_dir`. On a database
-without a key check it writes one. Run it after restoring a database or a `config.yaml`.
+Checks the keys in `config.yaml` against the database in `data_dir`: which key opens its key check,
+and the [key-change record](./backup-and-recovery.md#the-master-key-and-key-rotation). It writes
+nothing. Run it after restoring a database or a `config.yaml`, and during a
+[key change](./backup-and-recovery.md#change-the-key).
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--config PATH` | `/etc/mooring/config.yaml` | The config file. |
 
-Exit status `0` when the key matches, `1` when it does not or the file or database cannot be
-opened.
+| Output | Meaning |
+|---|---|
+| `verify-key: OK — key matches the DB` | `encryption_key` opens the key check, and `encryption_key_previous` is not set. |
+| `verify-key: OK — the key change is complete; encryption_key_previous is no longer needed.` | The change from `encryption_key_previous` to `encryption_key` is recorded as `done`. Remove `encryption_key_previous` from `config.yaml`, and keep a copy offline while backups or security-log archives made before the change are kept. |
+| `verify-key: the key change is not recorded as finished: start the service once with encryption_key_previous set; the start log says when it is complete.` | `encryption_key_previous` is set, and no change between these two keys is recorded as `done`. |
+| `verify-key: the key change has not finished: start the service with encryption_key set to the new key and encryption_key_previous to the old key (the configured keys are the change's two keys).` | A change is recorded as `moving`, and the configured keys are its two keys, either way round. |
+| `verify-key: this database has no key check yet; the service stores one at its next start` | The database has no key check. |
+| `mooring verify-key: a change of encryption_key has not finished: …; the configured keys are not the change's two keys: …` | A change is recorded as `moving`; `encryption_key_previous` is not set, or the pair is not the change's. The end says which configured key is the change's old or new key. The service does not start with these keys. |
+| `mooring verify-key: KEY MISMATCH: …` | Neither key opens the key check. Without `encryption_key_previous` the error adds: `If you changed encryption_key, set encryption_key_previous to the old key and start the service: it moves the data to the new key`. |
+
+Exit status `0` when the service starts with these keys, `1` when it does not, or the file or
+database cannot be opened.
 
 ```console
 $ sudo mooring verify-key
-verify-key: OK — key matches the DB
+verify-key: OK — the key change is complete; encryption_key_previous is no longer needed.
+Remove it from config.yaml, and keep a copy offline while backups or security-log archives made with it are kept.
 ```
 
 ---

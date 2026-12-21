@@ -233,7 +233,7 @@ func TestServeStartupRefusals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := verifyOrInitSentinel(c, db); err != nil {
+		if err := initSentinel(c, db); err != nil {
 			t.Fatal(err)
 		}
 		db.Close()

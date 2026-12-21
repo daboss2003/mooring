@@ -159,14 +159,15 @@ func cmdServe(args []string) error {
 	defer db.Close()
 
 	// Fail-closed key/DB sentinel check (plan §5.1; review #21): if a key-check
-	// sentinel exists, the configured key MUST open it, else refuse to boot rather
-	// than seal future writes under a key that can't read existing rows.
-	if err := checkKeySentinel(cfg, db); err != nil {
-		if errors.Is(err, errKeyMismatch) {
-			return refuseStart(log, "encryption_key does not match the database; not starting", err,
-				"put back the encryption_key this database was created with (or restore the database that belongs to this key), then: "+restartCommand)
-		}
-		return err // the sentinel could not be read: a database failure, retried
+	// sentinel exists, a configured key MUST open it, else refuse to boot rather
+	// than seal future writes under a key that can't read existing rows. With
+	// encryption_key_previous set, the key-change pass runs here, before anything
+	// else uses the database. The cipher is the master cipher for secrets at rest.
+	// Intentional: context.Background(), not the signal context made below: a stop
+	// during the pass ends the process, and the next start does the pass again.
+	cipher, err := serveKeyStart(context.Background(), cfg, db, log)
+	if err != nil {
+		return err
 	}
 	// Setup sandbox (M9, Mode 3 — OFF by default, hard-gated). Fail-closed boot precondition: if
 	// setup is enabled the host MUST provide a working sandbox (plan §5.1) or we refuse to boot.
@@ -181,12 +182,6 @@ func cmdServe(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	clampMemoryLimit(log, os.ReadFile) // GOMEMLIMIT never above the service's memory cap
-
-	// Master cipher for secrets at rest (ops shared secrets in M3, env in M5).
-	cipher, err := openCipher(cfg)
-	if err != nil {
-		return err
-	}
 
 	// Read plane (M2/M3): poll Docker via the loopback socket-proxy, sample host,
 	// and probe the App Ops Interface (M3). The poller is joined before the

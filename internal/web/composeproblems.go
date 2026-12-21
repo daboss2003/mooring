@@ -70,9 +70,11 @@ const (
 
 // The reasons of a no_compose_file record. Each is a fixed sentence: none carries a value from a file.
 const (
-	// AppRulesReasonKeyChange is the reason after a change of the master key (encryption_key): every stored
-	// definition then fails its HMAC.
-	AppRulesReasonKeyChange = "its stored definition fails its integrity check (after a change of the master key, encryption_key, every stored definition does)"
+	// AppRulesReasonKeyChange is the reason when the stored definition fails its HMAC, which is checked
+	// under encryption_key only: it is signed with another key (serve signs again, at start, what verifies
+	// under encryption_key_previous; until that pass completes, or for a version neither key signed, it
+	// fails), or it was changed.
+	AppRulesReasonKeyChange = "its stored definition fails its integrity check (it is not signed with encryption_key)"
 	reasonTampered          = AppRulesReasonKeyChange
 	reasonUnreadable        = "its stored definition can't be read by this version of Mooring"
 	reasonNoDefinition      = "there is no stored definition of its deployed version"
@@ -130,7 +132,7 @@ func (p RuleProblem) Where(file string) string {
 }
 
 // KeyChangeReason reports whether r is an app with no compose file because its stored definition fails its
-// integrity check (what a change of the master key does to every app).
+// integrity check (what a change of the master key does when the old key is not set as encryption_key_previous).
 func (r AppRules) KeyChangeReason() bool {
 	return r.Kind == AppRulesNoComposeFile && r.Reason == AppRulesReasonKeyChange
 }

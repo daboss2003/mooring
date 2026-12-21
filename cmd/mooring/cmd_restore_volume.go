@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 
 	"github.com/daboss2003/mooring/internal/appbackup"
+	"github.com/daboss2003/mooring/internal/backup"
 	"github.com/daboss2003/mooring/internal/backupstore"
 	"github.com/daboss2003/mooring/internal/config"
 	"github.com/daboss2003/mooring/internal/dockerexec"
@@ -38,9 +40,9 @@ func cmdRestoreVolume(args []string) error {
 	if err != nil {
 		return err
 	}
-	key, err := config.DecodeKey(cfg.EncryptionKey)
+	keys, err := restoreKeys(cfg)
 	if err != nil {
-		return fmt.Errorf("decode master key: %w", err)
+		return err
 	}
 
 	db, err := store.Open(filepath.Join(cfg.DataDir, "mooring.db"))
@@ -49,7 +51,7 @@ func cmdRestoreVolume(args []string) error {
 	}
 	defer db.Close()
 
-	cat := backupstore.New(db, filepath.Join(cfg.DataDir, "backups"), key)
+	cat := backupstore.New(db, filepath.Join(cfg.DataDir, "backups"), keys.cur)
 	rec, ok, err := cat.Get(context.Background(), *backupID)
 	if err != nil {
 		return err
@@ -74,6 +76,18 @@ func cmdRestoreVolume(args []string) error {
 	}
 
 	archive := cat.FilePath(rec)
+	// The key that opens the backup's first chunk: encryption_key, else encryption_key_previous.
+	// RestoreVolume then decrypts and checks the whole file with it before the volume is written.
+	key, usedPrev, err := keys.pick(archive)
+	if errors.Is(err, backup.ErrCorrupt) {
+		return fmt.Errorf("the volume was NOT touched: %w", keys.decryptFailure(err))
+	}
+	if err != nil {
+		return err
+	}
+	if usedPrev {
+		fmt.Println(madeWithPreviousNote)
+	}
 	f, err := os.Open(archive) // #nosec G304 -- FilePath keeps only the base name of the catalog's file: always inside the backups directory
 	if err != nil {
 		return fmt.Errorf("open archive: %w", err)
