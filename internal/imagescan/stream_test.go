@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -127,10 +128,12 @@ func TestScanCutOffReportIsExplicit(t *testing.T) {
 
 func TestScanInvalidReportIsExplicit(t *testing.T) {
 	for in, reason := range map[string]string{
-		`Error: something`:                    "the scan report is not valid JSON",
-		`{"Results":[]} trailing`:             "the scan report is not valid JSON",
-		`{"Results":[]}{"Results":[]}`:        "the scan report is not valid JSON",
-		`{"Results":[{"Target":"x",]}`:        "the scan report is not valid JSON",
+		`Error: something`:             "the scan report is not valid JSON",
+		`{"Results":[]} trailing`:      "the scan report is not valid JSON",
+		`{"Results":[]}{"Results":[]}`: "the scan report is not valid JSON",
+		`{"Results":[{"Target":"x",]}`: "the scan report is not valid JSON",
+		// Ends with the report still open, but on a byte that is wrong, not cut off.
+		`{"Results":[{"Target":x`:             "the scan report is not valid JSON",
 		`[]`:                                  "the scan report is not in the format Mooring reads",
 		`"report"`:                            "the scan report is not in the format Mooring reads",
 		`{"Results":{}}`:                      "the scan report is not in the format Mooring reads",
@@ -140,6 +143,9 @@ func TestScanInvalidReportIsExplicit(t *testing.T) {
 	} {
 		_, err := readHostReport(strings.NewReader(in), defaultLimits, nil, nil, true)
 		wantReason(t, in, err, reason)
+		// A source may hand over its last bytes together with io.EOF (io.Reader allows it).
+		_, err = readHostReport(iotest.DataErrReader(strings.NewReader(in)), defaultLimits, nil, nil, true)
+		wantReason(t, in+" (last bytes with EOF)", err, reason)
 	}
 }
 

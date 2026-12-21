@@ -97,6 +97,7 @@ type reportReader struct {
 	consumed func() int64 // the decoder's InputOffset: bytes of complete values it is done with
 	err      error        // the limit that was passed (sticky)
 	readErr  error        // the source's own read error, other than io.EOF
+	eof      bool         // the source has ended
 
 	depth    int  // objects and arrays open in the bytes read so far
 	inString bool // the bytes read so far end inside a JSON string
@@ -127,7 +128,9 @@ func (g *reportReader) Read(p []byte) (int, error) {
 		g.err = errTooDeep()
 		return 0, g.err
 	}
-	if err != nil && err != io.EOF {
+	if err == io.EOF {
+		g.eof = true
+	} else if err != nil {
 		g.readErr = err
 	}
 	return k, err
@@ -213,13 +216,22 @@ func decodeTrivy(r io.Reader, lim limits, kept *budget, result func(trivyResult)
 		return nil, err
 	case in.readErr != nil:
 		return nil, fmt.Errorf("reading the scan report: %w", in.readErr)
-	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), in.eof && endedInsideValue(err):
 		return nil, &outputError{reason: "the scan report is incomplete", cause: fmt.Errorf("it ends after %d bytes", in.n)}
 	case errors.As(err, &syn):
 		return nil, &outputError{reason: "the scan report is not valid JSON", cause: fmt.Errorf("at byte %d", syn.Offset)}
 	default:
 		return nil, &outputError{reason: "the scan report is not in the format Mooring reads", cause: fmt.Errorf("near byte %d: %w", dec.InputOffset(), err)}
 	}
+}
+
+// endedInsideValue reports whether err is the decoder's syntax error for input that ends inside a value.
+// Intentional: matched by its text, which encoding/json doesn't export. Go 1.27's Decoder returns it
+// from Token after More where Go 1.25 returned io.EOF; a wrong byte gives a different message, so a
+// report that is invalid (not cut off) keeps that reason even when its last bytes come with io.EOF.
+func endedInsideValue(err error) bool {
+	var syn *json.SyntaxError
+	return errors.As(err, &syn) && syn.Error() == "unexpected end of JSON input"
 }
 
 func (d *trivyDecoder) report(first json.Token, osInfo **trivyOS, result func(trivyResult) error) error {

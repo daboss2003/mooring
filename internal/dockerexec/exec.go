@@ -468,6 +468,13 @@ func rawArgvRefusal(argv []string) error {
 	}
 	for i := 1; i < len(argv); i++ {
 		a := argv[i]
+		if a == "--" {
+			// The end of the flags: the image follows (and can't be read as a flag), then its command.
+			if i+1 >= len(argv) {
+				return refuse("no image")
+			}
+			return nil
+		}
 		if !strings.HasPrefix(a, "-") {
 			return nil // the image: what follows is the container's command
 		}

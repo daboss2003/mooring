@@ -142,7 +142,7 @@ func buildArgv(spec Spec, envFileDir string) (argv []string, cleanup func(), err
 		argv = []string{
 			"run", "--rm", "--network", "none",
 			"-v", spec.Volume + ":/data:ro",
-			spec.Image,
+			"--", spec.Image,
 			"tar", "-c", "-C", "/data", ".",
 		}
 		return argv, cleanup, nil
@@ -161,7 +161,7 @@ func buildArgv(spec Spec, envFileDir string) (argv []string, cleanup func(), err
 		if spec.Network != "" {
 			argv = append(argv, "--network", spec.Network)
 		}
-		argv = append(argv, "--env-file", efPath, spec.Image)
+		argv = append(argv, "--env-file", efPath, "--", spec.Image)
 		argv = append(argv, dumpCmd(spec)...)
 		return argv, cleanup, nil
 
@@ -311,8 +311,7 @@ func RestoreVolume(ctx context.Context, r StdinRunner, volume, image string, key
 		tf.Close()
 		return fmt.Errorf("appbackup: restore gunzip: %w", err)
 	}
-	argv := []string{"run", "--rm", "-i", "--network", "none", "-v", volume + ":/data", image, "tar", "-x", "-C", "/data"}
-	err = r.RunStreamStdinHeld(ctx, argv, gz, onLine)
+	err = r.RunStreamStdinHeld(ctx, restoreArgv(volume, image), gz, onLine)
 	tf.Close()
 	if err != nil {
 		return fmt.Errorf("appbackup: restore extract: %w", err)
@@ -329,4 +328,10 @@ func LocalFile(dir, id string) (*os.File, string, error) {
 	path := filepath.Join(dir, id+".mbk")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	return f, path, err
+}
+
+// restoreArgv is the tar sidecar that extracts a snapshot from stdin into volume. "--" ends the flags, so
+// the image can't be read as one.
+func restoreArgv(volume, image string) []string {
+	return []string{"run", "--rm", "-i", "--network", "none", "-v", volume + ":/data", "--", image, "tar", "-x", "-C", "/data"}
 }

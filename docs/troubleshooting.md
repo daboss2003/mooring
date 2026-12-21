@@ -146,6 +146,8 @@ message: [Reading the errors](./config-editing.md#reading-the-errors).
 | `edge.acme_email: required in managed mode (ACME contact); fail-closed` | `edge.acme_email` is missing. | Add your email address under `edge`. |
 | `ip_allowlist: empty (this is deny-all and would lock you out); set at least one CIDR` | The list has no entry. | Add `"127.0.0.1/32"` and `"::1/128"`. |
 | `bind_addr: must bind loopback only (127.0.0.1 / [::1]); the edge fronts the public ports` | `bind_addr` is a public address. | Set `bind_addr: "127.0.0.1:9000"`, or remove the line. |
+| `monitor.poll_interval: must be a positive duration, such as 30s (leave it out for the default)` (also `alerting.eval_interval`, `alerting.notify_min_interval`, `alerting.dead_mans_interval`) | The interval is negative. | Set a positive duration, or remove the line for the default. |
+| `backups.helper_image: must be an image reference such as busybox:1.36 (a digest such as busybox@sha256:… pins it)` | The value is not an image name, for example it starts with `-`. | Set an image reference, or remove the line for `busybox:1.36`. |
 | `config: … must not be world-accessible; got 0644` | The file's mode lets everyone read it. | `sudo chmod 0640 /etc/mooring/config.yaml` |
 | `config: … must not be group-writable/executable …` or `must be owned by root (uid 0) …` | Wrong owner or mode. | `sudo chown root:mooring /etc/mooring/config.yaml && sudo chmod 0640 /etc/mooring/config.yaml` |
 

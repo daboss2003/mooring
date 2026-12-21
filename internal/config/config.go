@@ -453,6 +453,12 @@ type BackupS3 struct {
 
 const defaultBackupHelperImage = "busybox:1.36"
 
+// imageRefRe is an image reference: an optional registry host (with an optional port), lowercase path
+// components, an optional tag and an optional sha256 digest. It can't start with '-'.
+var imageRefRe = regexp.MustCompile(`^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*(?::[0-9]+)?/)?` +
+	`[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*` +
+	`(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[a-f0-9]{64})?$`)
+
 // BackupsOn reports whether scheduled app-data backups are enabled (default off).
 func (c *Config) BackupsOn() bool { return c.Backups.Enabled }
 
@@ -1702,6 +1708,26 @@ func (c *Config) Problems() []yamldiag.Problem {
 
 	// --- Server tab (read-only host inspection + .deb cleanup) ---
 	c.validateServer(add)
+
+	// --- Intervals: Go's tickers panic on a duration that isn't positive (0 takes the default above) ---
+	for _, iv := range []struct {
+		key string
+		d   Duration
+	}{
+		{"monitor.poll_interval", c.Monitor.PollInterval},
+		{"alerting.eval_interval", c.Alerting.EvalInterval},
+		{"alerting.notify_min_interval", c.Alerting.NotifyMinInterval},
+		{"alerting.dead_mans_interval", c.Alerting.DeadMansInterval},
+	} {
+		if iv.d < 0 {
+			add(iv.key, "%s: must be a positive duration, such as 30s (leave it out for the default)", iv.key)
+		}
+	}
+
+	// backups.helper_image is an argument of `docker run`: only an image reference, never a flag.
+	if img := strings.TrimSpace(c.Backups.HelperImage); img != "" && !imageRefRe.MatchString(img) {
+		add("backups.helper_image", "backups.helper_image: must be an image reference such as busybox:1.36 (a digest such as busybox@sha256:… pins it)")
+	}
 
 	// --- Scheduled app-data backups (opt-in) ---
 	if c.Backups.Enabled {

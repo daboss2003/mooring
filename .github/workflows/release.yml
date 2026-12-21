@@ -15,6 +15,9 @@ on:
         description: "Existing release tag to (re)publish to the APT repo, e.g. v0.2.1"
         required: true
 
+# Intentional: every action is pinned by commit (its version in the comment). The jobs hold the
+# package-signing key, so a moved or hijacked tag must not run new code with it; update them by
+# editing the commit and the comment together.
 permissions:
   contents: write # create the GitHub release + upload assets + push gh-pages
 
@@ -24,11 +27,11 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # full history so the changelog can be built
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -36,12 +39,12 @@ jobs:
       # Import the GPG key used to sign checksums (and the APT repo). Store the private
       # key + passphrase as repo secrets GPG_PRIVATE_KEY and GPG_PASSPHRASE.
       - id: gpg
-        uses: crazy-max/ghaction-import-gpg@v6
+        uses: crazy-max/ghaction-import-gpg@a5df6135843fedd691afbe38f541d68ee155b7fb # v7.1.0
         with:
           gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
 
-      - uses: goreleaser/goreleaser-action@v6
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           version: "~> v2"
           args: release --clean
@@ -57,13 +60,13 @@ jobs:
     if: always() && (github.event_name == 'workflow_dispatch' || needs.goreleaser.result == 'success')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4 # for deploy/apt/publish.sh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 — for deploy/apt/publish.sh
 
       - name: Install aptly
         run: sudo apt-get update -y && sudo apt-get install -y aptly
 
       - id: gpg
-        uses: crazy-max/ghaction-import-gpg@v6
+        uses: crazy-max/ghaction-import-gpg@a5df6135843fedd691afbe38f541d68ee155b7fb # v7.1.0
         with:
           gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
@@ -76,7 +79,7 @@ jobs:
         run: deploy/apt/publish.sh "$VERSION"
 
       - name: Publish ./public to gh-pages
-        uses: peaceiris/actions-gh-pages@v4
+        uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4.1.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./public

@@ -188,7 +188,7 @@ Without `admin.hostname` and `admin.subdomain` the dashboard is reached through 
 
 | Key | Type | Default | Allowed values | Meaning | Applies on |
 |---|---|---|---|---|---|
-| `monitor.poll_interval` | duration | `10s` | — | How often host and container metrics are read. | restart |
+| `monitor.poll_interval` | duration | `10s` | Positive. | How often host and container metrics are read. | restart |
 | `monitor.metrics_retention` | duration | `168h` | — | How long metrics are kept. | restart |
 
 ## Git
@@ -248,12 +248,12 @@ Channels and rules are set in the dashboard ([Alerts](./alerting.md)).
 | Key | Type | Default | Allowed values | Meaning | Applies on |
 |---|---|---|---|---|---|
 | `alerting.enabled` | bool | `false` | — | Turns the alert engine on. | restart |
-| `alerting.eval_interval` | duration | `30s` | — | How often rules are evaluated. | restart |
-| `alerting.notify_min_interval` | duration | `5s` | — | Shortest time between two notifications sent. | restart |
+| `alerting.eval_interval` | duration | `30s` | Positive. | How often rules are evaluated. | restart |
+| `alerting.notify_min_interval` | duration | `5s` | Positive. | Shortest time between two notifications sent. | restart |
 | `alerting.quiet_start_hour` | int | `-1` | `0`–`23`, or `-1` for none. | Hour quiet hours start ([Quiet hours](./alerting.md#quiet-hours)). | restart |
 | `alerting.quiet_end_hour` | int | `-1` | `0`–`23`, or `-1` for none. | Hour quiet hours end. | restart |
 | `alerting.dead_mans_url` | string | none | A URL. | Requested every `dead_mans_interval` while Mooring runs. | restart |
-| `alerting.dead_mans_interval` | duration | `5m` | — | Time between two requests of `dead_mans_url`. | restart |
+| `alerting.dead_mans_interval` | duration | `5m` | Positive. | Time between two requests of `dead_mans_url`. | restart |
 
 A quiet hour outside its range is not refused: quiet hours are off, and Mooring logs a `config:`
 warning at start. `0` for both hours also means no quiet hours.
@@ -313,7 +313,7 @@ Scheduled backups of app data ([Backups and recovery](./backup-and-recovery.md))
 | `backups.enabled` | bool | `false` | — | Turns scheduled backups of app volumes on. | restart |
 | `backups.schedule` | duration | `24h` | Below `1h` is raised to `1h`. | Time between two backup runs. | restart |
 | `backups.retention` | int | `7` | `0` or less means `7`. | Backups kept per volume. | restart |
-| `backups.helper_image` | string | `busybox:1.36` | An image with `tar`. | Image of the container that reads and writes volumes. | restart |
+| `backups.helper_image` | string | `busybox:1.36` | An image reference (`name:tag`, or `name@sha256:…` to pin it) of an image with `tar`. | Image of the container that reads and writes volumes. | restart |
 | `backups.s3.bucket` | string | required with `backups.s3` | — | Bucket name. The bucket must exist. | restart |
 | `backups.s3.endpoint` | string | required with `backups.s3` | `host` or `host:port`, such as `s3.eu-west-1.amazonaws.com`. | The S3 endpoint. | restart |
 | `backups.s3.region` | string | required with `backups.s3` | — | The bucket's region. | restart |
