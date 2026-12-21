@@ -186,7 +186,10 @@ func TestSchemaEnvelope(t *testing.T) {
 			if l := leak(string(raw)); l != "" {
 				t.Errorf("%s: %s", d.name, l)
 			}
-			if bytes.Contains(raw, []byte(root)) || bytes.Contains(raw, []byte(filepath.Base(root)+"/")) {
+			// The folder name alone is no sign of a leak: a clone is named mooring by default, and the
+			// schemas say mooring/ themselves (the $id URL, apiVersion mooring/v1). A source path is.
+			base := filepath.Base(root)
+			if bytes.Contains(raw, []byte(root)) || bytes.Contains(raw, []byte(base+"/internal/")) || bytes.Contains(raw, []byte(base+"/cmd/")) {
 				t.Errorf("%s: names the checkout directory", d.name)
 			}
 			if host, err := os.Hostname(); err == nil && len(host) > 3 && bytes.Contains(raw, []byte(host)) {

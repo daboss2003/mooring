@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func copyFile(t *testing.T, src, dst string, mode os.FileMode) {
@@ -33,21 +34,37 @@ func copyFile(t *testing.T, src, dst string, mode os.FileMode) {
 	}
 }
 
+// sleeperEnv makes the test binary, run as a child, only sleep (TestStaleSleeper).
+const sleeperEnv = "MOORING_HOSTPROC_SLEEPER"
+
+// TestStaleSleeper is the child process of TestStaleRealProcess, not a test of its own.
+func TestStaleSleeper(t *testing.T) {
+	if os.Getenv(sleeperEnv) != "1" {
+		t.Skip("the child of TestStaleRealProcess")
+	}
+	time.Sleep(time.Minute)
+}
+
 // A process started from a binary that is then replaced the way a package upgrade replaces it (a new
 // file renamed over the old path) is stale; a process started from the new file is not. A binary
 // deleted with nothing in its place (`rm` of the owned Caddy before `mooring setup` installs a new
 // one) is not stale until the new file is there.
+//
+// Intentional: the child is a copy of this test binary, not the system's sleep. The Rust coreutils
+// (Ubuntu 26.04) check at start that their executable's name is the tool asked for, so a sleep whose
+// binary is deleted before it gets there reads "sleep (deleted)" and exits 1.
 func TestStaleRealProcess(t *testing.T) {
-	sleep, err := exec.LookPath("sleep")
+	self, err := os.Executable()
 	if err != nil {
-		t.Skip("no sleep binary")
+		t.Skip(err)
 	}
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "sleep")
-	copyFile(t, sleep, bin, 0o755)
+	copyFile(t, self, bin, 0o755)
 	start := func() *exec.Cmd {
 		t.Helper()
-		cmd := exec.Command(bin, "60")
+		cmd := exec.Command(bin, "-test.run=^TestStaleSleeper$", "-test.count=1")
+		cmd.Env = append(os.Environ(), sleeperEnv+"=1")
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
@@ -77,7 +94,7 @@ func TestStaleRealProcess(t *testing.T) {
 	}
 
 	next := filepath.Join(dir, "sleep.new")
-	copyFile(t, sleep, next, 0o755)
+	copyFile(t, self, next, 0o755)
 	if err := os.Rename(next, bin); err != nil { // what dpkg (and setup's install) does
 		t.Fatal(err)
 	}
