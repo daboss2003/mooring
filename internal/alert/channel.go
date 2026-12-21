@@ -457,7 +457,7 @@ func finishSMTP(cl *smtp.Client, auth smtp.Auth, from string, to []string, msg [
 		return fmt.Errorf("alert: smtp DATA failed")
 	}
 	if _, err := wc.Write(msg); err != nil {
-		wc.Close()
+		_ = wc.Close() // best effort: the write already failed and that is what's reported
 		return fmt.Errorf("alert: smtp write failed")
 	}
 	if err := wc.Close(); err != nil {

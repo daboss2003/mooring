@@ -110,6 +110,7 @@ func validateProduces(p string) error {
 			return fmt.Errorf("produces %q: file path must be a relative, traversal-free path", p)
 		}
 	default:
+		//lint:ignore ST1005 the message ends with the "file:" prefix it names
 		return fmt.Errorf("produces %q: must start with env: or file:", p)
 	}
 	return nil

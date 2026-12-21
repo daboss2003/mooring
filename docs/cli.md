@@ -1018,7 +1018,7 @@ for `auth.password_hash` or a `users` entry. The password must be at least 12 ch
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--memory-mib N` | `8` | Memory cost of the hash in MiB. Every account's hash must use the same value. |
+| `--memory-mib N` | `8` | Memory cost of the hash in MiB, from 1 to 4194303 (`--memory-mib must be from 1 to 4194303` otherwise). Every account's hash must use the same value. |
 
 ```console
 $ mooring hash-password

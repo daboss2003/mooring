@@ -436,9 +436,9 @@ var credentialKeys = []string{"encryption_key", "encryption_key_previous", "auth
 // words with capitals (base64url), and the ones that are written exactly like a key: a short
 // lowercase word, lowercase with digits, snake_case words.
 var keySecrets = []string{
-	"ZQXJBSWY3DPEHPK3", "AKI" + "AZQX7ODNN7EXAMPLQ", "ghp_ZQXdefghij0123456789", "ZQXrXUtn" + "FEMIxK7MDENGzbPxRfiCYEXAMPLEKEY0",
-	"zqxjbswy3dpehpk3", "akiazqx7odnn7examplq", "zqxdefghij0123456789abcd", "zqxrxutnfemixk7mdengzbpxrficyexamplekey0",
-	"zqX_cAnArY_k9_Lm2Pq",
+	"ZQXJBSWY3DPEHPK3", "AKI" + "AZQX7ODNN7EXAMPLQ", "ghp_ZQXdefghij0123456789", "ZQXrXUtn" + "FEMIxK7MDENGzbPxRfiCYEXAMPLEKEY0", // gitleaks:allow
+	"zqxjbswy3dpehpk3", "akiazqx7odnn7examplq", "zqxdefghij0123456789abcd", "zqxrxutnfemixk7mdengzbpxrficyexamplekey0", // gitleaks:allow
+	"zqX_cAnArY_k9_Lm2Pq", // gitleaks:allow
 	"canary", "zqxpass", "zqxhunter2", "zqx_canary_horse", "zqx_k9_lm2_pq7", "zqx4",
 }
 

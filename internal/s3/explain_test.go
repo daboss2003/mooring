@@ -260,7 +260,7 @@ func printable(s string) bool {
 // parser): the output stays printable and short, and carries nothing of an unsafe field.
 func TestExplainHostileErrors(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
-	alphabet := []string{"a", "Z", "9", "-", " ", "\n", "\r", "\t", "\x00", "\x1b[31m", "\x7f", "<script>", "é", "‮", "\xff", "%s", "{{", "SECRET_MARK"}
+	alphabet := []string{"a", "Z", "9", "-", " ", "\n", "\r", "\t", "\x00", "\x1b[31m", "\x7f", "<script>", "é", "\u202e", "\xff", "%s", "{{", "SECRET_MARK"}
 	junk := func() string {
 		var b strings.Builder
 		for n := rng.Intn(40); n > 0; n-- {

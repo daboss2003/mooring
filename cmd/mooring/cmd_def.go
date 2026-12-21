@@ -55,7 +55,7 @@ type validateUnreadable struct {
 // JSON) and exits 1. A file that is missing or can't be read exits 2, as `config check` does: the
 // file was not judged.
 func runValidate(from, runDir string, asJSON bool, stdout, stderr io.Writer) error {
-	raw, err := os.ReadFile(from)
+	raw, err := os.ReadFile(from) // #nosec G304 -- the definition file the operator names with --from; it is only read and parsed
 	if err != nil {
 		err = fmt.Errorf("read %s: %w", from, err)
 		if !asJSON {
@@ -160,7 +160,7 @@ func readSiblingEnv(path string) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, errors.New("not a regular file")
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) // #nosec G304 -- the .env next to the definition file the operator named; checked as the regular file stat'd above and read capped
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +242,7 @@ func cmdInit(args []string) error {
 	if _, err := os.Stat(*out); err == nil {
 		return fmt.Errorf("%s already exists (refusing to overwrite)", *out)
 	}
-	if err := os.WriteFile(*out, file, 0o644); err != nil {
+	if err := os.WriteFile(*out, file, 0o644); err != nil { // #nosec G306 -- a mooring.yaml scaffold to commit to the repo (only the slug, image and port): 0644 like any source file
 		return err
 	}
 	fmt.Printf("wrote %s — edit spec.compose.services (each service's image:/build:, env, ports), spec.secrets, and spec.edge.routes, then `mooring validate`\n", *out)

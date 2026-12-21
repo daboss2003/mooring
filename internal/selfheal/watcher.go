@@ -507,10 +507,10 @@ func (w *Watcher) stepService(ctx context.Context, app monitor.App, service stri
 	case ActNone:
 		w.commit(ctx, key, d.Next, now)
 	case ActResolve:
-		w.emitInfra(ctx, app, service, "recovered", "resolved")
+		_ = w.emitInfra(ctx, app, service, "recovered", "resolved") // logged there; an alert it could not enqueue waits as the pending one (retryInfra)
 		w.commit(ctx, key, d.Next, now)
 	case ActPage:
-		w.emitInfra(ctx, app, service, d.Kind, "firing")
+		_ = w.emitInfra(ctx, app, service, d.Kind, "firing") // logged there; an alert it could not enqueue waits as the pending one (retryInfra)
 		w.commit(ctx, key, d.Next, now)
 	case ActRemediate:
 		w.remediate(ctx, app, service, key, d, obs, g, pol, stopGrace, now, headroom, floor)
@@ -653,7 +653,7 @@ func (w *Watcher) prune(ctx context.Context, seen map[Key]bool, leases, listed m
 		case !listed[key.App]:
 			w.closeInfra(ctx, key, "service_gone")
 		case f.Open:
-			w.emitInfra(ctx, monitor.App{Project: key.App}, key.Service, "service_gone", "resolved")
+			_ = w.emitInfra(ctx, monitor.App{Project: key.App}, key.Service, "service_gone", "resolved") // logged there; an alert it could not enqueue waits as the pending one (retryInfra)
 		}
 		if _, waiting := w.pendingInfra[key]; !waiting {
 			delete(w.episodeAt, key) // nothing of the episode left to raise

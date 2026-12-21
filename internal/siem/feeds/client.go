@@ -91,7 +91,7 @@ func (g *guardTransport) allowed(u *url.URL) bool {
 func (g *guardTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !g.allowed(req.URL) {
 		if req.Body != nil {
-			req.Body.Close()
+			_ = req.Body.Close() // a RoundTripper closes the body even when it refuses; nothing to report
 		}
 		return nil, fmt.Errorf("%w: %s://%s", errNotAllowed, req.URL.Scheme, cleanText(req.URL.Host))
 	}

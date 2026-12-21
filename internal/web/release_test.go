@@ -287,7 +287,7 @@ func TestReleaseJobRunsBeforeAnyServiceIsReplaced(t *testing.T) {
 	if got := p.docker.ups(); !slices.Equal(got, []string{"db", "api", "worker"}) {
 		t.Errorf("starts = %v, want db (for the job), then the rollout's api and worker — db once, cache never", got)
 	}
-	if rm := callIndex(calls, "rm -f "+legacyCopy); rm < run {
+	if rm := callIndex(calls, "rm -f -- "+legacyCopy); rm < run {
 		t.Errorf("the orphan must be removed after the job (rm %d, run %d)", rm, run)
 	}
 	for _, want := range []string{"release: migrating", "$ docker compose run --rm --no-deps -T -- api /app/migrate --rm -x"} {
@@ -340,7 +340,7 @@ func TestReleaseJobFailureKeepsThePreviousRelease(t *testing.T) {
 	if got := p.docker.ups(); !slices.Equal(got, []string{"db"}) {
 		t.Errorf("only the job's stopped dependency may have started, got %v", got)
 	}
-	if strings.Contains(all, "rm -f "+legacyCopy) || strings.Contains(all, "rm -f "+apiCopy) {
+	if strings.Contains(all, "rm -f -- "+legacyCopy) || strings.Contains(all, "rm -f -- "+apiCopy) {
 		t.Errorf("a failed job must not remove any running container:\n%s", all)
 	}
 	if got := p.runDirCompose(t); got != want {
@@ -728,7 +728,7 @@ func TestReleaseJobTimeoutReapsItsContainer(t *testing.T) {
 	calls := p.docker.calls()
 	run := callIndex(calls, releaseRunCall)
 	ps := callIndex(calls, "ps -aq --no-trunc --filter label=com.docker.compose.project=shop --filter label=com.docker.compose.oneoff=True")
-	rm := slices.Index(calls, "rm -f "+releaseOneOff)
+	rm := slices.Index(calls, "rm -f -- "+releaseOneOff)
 	if run < 0 || ps < run || rm < ps {
 		t.Fatalf("after the killed job its one-off container must be listed and removed (run %d, ps %d, rm %d):\n%s",
 			run, ps, rm, strings.Join(calls, "\n"))

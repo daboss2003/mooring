@@ -251,6 +251,7 @@ sudo journalctl -u mooring | grep git_stderr
 | `bind source "docker-compose.yml" is named docker-compose.yml, …`, or `… is the .dockerignore Mooring writes …` | A volume `source` is one of these files at the top of the app's directory. | Mount a file with another name or in a subfolder. |
 | `bind source "data/cache" is inside bind source "data" of service "web": …` | One volume `source` is inside another of the same app. | Use folders that are not inside each other, or mount only the outer one. |
 | `volume name "v" must be at least two characters: …` | A one-letter volume `name`. | Use a longer name. A new name is a new, empty volume. |
+| `scaling "web": per_replica_mem_mib must be >= 0` (or `per_replica_cpu_milli`) | A negative reservation in a `scaling` entry. | Set the value to what one copy uses: 0 or more. |
 | `bind source is too long (at most 4096 bytes, and 255 per part between slashes)` | A path in a volume or a `mount` is too long. | Shorten it. |
 | `port 8080 would publish host port 9001: …`, or `published port 9000 is a reserved control-plane port` | The service publishes a server port Mooring uses. | Publish another port, or remove `publish` and add an edge route. |
 | `publishing host port 9100 is not allowed: Mooring listens on it (docker.proxy_addr in /etc/mooring/config.yaml); publish a different host port` | At deploy: the port is that of a listener set in `config.yaml`. The message names the key. Without a key: `… Mooring's own listeners use it …`. | Publish another port. |

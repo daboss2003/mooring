@@ -370,8 +370,8 @@ func (a *Archiver) archiveOne(ctx context.Context, seg store.Segment) (at time.T
 		return at, "", err
 	}
 	defer func() {
-		tmp.Close()
-		os.Remove(tmp.Name())
+		_ = tmp.Close() // best effort: a temp copy of the ciphertext, removed next
+		_ = os.Remove(tmp.Name())
 	}()
 
 	// The plaintext hash is taken from the very bytes that are encrypted, so the check below is
@@ -476,7 +476,7 @@ func (a *Archiver) tempDir(seg store.Segment) (string, error) {
 	}
 	if stale, err := filepath.Glob(filepath.Join(dir, tmpPattern)); err == nil {
 		for _, p := range stale {
-			os.Remove(p)
+			_ = os.Remove(p) // best effort: a temp file an interrupted run left
 		}
 	}
 	a.tmpDir = dir

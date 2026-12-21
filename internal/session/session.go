@@ -187,13 +187,13 @@ func (m *Manager) ActivePeers(ctx context.Context) ([]netip.Addr, error) {
 	for rows.Next() {
 		var s string
 		if err := rows.Scan(&s); err != nil {
-			rows.Close()
+			_ = rows.Close() // best effort: the Scan error is the one returned
 			return nil, err
 		}
 		raw = append(raw, s)
 	}
 	err = rows.Err()
-	rows.Close()
+	_ = rows.Close() // Next and Err already reported the outcome
 	if err != nil {
 		return nil, err
 	}

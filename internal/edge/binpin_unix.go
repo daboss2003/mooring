@@ -11,7 +11,7 @@ import (
 // openNoFollow opens path read-only, refusing a symlink at the path (ELOOP). O_NONBLOCK: a FIFO put at
 // the path can't block the open; the caller refuses anything that is not a regular file.
 func openNoFollow(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) // #nosec G304 -- read-only, no link followed; callers pass a path in the data dir (the Caddy build or its record)
 }
 
 func isSymlinkErr(err error) bool { return errors.Is(err, syscall.ELOOP) }
@@ -24,7 +24,7 @@ func ownerAllowed(fi os.FileInfo) bool {
 	if !ok {
 		return false
 	}
-	euid := uint32(os.Geteuid())
+	euid := uint32(os.Geteuid()) // #nosec G115 -- a 32-bit uid_t on unix (this file's build tag), never negative
 	if st.Uid == 0 || st.Uid == euid {
 		return true
 	}

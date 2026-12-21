@@ -143,7 +143,7 @@ func zoneSig(loc *time.Location) string {
 	var off [4]byte
 	for d := day0; d.Before(end); d = d.AddDate(0, 0, 1) {
 		_, o := d.In(loc).Zone()
-		binary.LittleEndian.PutUint32(off[:], uint32(int32(o)))
+		binary.LittleEndian.PutUint32(off[:], uint32(int32(o))) // #nosec G115 -- a UTC offset in seconds is within ±1 day (fits int32); the uint32 is its two's-complement bits, hashed
 		h.Write(off[:])
 	}
 	return hex.EncodeToString(h.Sum(nil)[:8])
@@ -464,7 +464,7 @@ func (e *Engine) queueAppOp(op appOp) error {
 		return errBusy
 	}
 	b.delOps = append(b.delOps, op)
-	b.delN.Store(int32(len(b.delOps)))
+	b.delN.Store(int32(len(b.delOps))) // #nosec G115 -- at most maxAppDeletes (1024), checked above
 	return nil
 }
 

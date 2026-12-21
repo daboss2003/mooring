@@ -263,7 +263,7 @@ func paddedIPv4(s string) (netip.Addr, bool) {
 		if n > 255 {
 			return netip.Addr{}, false
 		}
-		b[i] = byte(n)
+		b[i] = byte(n) // #nosec G115 -- 0..255: 1 to 3 digits, over 255 refused above
 	}
 	return netip.AddrFrom4(b), true
 }

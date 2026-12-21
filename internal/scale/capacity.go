@@ -1,5 +1,7 @@
 package scale
 
+import "math"
+
 // The host-capacity guard (plan §8A) — the load-bearing safety math, recomputed
 // every tick on fresh data. It bounds the replica ceiling so the scaler can NEVER
 // over-commit the host into an OOM: the hard ceiling is min(memory budget, cpu
@@ -29,23 +31,18 @@ func (b Budget) ceiling() int {
 	if b.PerReplica == 0 {
 		return b.Current // can't reason about per-replica cost → never grow
 	}
-	declared := int64(0)
-	if int64(b.HostTotal) > int64(b.Reserved) {
-		declared = (int64(b.HostTotal) - int64(b.Reserved)) / int64(b.PerReplica)
+	// Unsigned throughout: a total of 2^63 or more (a saturated sum of reservations) read as an int64 is
+	// negative, and the declared budget then counted it as room.
+	declared := uint64(0)
+	if b.HostTotal > b.Reserved {
+		declared = (b.HostTotal - b.Reserved) / b.PerReplica
 	}
-	measuredAddl := int64(0)
-	if int64(b.HostFree) > int64(b.FreeFloor) {
-		measuredAddl = (int64(b.HostFree) - int64(b.FreeFloor)) / int64(b.PerReplica)
+	measuredAddl := uint64(0)
+	if b.HostFree > b.FreeFloor {
+		measuredAddl = (b.HostFree - b.FreeFloor) / b.PerReplica
 	}
-	measured := int64(b.Current) + measuredAddl
-	c := declared
-	if measured < c {
-		c = measured
-	}
-	if c < 0 {
-		c = 0
-	}
-	return int(c)
+	measured := addSat(uint64(max(b.Current, 0)), measuredAddl)
+	return int(min(declared, measured, math.MaxInt))
 }
 
 // CapacityInput is everything MaxReplicas needs for one service this tick.

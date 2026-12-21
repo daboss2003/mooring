@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -162,7 +164,7 @@ func TestServiceViewFallsBackToTheModeBits(t *testing.T) {
 		{"refused with two lines", config.ExitInvalid, "one\ntwo\n", nil},
 		{"refused with an escape sequence", config.ExitInvalid, "\x1b]0;owned\x07 denied\n", nil},
 		{"refused with a carriage return", config.ExitInvalid, "denied\rOK: valid\n", nil},
-		{"refused with a bidi override", config.ExitInvalid, "denied ‮\n", nil},
+		{"refused with a bidi override", config.ExitInvalid, "denied \u202e\n", nil},
 		{"refused with invalid UTF-8", config.ExitInvalid, "denied \xff\n", nil},
 		{"refused with a NUL", config.ExitInvalid, "denied\x00\n", nil},
 		{"refused with too long a line", config.ExitInvalid, long + "\n", nil},
@@ -280,6 +282,41 @@ func TestServiceProbeCmd(t *testing.T) {
 	// Never root's uid, even if the account database says the service is root.
 	if _, err := newServiceProbeCmd(context.Background(), "/usr/local/bin/mooring", viewPath, unitIdentity{uid: 0, gid: 990}); err == nil {
 		t.Error("a uid 0 service account was accepted")
+	}
+}
+
+// Abuse: a group id from the account database that doesn't fit the kernel's 32-bit gid is no group.
+// Cut to 32 bits it would be another one: 2^32 is root's group, 2^32+5 is group 5.
+func TestUnitIdentityGroupIDOutOfRange(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("an int can't hold a group id past 2^32-1 here")
+	}
+	wrap := int(uint64(math.MaxUint32) + 1)
+	// No such user: whatever the account database lists for it, the looked-up ids are what's checked.
+	u := &user.User{Uid: "991", Gid: "990", Username: "mooring-test-no-such-user", HomeDir: "/nonexistent"}
+	groups := func(svc, docker int) func(string) (int, bool) {
+		return func(name string) (int, bool) {
+			switch name {
+			case serviceGroup:
+				return svc, true
+			case "docker":
+				return docker, true
+			}
+			return 0, false
+		}
+	}
+	for _, svc := range []int{wrap, wrap + 990, -1} {
+		if a, ok := unitIdentityOf(u, groups(svc, 995)); ok {
+			t.Errorf("service group id %d: account %+v, want none", svc, a)
+		}
+	}
+	a, ok := unitIdentityOf(u, groups(990, wrap+5))
+	if !ok || a.uid != 991 || a.gid != 990 || slices.Contains(a.groups, 5) {
+		t.Errorf("docker group id %d: account %+v (%v), want uid 991, gid 990 and no group 5", wrap+5, a, ok)
+	}
+	a, ok = unitIdentityOf(u, groups(990, 995))
+	if !ok || a.uid != 991 || a.gid != 990 || !slices.Contains(a.groups, 990) || !slices.Contains(a.groups, 995) {
+		t.Errorf("in range: account %+v (%v), want uid 991, gid 990, groups 990 and 995", a, ok)
 	}
 }
 

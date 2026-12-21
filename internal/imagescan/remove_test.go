@@ -349,7 +349,8 @@ func TestScanContainerNameShape(t *testing.T) {
 	plan, files := ubuntuPlan()
 	plan.Binaries = append(plan.Binaries, HostBinary{Label: hostile, Path: "/usr/bin/caddy"})
 	for kind, scan := range map[string]func(*Scanner) error{
-		"image": func(sc *Scanner) error { _, err := sc.ScanImage(context.Background(), hostile); return err },
+		// "x" first: a ref that starts with "-" never reaches docker (TestScanImageRefusesAFlagShapedRef).
+		"image": func(sc *Scanner) error { _, err := sc.ScanImage(context.Background(), "x"+hostile); return err },
 		"fs": func(sc *Scanner) error {
 			_, err := sc.ScanFS(context.Background(), "/srv/"+hostile, hostile)
 			return err

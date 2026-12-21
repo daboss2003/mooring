@@ -379,12 +379,12 @@ func TestResponsePostsRequireCSRFAndCapBody(t *testing.T) {
 
 func TestResponsePagesOff(t *testing.T) {
 	e := detEnv(t, nil, nil) // detection off
-	sess, csrf := e.detLogin(t, "operator")
+	sess, _ := e.detLogin(t, "operator")
 	if resp, body := e.get(t, "/security/responses", sess); resp.StatusCode != http.StatusOK || !strings.Contains(body, "Detection is off") {
 		t.Errorf("responses (detection off) = %d", resp.StatusCode)
 	}
 	e = respEnv(t, nil, nil) // detection on, no responder, no block list
-	sess, csrf = e.detLogin(t, "operator")
+	sess, csrf := e.detLogin(t, "operator")
 	resp, body := e.get(t, "/security/responses", sess)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "Automated response is not running") || !strings.Contains(body, "security_logs.response.mode") {
 		t.Errorf("responses off = %d, want the not-running panel", resp.StatusCode)

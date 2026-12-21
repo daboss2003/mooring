@@ -148,11 +148,11 @@ func TestEnrichSkipsNonPublic(t *testing.T) {
 
 // Strings from a database are bounded and cleaned; a bad country code or coordinate is dropped.
 func TestEnrichBoundsFields(t *testing.T) {
-	long := "Lagos\x00\x1b[31m‮" + strings.Repeat("é", 100) + "\n"
+	long := "Lagos\x00\x1b[31m\u202e" + strings.Repeat("é", 100) + "\n"
 	city := mmdbtest.City(
 		mmdbtest.CityEntry{Prefix: "41.58.0.0/18", City: long, Country: "ng", Lat: 95, Lon: 3},
 		mmdbtest.CityEntry{Prefix: "8.8.8.0/24", City: "x", Country: "USA", Lat: math.NaN(), Lon: 1},
-		mmdbtest.CityEntry{Prefix: "1.1.1.0/24", City: "​Sydney\u0085", Country: "A1", Lat: -33.8, Lon: math.Inf(1)},
+		mmdbtest.CityEntry{Prefix: "1.1.1.0/24", City: "\u200bSydney\u0085", Country: "A1", Lat: -33.8, Lon: math.Inf(1)},
 		mmdbtest.CityEntry{Prefix: "9.9.9.0/24", City: "Berkeley", Country: "US", Lat: -90, Lon: 180},
 	)
 	asn := mmdbtest.ASN(mmdbtest.ASNEntry{Prefix: "41.58.0.0/16", ASN: 36923, Org: strings.Repeat("Org\t", 100)})
@@ -165,7 +165,7 @@ func TestEnrichBoundsFields(t *testing.T) {
 	if g == nil {
 		t.Fatal("no Geo")
 	}
-	if len(g.City) > MaxCity || strings.ContainsAny(g.City, "\x00\x1b\n‮") || !strings.HasPrefix(g.City, "Lagos[31m") {
+	if len(g.City) > MaxCity || strings.ContainsAny(g.City, "\x00\x1b\n\u202e") || !strings.HasPrefix(g.City, "Lagos[31m") {
 		t.Errorf("city %q (%d bytes)", g.City, len(g.City))
 	}
 	if !strings.HasSuffix(g.City, "é") { // cut on a UTF-8 boundary

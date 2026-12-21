@@ -1,6 +1,7 @@
 package web
 
 import (
+	"math"
 	"testing"
 
 	"github.com/daboss2003/mooring/internal/definition"
@@ -51,6 +52,20 @@ func TestScalingPolicyRowDefaultsAreValid(t *testing.T) {
 	}
 	if ok, why := pr.Policy.Valid(); !ok {
 		t.Fatalf("explicit policy must be valid, got %q", why)
+	}
+}
+
+// A per-replica reservation never wraps into an ordinary-looking one: a negative value is 0 (SavePolicy
+// refuses an enabled policy without one) and a value past what a uint64 holds in bytes is the largest
+// reservation, not the remainder (1<<44 + 512 MiB was 512 MiB).
+func TestScalingPolicyRowReservationsNeverWrap(t *testing.T) {
+	pr := scalingPolicyRow(definition.Scaling{Service: "api", Enabled: true, Min: 1, Max: 4, PerReplicaMemMiB: -4096, PerReplicaCPUMilli: -100})
+	if pr.PerReplicaMem != 0 || pr.PerReplicaCPU != 0 {
+		t.Errorf("negative reservations became %d bytes / %d milli-CPU, want 0 / 0", pr.PerReplicaMem, pr.PerReplicaCPU)
+	}
+	pr = scalingPolicyRow(definition.Scaling{Service: "api", Enabled: true, Min: 1, Max: 4, PerReplicaMemMiB: 1<<44 + 512, PerReplicaCPUMilli: 100})
+	if pr.PerReplicaMem != math.MaxUint64 || pr.PerReplicaCPU != 100 {
+		t.Errorf("1<<44 + 512 MiB became %d bytes (cpu %d), want %d", pr.PerReplicaMem, pr.PerReplicaCPU, uint64(math.MaxUint64))
 	}
 }
 

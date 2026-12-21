@@ -235,7 +235,7 @@ func trustedProxyRanges(entries []string) ([]string, error) {
 }
 
 // lbCookieSecretLabel domain-separates the lb cookie key from every other use of the master key.
-const lbCookieSecretLabel = "mooring edge lb cookie v1"
+const lbCookieSecretLabel = "mooring edge lb cookie v1" // #nosec G101 -- a public HMAC label, not a credential: the secret is the master key
 
 // DeriveLBCookieSecret derives BaseConfig.LBCookieSecret from Mooring's master encryption key:
 // hex(HMAC-SHA256(key, "mooring edge lb cookie v1")). The result reveals nothing about the key, and

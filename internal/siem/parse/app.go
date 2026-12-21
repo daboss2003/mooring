@@ -370,9 +370,7 @@ func anyTime(v any) time.Time {
 // logfmt level=/lvl= pair. "" means none.
 func textLevel(text string) string {
 	t := strings.TrimLeft(text, " \t")
-	if strings.HasPrefix(t, "[") {
-		t = t[1:]
-	}
+	t = strings.TrimPrefix(t, "[")
 	n := 0
 	for n < len(t) && n <= 8 && (t[n]|0x20 >= 'a' && t[n]|0x20 <= 'z') {
 		n++

@@ -21,7 +21,7 @@ const leakyIgnore = ".mooring\n!.mooring/secrets\n"
 func TestFailedCheckoutLeavesNoRawRepoDockerignore(t *testing.T) {
 	first := map[string]string{"mooring.yaml": twoBuildsDef, "go.mod": "module x\n\ngo 1.23\n", "main.go": "package main\nfunc main(){}\n",
 		".dockerignore": "node_modules\n"}
-	e, rd, err, _ := deployFixture(t, first, nil)
+	e, rd, _, err := deployFixture(t, first, nil)
 	if err == nil || !strings.Contains(err.Error(), "build failed") {
 		t.Fatalf("first deploy: expected the build to fail (write disabled) after generation, got %v", err)
 	}

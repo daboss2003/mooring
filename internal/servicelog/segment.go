@@ -126,7 +126,7 @@ func eachLineBackward(r io.ReaderAt, size int64, chunk int, fn func([]byte) bool
 
 // openSegment opens a segment file for reading, refusing a symlink.
 func openSegment(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDONLY|oNoFollow, 0)
+	return os.OpenFile(path, os.O_RDONLY|oNoFollow, 0) // #nosec G304 -- a segment file in the store's own 0700 log dir; O_NOFOLLOW refuses a link
 }
 
 // scanSegment reads an open segment left by a previous run (whose name doesn't record its line count

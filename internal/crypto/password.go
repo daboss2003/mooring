@@ -79,8 +79,11 @@ func ParseArgon2(encoded string) (p Argon2Params, salt, hash []byte, err error) 
 	if hash, err = b64.DecodeString(parts[5]); err != nil {
 		return p, nil, nil, ErrInvalidHash
 	}
-	p.SaltLen = uint32(len(salt))
-	p.KeyLen = uint32(len(hash))
+	// Intentional: no bound before the conversions. A salt or hash over 4 GiB can't come from a hash
+	// string in a config file or the DB, and a wrapped KeyLen would only make VerifyPassword's
+	// compare fail (the lengths differ).
+	p.SaltLen = uint32(len(salt)) // #nosec G115 -- see above
+	p.KeyLen = uint32(len(hash))  // #nosec G115 -- see above
 	// Reject abnormal parameters, including a too-short salt (review #20): a
 	// zero/short salt defeats per-credential salting. 8 bytes is the conventional
 	// argon2/PHC minimum.

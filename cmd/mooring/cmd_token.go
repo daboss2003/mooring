@@ -51,7 +51,7 @@ func openTokenStore(configPath string) (*store.DB, *apitoken.Store, error) {
 		return nil, nil, err
 	}
 	if err := checkKeySentinel(cfg, db); err != nil {
-		db.Close()
+		_ = db.Close() // best effort: the key check's error is the one reported
 		return nil, nil, err
 	}
 	return db, apitoken.NewStore(db), nil

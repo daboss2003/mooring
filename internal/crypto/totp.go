@@ -3,7 +3,7 @@ package crypto
 import (
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha1"
+	"crypto/sha1" // #nosec G505 -- RFC 6238 TOTP is HMAC-SHA1 (what authenticator apps compute); HMAC does not rely on SHA-1's collision resistance
 	"crypto/subtle"
 	"encoding/base32"
 	"encoding/binary"
@@ -38,7 +38,7 @@ func GenerateTOTPCode(secret string, t time.Time) (string, error) {
 	if err != nil || len(key) == 0 {
 		return "", err
 	}
-	return hotp(key, uint64(t.Unix()/totpPeriod)), nil
+	return hotp(key, uint64(t.Unix()/totpPeriod)), nil // #nosec G115 -- t is a wall-clock time after 1970, so the step is not negative
 }
 
 func hotp(key []byte, counter uint64) string {
@@ -78,7 +78,7 @@ func ValidateTOTPStep(secret, code string, t time.Time, skew int) (matched uint6
 	if len(code) != totpDigits {
 		return 0, false
 	}
-	step := uint64(t.Unix() / totpPeriod)
+	step := uint64(t.Unix() / totpPeriod) // #nosec G115 -- t is a wall-clock time after 1970, so the step is not negative
 	for d := -skew; d <= skew; d++ {
 		c := step
 		if d < 0 {

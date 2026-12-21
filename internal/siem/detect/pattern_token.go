@@ -154,7 +154,7 @@ func tokenize(msg string, toks *[maxPatTokens]tok) int {
 // classifyTok is the token msg[start:end]; kv its "key=" length (0: none), quoted the index of the
 // quote closing its quoted run (the token's or its value's; -1: none).
 func classifyTok(msg string, start, end, kv, quoted int) tok {
-	u := func(v int) uint16 { return uint16(v) }
+	u := func(v int) uint16 { return uint16(v) } // #nosec G115 -- offsets within msg, at most maxPatLine (1 KiB): tokenize cuts it
 	t := tok{ps: u(start), pe: u(end), ss: u(end), se: u(end), kv: u(kv)}
 	switch {
 	case quoted >= 0:
@@ -620,13 +620,4 @@ func fingerprint(msg string, toks []tok) uint64 {
 		h = (h ^ 0x200) * prime
 	}
 	return (h ^ uint64(len(toks))) * prime
-}
-
-func hasDigit(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if isDigit(s[i]) {
-			return true
-		}
-	}
-	return false
 }

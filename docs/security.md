@@ -555,9 +555,9 @@ App volume backups are off by default (`backups.enabled`). See [Backup and recov
 | Artifacts | Per architecture a `.tar.gz`, a `.deb` and an `.rpm`, plus `checksums.txt`. |
 | Signature | `checksums.txt` has a detached GPG signature (`checksums.txt.sig`). |
 | APT repository | Built from the release's `.deb` files and signed with the same GPG key. |
-| Tests in CI | None. The only workflow is the release build. |
-| Security gate | `scripts/security-gate.sh` is run by the maintainer before a release, not by CI. It runs `go vet`, `go build`, `go test ./...` and a short fuzz pass on each fuzz target. |
-| External scanners | The gate runs `govulncheck`, `staticcheck`, `gosec`, `gitleaks` and `trivy fs` only when they are installed on the maintainer's machine. A missing tool is reported as skipped. |
+| Security gate | `scripts/security-gate.sh` runs `go vet`, `go build`, `go test ./...`, a short fuzz pass on each fuzz target, and the scanners `govulncheck`, `staticcheck`, `gosec`, `gitleaks` (full history) and `trivy fs`. The `ci` workflow runs it on every push to `main` and every pull request; the maintainer also runs it before each release. |
+| External scanners | CI installs each scanner at a pinned version (the downloaded `gitleaks` and `trivy` archives are checked against their SHA-256). Run locally, the gate reports a missing scanner as skipped. |
+| Workflow actions | Both workflows reference every GitHub Action by commit, not by tag. |
 
 There is no SBOM, no cosign signature and no build provenance attestation.
 

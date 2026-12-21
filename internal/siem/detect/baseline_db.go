@@ -32,16 +32,16 @@ func (d *db) syncBaselineKinds(ctx context.Context, kinds map[string]blKind) (ma
 		var k string
 		var s blKind
 		if err := rows.Scan(&k, &s.sig, &s.zone); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return nil, err
 		}
 		have[k] = s
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close()
 		return nil, err
 	}
-	rows.Close()
+	_ = rows.Close() // a no-op: the full read closed them
 	tx, err := d.w.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -136,7 +136,7 @@ func (d *db) keepBaselinePrefixes(ctx context.Context, kind string, keep map[str
 	for rows.Next() {
 		var p string
 		if err := rows.Scan(&p); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return err
 		}
 		if p != "" && !keep[p] {
@@ -144,10 +144,10 @@ func (d *db) keepBaselinePrefixes(ctx context.Context, kind string, keep map[str
 		}
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close()
 		return err
 	}
-	rows.Close()
+	_ = rows.Close() // a no-op: the full read closed them
 	for _, p := range gone {
 		if err := d.deleteBaselinePrefix(ctx, kind, p); err != nil {
 			return err

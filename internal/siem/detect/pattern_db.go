@@ -74,7 +74,7 @@ func (w *patWrite) empty() bool {
 // count.
 func (t *ptmpl) encode() []byte {
 	b := make([]byte, 0, 64+len(t.text)+2*patHours)
-	b = append(b, patDataVer, byte(t.npath))
+	b = append(b, patDataVer, byte(t.npath)) // #nosec G115 -- npath <= patDepth (2), the length of t.path
 	for _, k := range t.path[:t.npath] {
 		b = binary.AppendUvarint(b, uint64(len(k)))
 		b = append(b, k...)
@@ -87,7 +87,7 @@ func (t *ptmpl) encode() []byte {
 	b = append(b, t.lvl)
 	b = binary.AppendVarint(b, t.first)
 	b = binary.AppendVarint(b, t.last)
-	b = binary.AppendUvarint(b, uint64(t.count))
+	b = binary.AppendUvarint(b, uint64(t.count)) // #nosec G115 -- a count: never negative (decodeTemplate refuses one over 1<<62)
 	b = binary.AppendUvarint(b, uint64(t.seen))
 	b = binary.AppendVarint(b, t.seenAt)
 	var flags byte
@@ -179,8 +179,8 @@ func (m *miner) encodeMeta() []byte {
 	b = append(b, m.hours.st[:]...)
 	for _, r := range m.rep {
 		b = binary.AppendVarint(b, r.hour)
-		b = binary.AppendUvarint(b, uint64(r.n))
-		b = binary.AppendUvarint(b, uint64(r.late))
+		b = binary.AppendUvarint(b, uint64(r.n))    // #nosec G115 -- 0..patReportsPerHour: room and sent only set or raise it
+		b = binary.AppendUvarint(b, uint64(r.late)) // #nosec G115 -- 0..r.n
 	}
 	return b
 }
@@ -210,7 +210,7 @@ func decodeMeta(b []byte) (hourMeta, [2]repBudget, error) {
 		if r.err != nil || hour < 0 || n > math.MaxInt32 || late > n {
 			return hourMeta{}, [2]repBudget{}, errState
 		}
-		rep[i] = repBudget{hour: hour, n: int32(n), late: int32(late)}
+		rep[i] = repBudget{hour: hour, n: int32(n), late: int32(late)} // #nosec G115 -- checked above: n <= MaxInt32, late <= n
 	}
 	if len(r.b) != 0 {
 		return hourMeta{}, [2]repBudget{}, errState
@@ -671,7 +671,7 @@ func (d *db) keepPatternApps(ctx context.Context, keep map[string]bool) error {
 		for rows.Next() {
 			var slug string
 			if err := rows.Scan(&slug); err != nil {
-				rows.Close()
+				_ = rows.Close()
 				return err
 			}
 			if slug != "" && !keep[slug] {
@@ -679,10 +679,10 @@ func (d *db) keepPatternApps(ctx context.Context, keep map[string]bool) error {
 			}
 		}
 		if err := rows.Err(); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return err
 		}
-		rows.Close()
+		_ = rows.Close() // a no-op: the full read closed them
 	}
 	for _, slug := range gone {
 		if err := d.deletePatternPrefix(ctx, appPatPrefix(slug)); err != nil {

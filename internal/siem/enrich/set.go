@@ -168,7 +168,7 @@ func u32(a netip.Addr) uint32 {
 }
 
 func from32(x uint32) netip.Addr {
-	return netip.AddrFrom4([4]byte{byte(x >> 24), byte(x >> 16), byte(x >> 8), byte(x)})
+	return netip.AddrFrom4([4]byte{byte(x >> 24), byte(x >> 16), byte(x >> 8), byte(x)}) // #nosec G115 -- the four octets of x: cut to a byte on purpose
 }
 
 func cmpU32(a, b uint32) int {

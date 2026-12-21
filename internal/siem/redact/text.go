@@ -198,8 +198,8 @@ func (r *Redactor) kv(s string) string {
 }
 
 // writtenHash reports whether s[sep] is the ':' of a Hash result standing alone: "h:" + 16 hex,
-// the h not continuing a word (so key "auth:0123456789abcdef" is still a key) and no more hex
-// after it.
+// the h not continuing a word and no more hex after it.
+// Example (gitleaks:allow): key "auth:0123456789abcdef" is still a key.
 func writtenHash(s string, sep int) bool {
 	if s[sep] != ':' || sep < 1 || s[sep-1] != 'h' || sep >= 2 && isAlnum(s[sep-2]) ||
 		sep+17 > len(s) || !isHash(s[sep-1:sep+17]) {

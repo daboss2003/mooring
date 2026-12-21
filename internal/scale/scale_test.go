@@ -1,6 +1,9 @@
 package scale
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 // --- candidacy ---
 
@@ -126,6 +129,43 @@ func TestCapacityCPUBudgetCanBind(t *testing.T) {
 	// cpu declared: (4000-1000)/1000 = 3; measured: 1 + (4000-500)/1000 = 1+3 = 4 → min 3.
 	if ceil != 3 {
 		t.Errorf("the CPU budget should bind the ceiling at 3, got %d", ceil)
+	}
+}
+
+// Reserved past 2^63 (a saturated sum of other services' reservations) funds no replica: read as an
+// int64 it was negative, and the declared budget counted it as room.
+func TestCapacityReservedPastInt64FundsNothing(t *testing.T) {
+	in := CapacityInput{
+		Mem:       Budget{HostTotal: 8 * GiB, HostFree: 8 * GiB, Reserved: math.MaxUint64 - 4*GiB, FreeFloor: 256 << 20, PerReplica: 512 << 20, Current: 1},
+		CPU:       Budget{HostTotal: 8000, HostFree: 8000, PerReplica: 100, Current: 1},
+		PolicyMax: 10, PerReplicaMemFloor: 64 << 20,
+	}
+	if ceil, _, _ := MaxReplicas(in); ceil != 1 {
+		t.Errorf("a reservation past the host's memory must leave the ceiling at 1, got %d", ceil)
+	}
+}
+
+// adjust saturates: adding copies never lowers the total, taking them away never raises it.
+func TestAdjustSaturates(t *testing.T) {
+	for _, c := range []struct {
+		v     uint64
+		delta int
+		per   uint64
+		want  uint64
+	}{
+		{GiB, 2, 1 << 62, 1<<63 + GiB},
+		{GiB, 3, 1 << 63, math.MaxUint64},
+		{math.MaxUint64 - GiB, 1, 2 * GiB, math.MaxUint64},
+		{math.MaxUint64, -1, GiB, math.MaxUint64 - GiB},
+		{GiB, -2, GiB, 0},
+		{3 * GiB, -2, GiB, GiB},
+		{GiB, 0, math.MaxUint64, GiB},
+		{GiB, math.MinInt, 1, 0},
+		{GiB, math.MinInt + 1, 1, 0},
+	} {
+		if got := adjust(c.v, c.delta, c.per); got != c.want {
+			t.Errorf("adjust(%d, %d, %d) = %d, want %d", c.v, c.delta, c.per, got, c.want)
+		}
 	}
 }
 

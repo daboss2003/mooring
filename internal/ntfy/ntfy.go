@@ -246,7 +246,7 @@ func Materialize(dataDir string, p Params) (composePath string, err error) {
 	}
 	// 0644: the file is bind-mounted INTO the container and read by ntfy's (non-root)
 	// user; the 0700 parent dir keeps it private on the host.
-	if err := os.WriteFile(serverPath, server, 0o644); err != nil {
+	if err := os.WriteFile(serverPath, server, 0o644); err != nil { // #nosec G306 -- deliberate 0644 for a bind-mounted file (see above)
 		return "", fmt.Errorf("ntfy: write server.yml: %w", err)
 	}
 	composePath = filepath.Join(dir, "docker-compose.yml")

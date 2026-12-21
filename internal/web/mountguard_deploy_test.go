@@ -190,10 +190,10 @@ func TestDeployStopsALiveWriterOfAnOuterBind(t *testing.T) {
 		t.Fatalf("deploy log must say %q before the extraction:\n%s", want, out)
 	}
 	// The fake compose replaced nothing: the stopped container is removed once the new release runs.
-	if rm := m.index("rm -f "+webID, false); rm < up {
+	if rm := m.index("rm -f -- "+webID, false); rm < up {
 		t.Fatalf("the stopped container must be removed after the up (rm %d, up %d):\n%s", rm, up, strings.Join(m.docker.calls(), "\n"))
 	}
-	if m.index("rm -f "+otherID, false) >= 0 {
+	if m.index("rm -f -- "+otherID, false) >= 0 {
 		t.Error("a container the deploy did not stop is left alone")
 	}
 	if want := "removed shop-web-1: it was stopped before writing the new release, and this release replaces it"; !strings.Contains(out, want) {
@@ -220,7 +220,7 @@ func TestPacedDeployRemovesAStoppedContainerItCouldNotReplace(t *testing.T) {
 		t.Fatalf("problems %+v\n%s", problems, m.output())
 	}
 	calls := strings.Join(m.docker.calls(), "\n")
-	stop, upWeb, upWorker, rm := m.index("stop -- "+workerID, false), m.index("-- web", true), m.index("-- worker", true), m.index("rm -f "+workerID, false)
+	stop, upWeb, upWorker, rm := m.index("stop -- "+workerID, false), m.index("-- web", true), m.index("-- worker", true), m.index("rm -f -- "+workerID, false)
 	if stop < 0 || upWeb < stop || upWorker < 0 || rm < upWorker {
 		t.Fatalf("want stop worker, up web, up worker (failed), then rm worker; got stop %d up web %d up worker %d rm %d:\n%s", stop, upWeb, upWorker, rm, calls)
 	}
@@ -244,11 +244,11 @@ func TestDeployRemovalFailureLeavesItCountedAsLive(t *testing.T) {
 	worker := &fakeCtr{ID: workerID, Name: "shop-worker-1", Project: "shop", Service: "worker", State: "running", Restart: "on-failure"}
 	m := newMountDeploy(t, worker)
 	worker.Mounts = []fakeMount{m.bind("data/sub", false)}
-	m.failCall(t, "rm -f "+workerID)
+	m.failCall(t, "rm -f -- "+workerID)
 	if err := m.deploy(t, mountReleaseYAML("          - {source: data, target: /data}\n")); err != nil {
 		t.Fatalf("deploy: %v\n%s", err, m.output())
 	}
-	if m.failedCalls() != "rm -f "+workerID {
+	if m.failedCalls() != "rm -f -- "+workerID {
 		t.Fatalf("the removal must have been tried once: %q", m.failedCalls())
 	}
 	if want := "shop-worker-1 was not removed and stays stopped: docker rm: exit status 1"; !strings.Contains(m.output(), want) {
@@ -323,7 +323,7 @@ func TestDeployHandlesAStoppedContainerWithARestartPolicy(t *testing.T) {
 		if m.index("stop ", false) >= 0 || m.index("start ", false) >= 0 {
 			t.Fatalf("a stopped container is neither stopped nor started:\n%s", strings.Join(m.docker.calls(), "\n"))
 		}
-		up, rm := m.index(" up -d --remove-orphans", true), m.index("rm -f "+workerID, false)
+		up, rm := m.index(" up -d --remove-orphans", true), m.index("rm -f -- "+workerID, false)
 		if up < 0 || rm < up {
 			t.Fatalf("the up runs, then the worker is removed (up %d, rm %d):\n%s", up, rm, strings.Join(m.docker.calls(), "\n"))
 		}
@@ -405,7 +405,7 @@ func TestDeployFailingAfterTheStartRemovesWhatItStopped(t *testing.T) {
 	if err := m.deploy(t, mountReleaseYAML("          - {source: data/sub, target: /sub}\n")); err == nil || !strings.Contains(err.Error(), "up failed") {
 		t.Fatalf("want the up to fail, got %v", err)
 	}
-	if m.index("stop -- "+webID, false) < 0 || m.index("start ", false) >= 0 || m.index("rm -f "+webID, false) < m.index(" up ", true) {
+	if m.index("stop -- "+webID, false) < 0 || m.index("start ", false) >= 0 || m.index("rm -f -- "+webID, false) < m.index(" up ", true) {
 		t.Fatalf("web is stopped, not started again, and removed after the up:\n%s", strings.Join(m.docker.calls(), "\n"))
 	}
 	if want := "removed shop-web-1: it was stopped before writing the new release, and the deploy had started the new release when it failed"; !strings.Contains(m.output(), want) {

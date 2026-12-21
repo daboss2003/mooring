@@ -276,11 +276,3 @@ func idsOf(ps []siem.Pattern) []string {
 	}
 	return out
 }
-
-func lines(n int, f func(i int) string) []string {
-	out := make([]string, n)
-	for i := range out {
-		out[i] = f(i)
-	}
-	return out
-}

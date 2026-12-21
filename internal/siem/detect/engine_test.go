@@ -512,14 +512,14 @@ func TestSummaryIsCleanAndBounded(t *testing.T) {
 	h := newHarness(t, false)
 	h.only(t, siem.Rule{ID: "custom.u", Name: "User", Type: siem.RuleThreshold, Query: "kind:ssh.invalid_user",
 		GroupBy: "actor", Count: 1, Window: time.Hour, Severity: siem.SevHigh})
-	name := "<!channel>\n@everyone `x`‮" + strings.Repeat("é", 300)
+	name := "<!channel>\n@everyone `x`\u202e" + strings.Repeat("é", 300)
 	h.feed(invalidUser(0, "203.0.113.7", name))
 	ds := h.all(t)
 	if len(ds) != 1 {
 		t.Fatal(ds)
 	}
 	s := ds[0].Summary
-	if strings.ContainsAny(s, "<>@`\n‮") || len(s) > maxSummary || !utf8.ValidString(s) {
+	if strings.ContainsAny(s, "<>@`\n\u202e") || len(s) > maxSummary || !utf8.ValidString(s) {
 		t.Fatalf("summary %q", s)
 	}
 	o := h.alerts()

@@ -1,6 +1,7 @@
 package detect
 
 import (
+	"cmp"
 	"container/list"
 	"context"
 	"crypto/hmac"
@@ -823,14 +824,14 @@ func (e *Engine) flush(force bool) {
 			due = append(due, a)
 		}
 	}
-	slices.SortFunc(due, func(x, y *activeDet) int { return cmpInt(int64(x.seq), int64(y.seq)) })
+	slices.SortFunc(due, func(x, y *activeDet) int { return cmp.Compare(x.seq, y.seq) })
 	var incs []*incident
 	for inc := range e.incDirty {
 		if force || inc.id == 0 || inc.urgent || now.Sub(inc.wrote) >= writeEvery {
 			incs = append(incs, inc)
 		}
 	}
-	slices.SortFunc(incs, func(x, y *incident) int { return cmpInt(int64(x.seq), int64(y.seq)) })
+	slices.SortFunc(incs, func(x, y *incident) int { return cmp.Compare(x.seq, y.seq) })
 	ok := true
 	// The incidents (and risk scores) go with the first batch, so its detections can name them; a
 	// later batch takes the ones with timeline entries of its detections still to write.

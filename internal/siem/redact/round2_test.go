@@ -29,7 +29,7 @@ func TestSecretNamesRound2(t *testing.T) {
 		}
 	}
 	for in, want := range map[string]string{
-		"config AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENG loaded": "config AWS_SECRET_ACCESS_KEY=[redacted] loaded",
+		"config AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENG loaded": "config AWS_SECRET_ACCESS_KEY=[redacted] loaded", // gitleaks:allow
 		"cookies: sid=abc; theme=dark\nnext":                       "cookies: [redacted]\nnext",
 		"pass=hunter2 user=bob":                                    "pass=[redacted] user=bob",
 		`{"signingKey":"c2lnbmluZ2tleQ"}`:                          `{"signingKey":"[redacted]"}`,

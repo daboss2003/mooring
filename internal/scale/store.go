@@ -105,7 +105,7 @@ func (s *Store) SavePolicy(ctx context.Context, k Key, pr PolicyRow) error {
 			per_replica_mem=excluded.per_replica_mem, per_replica_cpu=excluded.per_replica_cpu,
 			signals_json=excluded.signals_json, cpu_mem_enabled=excluded.cpu_mem_enabled`,
 		k.App, k.Service, b2i(pr.Enabled), pr.Min, pr.Max, pr.UpCPUPct, pr.UpMemPct, pr.DownCPUPct, pr.DownMemPct,
-		pr.BreachForSecs, pr.CooldownUpSecs, pr.CooldownDownSecs, int64(pr.PerReplicaMem), int64(pr.PerReplicaCPU), sigJSON, b2i(!pr.NoCPUMem))
+		pr.BreachForSecs, pr.CooldownUpSecs, pr.CooldownDownSecs, int64(pr.PerReplicaMem), int64(pr.PerReplicaCPU), sigJSON, b2i(!pr.NoCPUMem)) // #nosec G115 -- stored as the int64 with the same bits (SQLite integers are signed); EnabledPolicies and Policy convert back, so every uint64 round-trips
 	return err
 }
 
@@ -131,7 +131,7 @@ func (s *Store) EnabledPolicies() (map[Key]PolicyRow, error) {
 		}
 		pr.Enabled = true
 		pr.NoCPUMem = cpuMemEnabled == 0
-		pr.PerReplicaMem, pr.PerReplicaCPU = uint64(mem), uint64(cpu)
+		pr.PerReplicaMem, pr.PerReplicaCPU = uint64(mem), uint64(cpu) // #nosec G115 -- the same bits SavePolicy stored from a uint64
 		if err := pr.unmarshalSignals(sig); err != nil {
 			return nil, err
 		}
@@ -180,7 +180,7 @@ func (s *Store) PolicyFor(k Key) (PolicyRow, bool, error) {
 	}
 	pr.Enabled = en == 1
 	pr.NoCPUMem = cpuMemEnabled == 0
-	pr.PerReplicaMem, pr.PerReplicaCPU = uint64(mem), uint64(cpu)
+	pr.PerReplicaMem, pr.PerReplicaCPU = uint64(mem), uint64(cpu) // #nosec G115 -- the same bits SavePolicy stored from a uint64
 	if err := pr.unmarshalSignals(sig); err != nil {
 		return PolicyRow{}, false, err
 	}

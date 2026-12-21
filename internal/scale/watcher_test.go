@@ -463,6 +463,44 @@ func TestWatcherSameTickNoJointOvercommit(t *testing.T) {
 	}
 }
 
+// A reservation too large for an int64 is still a reservation: app a's two copies of 2^63 bytes leave
+// app b no declared room on a 4 GiB host. The tick's sum wrapped to 0, and the removal of b's own copy, the
+// addition of the host reserve and the budget comparison each wrapped or read the total as negative, so b
+// scaled up as if a reserved nothing.
+func TestWatcherHugeReservationLeavesNoRoom(t *testing.T) {
+	st := testStore(t)
+	for app, pr := range map[string]PolicyRow{
+		"a": {Policy: Policy{Min: 2, Max: 5, UpCPUPct: 80, DownCPUPct: 40, UpMemPct: 80, DownMemPct: 40, BreachForSecs: 60, CooldownUpSecs: 60, CooldownDownSecs: 300}, Enabled: true, PerReplicaMem: 1 << 63, PerReplicaCPU: 100},
+		"b": {Policy: Policy{Min: 1, Max: 5, UpCPUPct: 80, DownCPUPct: 40, UpMemPct: 80, DownMemPct: 40, BreachForSecs: 60, CooldownUpSecs: 60, CooldownDownSecs: 300}, Enabled: true, PerReplicaMem: 256 << 20, PerReplicaCPU: 100},
+	} {
+		if err := st.SavePolicy(context.Background(), Key{App: app, Service: "web"}, pr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	web := func(cpu float64) monitor.ServiceStatus {
+		return monitor.ServiceStatus{Service: "web", State: "running", Health: "healthy", CPUPercent: cpu, MemBytes: 100 << 20, MemLimit: 512 << 20, Inspected: true}
+	}
+	snap := &monitor.Snapshot{DockerOK: true, HostOK: true, Host: hostmon.Sample{MemTotal: 4 * GiBw, MemUsed: 256 << 20}, Apps: []monitor.App{
+		{Project: "a", Services: []monitor.ServiceStatus{web(50), web(50)}},
+		{Project: "b", Services: []monitor.ServiceStatus{web(95)}},
+	}}
+	var clock int64
+	sc := &fakeScaler{}
+	w := New(Config{
+		Store: st, Alerts: newAlertStore(t), Snap: func() *monitor.Snapshot { return snap }, Sem: dockerexec.NewSemaphore(),
+		Scaler: sc, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), WritePlaneOK: true, HostCPUMilli: 16000,
+		Reserves: Reserves{MemReserveBytes: 512 << 20, MemFreeFloor: 256 << 20, PerReplicaMemFloor: 16 << 20},
+		Now:      func() int64 { return clock },
+	})
+	for i := 0; i < 6; i++ {
+		clock = int64(i)*100 + 1000
+		w.Tick(context.Background())
+	}
+	if got := w.states[Key{"b", "web"}].Replicas; got != 1 || sc.count() != 0 {
+		t.Errorf("b grew past a's reservation: desired %d, scale calls %v", got, sc.calls)
+	}
+}
+
 // A service that gains a shared RW volume (C3) at runtime loses candidacy and is
 // scaled back to the floor — the runtime re-check via IsCandidate.
 func TestWatcherLostCandidacyScalesBackToMin(t *testing.T) {

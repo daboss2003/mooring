@@ -86,7 +86,7 @@ func (b *Blocker) loadInForce(ctx context.Context, now time.Time) (map[netip.Pre
 	for rows.Next() {
 		blk, text, err := scanBlock(rows)
 		if err != nil {
-			rows.Close()
+			_ = rows.Close() // best effort: the Scan error is the one returned
 			return nil, fmt.Errorf("blocklist: load: %w", err)
 		}
 		p := blk.Prefix
@@ -105,10 +105,10 @@ func (b *Blocker) loadInForce(ctx context.Context, now time.Time) (map[netip.Pre
 		out[p] = blk
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close() // best effort: the Err error is the one returned
 		return nil, fmt.Errorf("blocklist: load: %w", err)
 	}
-	rows.Close()
+	_ = rows.Close() // Next and Err already reported the outcome; this frees the connection for the clamps
 	for _, c := range clamps {
 		if _, err := b.db.ExecContext(ctx, `UPDATE edge_blocks SET until_at = ? WHERE prefix = ?`, c.until, c.text); err != nil {
 			return nil, fmt.Errorf("blocklist: clamp: %w", err)
@@ -344,7 +344,7 @@ func (b *Blocker) List(ctx context.Context, f Filter) ([]Block, error) {
 	for rows.Next() {
 		blk, _, err := scanBlock(rows)
 		if err != nil {
-			rows.Close()
+			_ = rows.Close() // best effort: the Scan error is the one returned
 			return nil, fmt.Errorf("blocklist: list: %w", err)
 		}
 		if blk.Prefix.IsValid() {
@@ -352,7 +352,7 @@ func (b *Blocker) List(ctx context.Context, f Filter) ([]Block, error) {
 		}
 	}
 	err = rows.Err()
-	rows.Close()
+	_ = rows.Close() // Next and Err already reported the outcome
 	if err != nil {
 		return nil, fmt.Errorf("blocklist: list: %w", err)
 	}

@@ -280,7 +280,7 @@ func TestAbuseExpansionBombEveryCaller(t *testing.T) {
 		var err error
 		var out string
 		n := allocatedBy(func() {
-			within(t, func() { _, _, err, out = deployFixture(t, map[string]string{"mooring.yaml": def, ".env": bomb}, nil) })
+			within(t, func() { _, _, out, err = deployFixture(t, map[string]string{"mooring.yaml": def, ".env": bomb}, nil) })
 		})
 		if err == nil || !strings.Contains(err.Error(), doublingRefusal) {
 			t.Fatalf("want the deploy refused with the message, got %v\n%s", err, out)

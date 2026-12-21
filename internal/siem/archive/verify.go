@@ -192,7 +192,7 @@ func Verify(ctx context.Context, dir string, keys [][]byte) (Report, error) {
 // readSeal reads and checks one seal file; ok is false when the seal can't be used at all, and
 // authentic reports that its mac verifies (and it has a chain position).
 func readSeal(rep *Report, label, p string, sealKeys [][]byte) (s Seal, ok, authentic bool) {
-	f, err := os.Open(p)
+	f, err := os.Open(p) // #nosec G304 -- p is a regular file WalkDir found under the directory the operator asked to verify
 	if err != nil {
 		rep.problem("%s: %v", label, err)
 		return s, false, false
@@ -259,7 +259,7 @@ func macVerifies(s Seal, sealKeys [][]byte) bool {
 
 // checkObject decrypts one object and, when its seal is authentic (compare), compares the two.
 func checkObject(rep *Report, label, p string, s Seal, keys [][]byte, compare bool) bool {
-	f, err := os.Open(p)
+	f, err := os.Open(p) // #nosec G304 -- p is a regular file WalkDir found under the directory the operator asked to verify
 	if err != nil {
 		rep.problem("%s%s: %v", label, EncSuffix, err)
 		return false

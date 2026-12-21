@@ -109,7 +109,7 @@ func (m *Manager) loadCursors(now time.Time) {
 }
 
 func readCursorFile(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow, 0) // #nosec G304 -- Mooring's cursor file in data_dir (SetCursorFile); O_NOFOLLOW refuses a link
 	if err != nil {
 		return nil, err
 	}
@@ -189,7 +189,7 @@ func (m *Manager) saveCursors(now time.Time, force bool) {
 func writeFileAtomic(path string, b []byte) error {
 	tmp := path + ".tmp"
 	_ = os.Remove(tmp)
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|oNoFollow, 0o600)
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|oNoFollow, 0o600) // #nosec G304 -- next to Mooring's cursor file in data_dir; O_EXCL creates it fresh and O_NOFOLLOW refuses a link
 	if err != nil {
 		return err
 	}

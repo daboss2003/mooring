@@ -16,7 +16,7 @@ import (
 // testSecret is testClient's secret key (the AWS documentation example). Intentional: written in two
 // halves, like every credential-shaped fixture here — the repository is public and secret scanners
 // match the literal form.
-const testSecret = "wJalrXUtnFEMI/K7MDENG" + "/bPxRfiCYEXAMPLEKEY"
+const testSecret = "wJalrXUtnFEMI/K7MDENG" + "/bPxRfiCYEXAMPLEKEY" // gitleaks:allow
 
 func TestGetRequestShape(t *testing.T) {
 	var got *http.Request

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
+	"math/bits"
 	"strings"
 	"sync"
 	"time"
@@ -409,8 +411,8 @@ func (w *Watcher) Tick(ctx context.Context) {
 			continue // don't reserve capacity for a service that's intentionally down
 		}
 		d := w.desired(k, groups[k], p)
-		lb.mem += uint64(d) * p.PerReplicaMem
-		lb.cpu += uint64(d) * p.PerReplicaCPU
+		lb.mem = adjust(lb.mem, d, p.PerReplicaMem)
+		lb.cpu = adjust(lb.cpu, d, p.PerReplicaCPU)
 	}
 
 	w.upWant = map[Key]bool{}
@@ -439,12 +441,33 @@ func (w *Watcher) restorable(snap *monitor.Snapshot, k Key) bool {
 // a single tick so later services account for earlier in-tick scale-ups.
 type liveBudget struct{ mem, cpu uint64 }
 
+// adjust returns the reservation total v with delta copies of per added (delta > 0) or taken away (delta < 0),
+// held between 0 and math.MaxUint64: a total that wrapped past either end would read as room on the host.
 func adjust(v uint64, delta int, per uint64) uint64 {
-	n := int64(v) + int64(delta)*int64(per)
-	if n < 0 {
+	if delta >= 0 {
+		return addSat(v, mulSat(uint64(delta), per))
+	}
+	// -(delta+1) is >= 0 here (delta < 0) and, unlike -delta, can't overflow at math.MinInt; the +1 is added
+	// as a uint64, where it fits.
+	sub := mulSat(uint64(-(delta+1))+1, per) // #nosec G115 -- -(delta+1) >= 0, see above
+	if sub >= v {
 		return 0
 	}
-	return uint64(n)
+	return v - sub
+}
+
+func addSat(a, b uint64) uint64 {
+	if s, carry := bits.Add64(a, b, 0); carry == 0 {
+		return s
+	}
+	return math.MaxUint64
+}
+
+func mulSat(a, b uint64) uint64 {
+	if hi, lo := bits.Mul64(a, b); hi == 0 {
+		return lo
+	}
+	return math.MaxUint64
 }
 
 func (w *Watcher) groupReplicas(snap *monitor.Snapshot) map[Key]replicaGroup {
@@ -556,8 +579,8 @@ func (w *Watcher) stepService(ctx context.Context, snap *monitor.Snapshot, k Key
 	otherMem := adjust(lb.mem, -st.Replicas, p.PerReplicaMem)
 	otherCPU := adjust(lb.cpu, -st.Replicas, p.PerReplicaCPU)
 	ceiling, nearOOM, capReason := MaxReplicas(CapacityInput{
-		Mem:       Budget{HostTotal: snap.Host.MemTotal, HostFree: hostFree(snap), Reserved: w.cfg.Reserves.MemReserveBytes + otherMem, FreeFloor: w.cfg.Reserves.MemFreeFloor, PerReplica: p.PerReplicaMem, Current: st.Replicas},
-		CPU:       Budget{HostTotal: w.cfg.HostCPUMilli, HostFree: w.cfg.HostCPUMilli, Reserved: w.cfg.Reserves.CPUReserveMilli + otherCPU, FreeFloor: w.cfg.Reserves.CPUFreeFloor, PerReplica: p.PerReplicaCPU, Current: st.Replicas},
+		Mem:       Budget{HostTotal: snap.Host.MemTotal, HostFree: hostFree(snap), Reserved: addSat(w.cfg.Reserves.MemReserveBytes, otherMem), FreeFloor: w.cfg.Reserves.MemFreeFloor, PerReplica: p.PerReplicaMem, Current: st.Replicas},
+		CPU:       Budget{HostTotal: w.cfg.HostCPUMilli, HostFree: w.cfg.HostCPUMilli, Reserved: addSat(w.cfg.Reserves.CPUReserveMilli, otherCPU), FreeFloor: w.cfg.Reserves.CPUFreeFloor, PerReplica: p.PerReplicaCPU, Current: st.Replicas},
 		PolicyMax: p.Max, PerReplicaMemFloor: w.cfg.Reserves.PerReplicaMemFloor, NearOOMFreeBytes: w.cfg.Reserves.NearOOMFreeBytes,
 	})
 

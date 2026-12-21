@@ -119,7 +119,7 @@ func TestFinishMountStopsSaysWhatHappenedToEach(t *testing.T) {
 	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("lines:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
 	}
-	if c := m.docker.calls(); len(c) != 2 || c[0] != "start -- "+webID || c[1] != "rm -f "+workerID {
+	if c := m.docker.calls(); len(c) != 2 || c[0] != "start -- "+webID || c[1] != "rm -f -- "+workerID {
 		t.Fatalf("only shop-web-1 may be started and shop-in-1 removed: %q", c)
 	}
 
@@ -136,7 +136,7 @@ func TestFinishMountStopsSaysWhatHappenedToEach(t *testing.T) {
 	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("after the start, lines:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
 	}
-	if c := m.docker.calls(); len(c) != 3 || c[2] != "rm -f "+lateID {
+	if c := m.docker.calls(); len(c) != 3 || c[2] != "rm -f -- "+lateID {
 		t.Fatalf("only shop-late-1 may be removed, nothing started: %q", c)
 	}
 	// After a deploy that succeeded, the ones removed are gone: only the running ones get a line.

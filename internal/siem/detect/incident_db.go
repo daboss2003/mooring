@@ -372,6 +372,7 @@ func (d *db) loadIncident(id int64) (*incident, bool, error) {
 // incidentEntities reads the incident_entities rows matching where into the incidents of byID: the
 // entities listed on an incident get their times.
 func (d *db) incidentEntities(ctx context.Context, where string, args []any, byID map[int64]*incident) error {
+	// #nosec G202 -- where is a constant fragment of loadIncident or activeIncidents; every value is a ? bound from args
 	rows, err := d.w.QueryContext(ctx, `SELECT incident_id, kind, scope, key, first_ns, last_ns FROM incident_entities
 		WHERE `+where, args...)
 	if err != nil {
@@ -417,17 +418,17 @@ func (d *db) activeIncidents(since time.Time, limit int) ([]*incident, error) {
 	for rows.Next() {
 		inc, err := scanIncident(rows)
 		if err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return nil, err
 		}
 		out = append(out, inc)
 		byID[inc.id] = inc
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close()
 		return nil, err
 	}
-	rows.Close()
+	_ = rows.Close() // a no-op: the full read closed them
 	if len(out) == 0 {
 		return nil, nil
 	}

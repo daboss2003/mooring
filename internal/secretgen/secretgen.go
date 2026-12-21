@@ -37,7 +37,7 @@ const PubSuffix = "_PUB"
 
 // passwordAlphabet excludes visually ambiguous characters (0/O, 1/l/I) so a
 // generated password is safe to read aloud or transcribe if it ever must be.
-const passwordAlphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+const passwordAlphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789" // gitleaks:allow
 
 // Output is one minted value. NameSuffix is "" for the primary secret and
 // PubSuffix for a keypair's public half. Enc is "" for a plain value or "b64"

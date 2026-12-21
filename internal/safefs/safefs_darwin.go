@@ -29,12 +29,13 @@ func openRegular(dir int, name string, comps []string) (int, error) {
 		return -1, err
 	}
 	var st unix.Stat_t
+	// The fd is read-only and handed to nobody on these paths: closing it can lose nothing.
 	if err := unix.Fstat(fd, &st); err != nil || kindOf(&st) != unix.S_IFREG || st.Dev != pre.Dev || st.Ino != pre.Ino {
-		unix.Close(fd)
+		_ = unix.Close(fd)
 		return -1, ErrNotRegular
 	}
 	if err := unix.SetNonblock(fd, false); err != nil {
-		unix.Close(fd)
+		_ = unix.Close(fd)
 		return -1, err
 	}
 	return fd, nil

@@ -52,12 +52,12 @@ func Open(path string) (*DB, error) {
 	// low-traffic and serializing writes avoids busy errors on a tiny box.
 	sqldb.SetMaxOpenConns(1)
 	if err := sqldb.Ping(); err != nil {
-		sqldb.Close()
+		_ = sqldb.Close() // best effort: the Ping error is the one returned
 		return nil, fmt.Errorf("store: ping: %w", err)
 	}
 	db := &DB{DB: sqldb, Path: path}
 	if err := db.migrate(); err != nil {
-		sqldb.Close()
+		_ = sqldb.Close() // best effort: the migration error is the one returned
 		return nil, err
 	}
 	return db, nil
@@ -154,11 +154,11 @@ func (db *DB) migrate() error {
 			return err
 		}
 		if _, err := tx.Exec(m.sql); err != nil {
-			tx.Rollback()
+			_ = tx.Rollback() // best effort: nothing was committed, and the Exec error is the one returned
 			return fmt.Errorf("store: migration %s: %w", m.name, err)
 		}
 		if _, err := tx.Exec(`INSERT INTO schema_meta(version, name) VALUES(?, ?)`, m.version, m.name); err != nil {
-			tx.Rollback()
+			_ = tx.Rollback() // best effort: nothing was committed, and the Exec error is the one returned
 			return fmt.Errorf("store: record migration %s: %w", m.name, err)
 		}
 		if err := tx.Commit(); err != nil {

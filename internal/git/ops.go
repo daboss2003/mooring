@@ -38,7 +38,7 @@ func (r *Repo) Fetch(ctx context.Context, repoURL, ref string, creds Creds) (str
 		return "", err
 	}
 	defer os.RemoveAll(credDir)
-	if err := os.Chmod(credDir, 0o700); err != nil {
+	if err := os.Chmod(credDir, 0o700); err != nil { // #nosec G302 -- a directory: 0700 is owner-only (x is needed to enter it)
 		return "", err
 	}
 	env, err := credEnv(credDir, repoURL, creds)
@@ -116,7 +116,7 @@ func credEnv(credDir, repoURL string, creds Creds) ([]string, error) {
 		askPath := filepath.Join(credDir, "askpass")
 		// Fixed-content helper: username -> x-access-token, password -> token file.
 		script := "#!/bin/sh\ncase \"$1\" in *[Uu]sername*) printf 'x-access-token';; *) cat \"$MOORING_TOKEN_FILE\";; esac\n"
-		if err := os.WriteFile(askPath, []byte(script), 0o700); err != nil {
+		if err := os.WriteFile(askPath, []byte(script), 0o700); err != nil { // #nosec G306 -- git runs the askpass helper, so it must be executable; owner-only, in the 0700 credDir
 			return nil, err
 		}
 		return []string{"GIT_ASKPASS=" + askPath, "MOORING_TOKEN_FILE=" + tokPath}, nil
@@ -274,7 +274,7 @@ func (r *Repo) ArchiveTo(ctx context.Context, sha, destDir string, skip func(rel
 	}
 	actx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(actx, r.binary, append(r.hardenedFlags(), "archive", "--format=tar", sha)...)
+	cmd := exec.CommandContext(actx, r.binary, append(r.hardenedFlags(), "archive", "--format=tar", sha)...) // #nosec G204 -- r.binary is "git" (Open); the argv is static flags and a full sha checked above; no shell
 	cmd.Env = r.baseEnv()
 	var errb cappedBuffer
 	errb.cap = 64 << 10
@@ -343,7 +343,7 @@ func extractTar(r io.Reader, dest string, skip func(rel string) bool) error {
 		}
 		// Each file is written whole; the archive as a whole is bounded by limitedArchive. No fsync: a
 		// checkout writes thousands of files and a lost one is rewritten by the next deploy.
-		mode := os.FileMode(h.Mode).Perm() & 0o755
+		mode := os.FileMode(h.Mode).Perm() & 0o755 // #nosec G115 -- only the permission bits are kept, and truncating the int64 can't change them
 		if err := safefs.WriteFrom(dest, rel, tr, safefs.WriteOptions{Perm: mode, DirPerm: 0o750, NoSync: true}); err != nil {
 			return err
 		}

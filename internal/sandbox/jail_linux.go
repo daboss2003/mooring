@@ -155,6 +155,9 @@ func Run(ctx context.Context, c Config, ss ScriptSet, scratchDir string) (RunRes
 
 // runCapped runs argv, returning combined output truncated at capBytes.
 func runCapped(ctx context.Context, binary string, args []string, capBytes int) (string, error) {
+	// #nosec G204 -- binary is the docker CLI (sandbox.Config.Binary, "docker"); args are the jail's static
+	// hardening flags, the operator's pinned setup image and the script, which runs as `sh -c` INSIDE the
+	// throwaway container (the point of the jail). No host shell runs.
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Env = minimalDockerEnv()
 	var buf cappedBuffer

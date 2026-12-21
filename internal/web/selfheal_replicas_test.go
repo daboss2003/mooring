@@ -77,7 +77,7 @@ func TestRemediateRemovesSickCopies(t *testing.T) {
 	if err := e.srv.Remediate(context.Background(), scaledApp(), "web", selfheal.RungRecreate, selfheal.Target{Remove: []string{copyB}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(calls(), " "); got != "rm -f "+copyB {
+	if got := strings.Join(calls(), " "); got != "rm -f -- "+copyB {
 		t.Fatalf("argv = %q, want the sick copy removed", got)
 	}
 }

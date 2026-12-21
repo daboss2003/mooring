@@ -221,7 +221,7 @@ func newStore(opts Options, now func() time.Time) *Store {
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		s.log.Warn("servicelog: cannot create the log directory", "dir", s.dir, "err", err)
 	}
-	_ = os.Chmod(s.dir, 0o700)
+	_ = os.Chmod(s.dir, 0o700) // #nosec G302 -- a directory: 0700 is owner-only (x is needed to enter it)
 	s.load()
 	if opts.LegacyFile != "" {
 		s.importLegacy(opts.LegacyFile)

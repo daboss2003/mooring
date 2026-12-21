@@ -355,7 +355,7 @@ func (m *miner) offer(ev *siem.Event) {
 	b.WriteString(svc)
 	b.WriteString(msg)
 	s := b.String()
-	l := patLine{ts: ev.TS.UnixNano(), host: host, lvl: uint8(siem.LevelRank(ev.Lvl)), app: s[:len(app)],
+	l := patLine{ts: ev.TS.UnixNano(), host: host, lvl: uint8(siem.LevelRank(ev.Lvl)), app: s[:len(app)], // #nosec G115 -- LevelRank is 0..4
 		svc: s[len(app) : len(app)+len(svc)], msg: s[len(app)+len(svc):]}
 	select {
 	case m.q <- l:
@@ -902,7 +902,7 @@ func (m *miner) spike(t *ptmpl, rs *patRules, now int64) {
 	for x := cur - int64(w/time.Minute) + 1; x <= cur; x++ {
 		n += uint64(t.minCount(x))
 	}
-	if n < uint64(c.r.Count) {
+	if n < uint64(c.r.Count) { // #nosec G115 -- Count is 1..maxCount: validatePatternRule (stored rules), TestPackRulesAreValid (the pack)
 		return
 	}
 	usual, ok := m.usualOf(t, now, w)
@@ -1233,7 +1233,7 @@ func (m *miner) queueOp(op patOp) error {
 		return errBusy
 	}
 	m.ops = append(m.ops, op)
-	m.opsN.Store(int32(len(m.ops)))
+	m.opsN.Store(int32(len(m.ops))) // #nosec G115 -- at most maxAppDeletes (1024), checked above
 	return nil
 }
 

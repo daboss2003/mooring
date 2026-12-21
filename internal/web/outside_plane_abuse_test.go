@@ -1076,8 +1076,10 @@ func TestAbuseFullOutsideTableRefusesCheaplyAndKeepsExistingKeys(t *testing.T) {
 		t.Errorf("table holds %d keys after the flood", len(rl.windows))
 	}
 	// The key the table holds: served up to its limit, then refused — no new budget.
-	if !rl.allow(held) || !rl.allow(held) {
-		t.Error("a key the full table holds was refused within its budget")
+	for call := 2; call <= 3; call++ { // call 1 was made before the table filled
+		if !rl.allow(held) {
+			t.Errorf("call %d of a key the full table holds was refused within its budget of 3", call)
+		}
 	}
 	if rl.allow(held) {
 		t.Error("a key the full table holds got more than its budget")

@@ -116,8 +116,8 @@ func TestSignatureOnlyWhenLong(t *testing.T) {
 
 func TestSecretValuePatterns(t *testing.T) {
 	r := newR(t, Options{})
-	jwt := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
-	pem := "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn\n-----END RSA PRIVATE KEY-----"
+	jwt := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c" // gitleaks:allow
+	pem := "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn\n-----END RSA PRIVATE KEY-----"              // gitleaks:allow
 	cases := []struct {
 		name, in, gone, want string // want: exact output when set
 	}{
@@ -128,14 +128,14 @@ func TestSecretValuePatterns(t *testing.T) {
 		{"basic", "hdr Basic dXNlcjpwYXNzd29yZA== x", "dXNlcjpwYXNzd29yZA==", "hdr Basic [redacted] x"},
 		{"basic short decodes with colon", "Basic dTpw", "dTpw", "Basic [redacted]"},
 		{"pem", "key " + pem + " end", "MIIEow", "key [redacted] end"},
-		{"pem openssh", "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----", "b3BlbnNzaC1", "[redacted]"},
-		{"pem pkcs8", "x -----BEGIN PRIVATE KEY----- MIIEvQ -----END PRIVATE KEY-----", "MIIEvQ", "x [redacted]"},
-		{"pem pgp", "-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF\n-----END PGP PRIVATE KEY BLOCK-----", "lQOYBF", "[redacted]"},
+		{"pem openssh", "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----", "b3BlbnNzaC1", "[redacted]"}, // gitleaks:allow
+		{"pem pkcs8", "x -----BEGIN PRIVATE KEY----- MIIEvQ -----END PRIVATE KEY-----", "MIIEvQ", "x [redacted]"},                                        // gitleaks:allow
+		{"pem pgp", "-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF\n-----END PGP PRIVATE KEY BLOCK-----", "lQOYBF", "[redacted]"},                        // gitleaks:allow
 		{"pem truncated", "key -----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIBkg", "MHcCAQEEIBkg", "key [redacted]"},
 		{"aws akia", "id=AKIAIOSFODNN7EXAMPLE ok", "AKIAIOSFODNN7EXAMPLE", "id=[redacted] ok"},
-		{"aws asia", "ASIAY34FZKBOKMUTVV7A", "ASIAY34FZKBOKMUTVV7A", "[redacted]"},
+		{"aws asia", "ASIAY34FZKBOKMUTVV7A", "ASIAY34FZKBOKMUTVV7A", "[redacted]"}, // gitleaks:allow
 		{"github ghp", "GITHUB_TOKEN=ghp_" + "1234567890abcdefghijABCDEFGHIJ123456", "ghp_1234567890", ""},
-		{"github gho", "x gho_16C7e42F292c6912E7710c838347Ae178B4a y", "gho_16C7e42F", "x [redacted] y"},
+		{"github gho", "x gho_16C7e42F292c6912E7710c838347Ae178B4a y", "gho_16C7e42F", "x [redacted] y"}, // gitleaks:allow
 		{"github ghs", "ghs_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789", "ghs_aBc", "[redacted]"},
 		{"github ghu ghr", "ghu_aBcDeFgHiJkLmNoPqRsTuV ghr_aBcDeFgHiJkLmNoPqRsTuV", "Ghu", "[redacted] [redacted]"},
 		{"github pat", "github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz", "github_pat_", "[redacted]"},

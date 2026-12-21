@@ -150,7 +150,7 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 		data.BackupRows = append(data.BackupRows, backupRow{
 			ID:   rc.ID,
 			When: rc.CreatedAt,
-			Size: humanBytes(uint64(rc.SizeBytes)),
+			Size: humanBytes(uint64(max(rc.SizeBytes, 0))),
 			SHA:  sha,
 			Kind: rc.Kind, Scope: scope, Location: loc,
 		})
@@ -208,7 +208,7 @@ func (s *Server) handleBackupDownload(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
-	f, err := os.Open(s.backups.FilePath(rec))
+	f, err := os.Open(s.backups.FilePath(rec)) // #nosec G703 -- the client only picks a catalogued record by its 24-hex id (Get); FilePath is the backups dir joined with the base name of the stored file, which Mooring writes as <id>.mbk
 	if err != nil {
 		notFound(w)
 		return

@@ -133,7 +133,7 @@ func (s *Store) RevokeAppScoped(ctx context.Context, slug string) (int64, error)
 			revoked int
 		)
 		if err := rows.Scan(&t.id, &t.scopes, &revoked); err != nil {
-			rows.Close()
+			_ = rows.Close() // best effort: the Scan error is the one returned
 			return 0, err
 		}
 		t.revoked = revoked != 0
@@ -142,7 +142,7 @@ func (s *Store) RevokeAppScoped(ctx context.Context, slug string) (int64, error)
 		}
 	}
 	err = rows.Err()
-	rows.Close()
+	_ = rows.Close() // Next and Err already reported the outcome; this frees the connection for the updates
 	if err != nil {
 		return 0, err
 	}

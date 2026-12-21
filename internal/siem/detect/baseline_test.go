@@ -540,8 +540,10 @@ func TestBaselineHabitBounds(t *testing.T) {
 	if !p.known(0, valueOf("cc", "C999").h) || p.known(0, valueOf("cc", "C0").h) {
 		t.Error("the least recently seen value is the one forgotten")
 	}
-	if p.hours[hourSlot(t1, tokyo)] > 255 || p.hn > 255 || p.n != 1000 {
-		t.Errorf("hours %d, sum %d, n %d", p.hours[hourSlot(t1, tokyo)], p.hn, p.n)
+	// Every event fell in one hour: full at 255, it halves to 127 and counts on from 128, halving
+	// again every 128 events, so 1000 events leave 128 + (1000-256)%128 = 232, and the sum is that hour.
+	if h := p.hours[hourSlot(t1, tokyo)]; h != 232 || p.hn != 232 || p.n != 1000 {
+		t.Errorf("hours %d, sum %d, n %d", h, p.hn, p.n)
 	}
 	got, err := decodeHabit(p.encode(), signinCaps)
 	if err != nil || got.n != p.n || got.hn != p.hn || got.first != p.first || len(got.sets[1]) != maxNetworks {

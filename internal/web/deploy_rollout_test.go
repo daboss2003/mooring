@@ -142,7 +142,7 @@ func (d *fakeDocker) ups() []string {
 
 // fakeView is the monitor's view of one app in these tests: its initial containers, changed by the fake
 // docker's calls — a successful `up … -- <svc>` leaves one fresh, healthy copy running the service's current
-// definition and image; `rm -f <id>…` removes containers.
+// definition and image; `rm -f -- <id>…` removes containers.
 type fakeView struct {
 	docker   *fakeDocker
 	slug     string
@@ -367,7 +367,7 @@ func TestPacedDeployStartsOneServiceAtATime(t *testing.T) {
 			t.Errorf("a paced start must be exactly `up -d --no-deps --no-build -- <svc>` (no whole-project up, no --force-recreate without changed files), got %q", c)
 		}
 	}
-	if !slices.Contains(p.docker.calls(), "rm -f "+legacyCopy) {
+	if !slices.Contains(p.docker.calls(), "rm -f -- "+legacyCopy) {
 		t.Errorf("the container of the dropped legacy service must be removed by id:\n%s", strings.Join(p.docker.calls(), "\n"))
 	}
 	if held := p.held(t); len(held) != 0 {

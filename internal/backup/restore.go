@@ -54,9 +54,11 @@ func SafeExtract(tr *tar.Reader, w FileWriter, lim ExtractLimits) error {
 
 		// Only regular files and directories — NEVER a symlink, hardlink, device,
 		// FIFO, or char/block special (a symlink would redirect a later write outside
-		// the staging dir; a device is a host-resource grab).
+		// the staging dir; a device is a host-resource grab). An old archive's '\x00' regular-file
+		// type (TypeRegA) never gets here: tar.Reader reports it as TypeReg, or TypeDir for a name
+		// ending in "/".
 		switch h.Typeflag {
-		case tar.TypeReg, tar.TypeRegA:
+		case tar.TypeReg:
 		case tar.TypeDir:
 		default:
 			return fmt.Errorf("backup: archive member %q has a forbidden type %q (only regular files/dirs allowed)", h.Name, string(h.Typeflag))

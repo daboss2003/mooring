@@ -1173,11 +1173,11 @@ func (s *Server) syncCertBindings(rd string, def *definition.Definition) error {
 			if !ok {
 				return fmt.Errorf("service %q: the edge has not issued the TLS cert for %s yet — re-deploy once it is issued", name, cb.Hostname)
 			}
-			cdata, err := os.ReadFile(crt)
+			cdata, err := os.ReadFile(crt) // #nosec G304 -- findCaddyLeaf: <cert root>/<issuer dir>/<host>/<host>.crt, a regular file; host passed the definition's hostname check
 			if err != nil {
 				return fmt.Errorf("service %q cert %s: %w", name, cb.Hostname, err)
 			}
-			kdata, err := os.ReadFile(key)
+			kdata, err := os.ReadFile(key) // #nosec G304 -- as the cert above: <cert root>/<issuer dir>/<host>/<host>.key
 			if err != nil {
 				return fmt.Errorf("service %q cert %s: %w", name, cb.Hostname, err)
 			}

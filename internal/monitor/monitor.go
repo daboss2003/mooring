@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -671,6 +672,10 @@ func (m *Monitor) sampleHost(snap *Snapshot) {
 	snap.Host = s
 }
 
+// sqlInt is a byte count as an SQLite integer (signed 64-bit), held at math.MaxInt64: a count of 2^63 or
+// more (a daemon can report a cgroup with no limit as 2^64-1) would otherwise be stored as a negative number.
+func sqlInt(u uint64) int64 { return int64(min(u, math.MaxInt64)) }
+
 // persist writes the snapshot's metrics in ONE transaction (review #5) through
 // the single SQLite writer, derived from parent with a short deadline so a
 // shutdown (parent cancel) aborts cleanly. All writes are best-effort: a failed
@@ -705,7 +710,7 @@ func (m *Monitor) persist(parent context.Context, snap *Snapshot) {
 				`INSERT INTO container_metrics(ts, project, service, container_id, state, health, cpu_pct, mem_bytes, mem_limit, restart_count)
 				 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				ts, app.Project, s.Service, s.ContainerID, s.State, s.Health,
-				s.CPUPercent, int64(s.MemBytes), int64(s.MemLimit), s.RestartCount); err != nil {
+				s.CPUPercent, sqlInt(s.MemBytes), sqlInt(s.MemLimit), s.RestartCount); err != nil {
 				return
 			}
 		}
@@ -715,8 +720,8 @@ func (m *Monitor) persist(parent context.Context, snap *Snapshot) {
 			`INSERT INTO host_metrics(ts, cpu_pct, load1, mem_total, mem_used, disk_total, disk_used)
 			 VALUES(?, ?, ?, ?, ?, ?, ?)`,
 			ts, snap.Host.CPUPercent, snap.Host.Load1,
-			int64(snap.Host.MemTotal), int64(snap.Host.MemUsed),
-			int64(snap.Host.DiskTotal), int64(snap.Host.DiskUsed)); err != nil {
+			sqlInt(snap.Host.MemTotal), sqlInt(snap.Host.MemUsed),
+			sqlInt(snap.Host.DiskTotal), sqlInt(snap.Host.DiskUsed)); err != nil {
 			return
 		}
 	}

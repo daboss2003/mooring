@@ -370,7 +370,7 @@ func TestConfigApplied(t *testing.T) {
 func TestPendingAllowlistWithRefusedWildcardsLoadCount(t *testing.T) {
 	ctx := context.Background()
 	blog := WildcardCert{Domain: "blog.example.com", DNS01Provider: "cloudflare", DNS01Token: "tok-blog-0123456789"}
-	api := WildcardCert{Domain: "api.example.com", DNS01Provider: "cloudflare", DNS01Token: "tok-api-0123456789"}
+	api := WildcardCert{Domain: "api.example.com", DNS01Provider: "cloudflare", DNS01Token: "tok-api-0123456789"} // gitleaks:allow
 	const newList = "198.51.100.99/32"
 	prev := []string{"203.0.113.0/24"}
 	for _, c := range []struct {

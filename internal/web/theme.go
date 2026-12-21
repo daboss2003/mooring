@@ -34,7 +34,7 @@ func (s *Server) handleThemeCSS(w http.ResponseWriter, r *http.Request) {
 	// then fstat the OPEN descriptor (not the path) so the regular-file + size
 	// checks apply to exactly the bytes we read, closing the TOCTOU window a
 	// stat-then-read would leave (review finding).
-	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow, 0) // #nosec G304 -- a fixed name in the data dir, opened without following a link
 	if err != nil {
 		w.WriteHeader(http.StatusOK) // missing / symlink / unreadable → empty
 		return

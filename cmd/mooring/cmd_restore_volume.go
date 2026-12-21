@@ -74,7 +74,7 @@ func cmdRestoreVolume(args []string) error {
 	}
 
 	archive := cat.FilePath(rec)
-	f, err := os.Open(archive)
+	f, err := os.Open(archive) // #nosec G304 -- FilePath keeps only the base name of the catalog's file: always inside the backups directory
 	if err != nil {
 		return fmt.Errorf("open archive: %w", err)
 	}

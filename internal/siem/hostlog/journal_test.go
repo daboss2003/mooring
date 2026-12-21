@@ -309,7 +309,7 @@ func TestAbuseJournalHugeEntryDropped(t *testing.T) {
 	before := `{"__CURSOR":"s=0a1b;i=3","MESSAGE":"before"}`
 	huge := `{"__CURSOR":"s=0a1b;i=4","MESSAGE":"` + strings.Repeat("A", 100<<10) + `"}`
 	after := `{"__CURSOR":"s=0a1b;i=5","MESSAGE":"after"}`
-	bin, dir := fakeJournal(t, "printf '%s\\n' '"+before+"' '"+huge+"' '"+after+"'\nexec sleep 30")
+	bin, _ := fakeJournal(t, "printf '%s\\n' '"+before+"' '"+huge+"' '"+after+"'\nexec sleep 30")
 	stateDir := filepath.Join(t.TempDir(), "state")
 	f := journalFollower(t, bin, stateDir)
 	s := &sink{}
@@ -319,7 +319,7 @@ func TestAbuseJournalHugeEntryDropped(t *testing.T) {
 	wantLines(t, got, before, after)
 
 	// A huge last entry still moves the saved position past itself.
-	bin, dir = fakeJournal(t, "printf '%s\\n' '"+before+"' '"+huge+"'\nexec sleep 30")
+	bin, dir := fakeJournal(t, "printf '%s\\n' '"+before+"' '"+huge+"'\nexec sleep 30")
 	f = journalFollower(t, bin, stateDir)
 	s = &sink{}
 	stop = runFollower(t, f, s.emit)

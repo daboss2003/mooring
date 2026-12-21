@@ -572,16 +572,16 @@ func (s *ruleStore) load(ctx context.Context) (map[string]override, map[string]s
 	for rows.Next() {
 		var r row
 		if err := rows.Scan(&r.id, &r.js); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return nil, nil, nil, err
 		}
 		all = append(all, r)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close()
 		return nil, nil, nil, err
 	}
-	rows.Close()
+	_ = rows.Close() // a no-op: the full read closed them
 	ov, custom := map[string]override{}, map[string]storedCustom{}
 	var errs []error
 	for _, r := range all {

@@ -52,9 +52,6 @@ const (
 	caddyKeyPath  = "/usr/share/keyrings/caddy-stable-archive-keyring.asc"
 	caddyListPath = "/etc/apt/sources.list.d/caddy-stable.list"
 	caddySources  = "deb [signed-by=" + caddyKeyPath + "] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main\n"
-	// Legacy drop-in path: the base unit now grants CAP_NET_BIND_SERVICE by default, so
-	// setup no longer installs this. checkCapsActive still reads it as a fallback signal.
-	capsDst = "/etc/systemd/system/mooring.service.d/mooring-privileged-ports.conf"
 )
 
 func cmdDoctor(args []string) error {
@@ -371,7 +368,7 @@ func plan(apply, l4, restart bool, cfg *config.Config, mode setupEdgeMode) []ste
 	// CAP_NET_BIND_SERVICE is granted by the base unit now (no drop-in step needed).
 	if dockerLogsNeedCap() {
 		steps = append(steps,
-			step{"cap Docker container logs (json-file max-size=10m) in /etc/docker/daemon.json", func() error { return applyDockerLogCap(apply) }},
+			step{"cap Docker container logs (json-file max-size=10m) in /etc/docker/daemon.json", func() error { return applyDockerLogCap(apply, dockerDaemonJSON) }},
 			step{"restart docker to apply the log cap — BOUNCES running containers (run setup before deploying apps)", func() error { return run(apply, "systemctl", "restart", "docker") }},
 		)
 	}
@@ -968,7 +965,7 @@ func doctorProxyAddr(cfg *config.Config) string {
 // systemctlShow reads one property of the live mooring unit. ok=false when systemctl
 // is unavailable (so callers degrade rather than false-alarm). A var so tests can stand in for it.
 var systemctlShow = func(prop string) (string, bool) {
-	out, err := exec.Command("systemctl", "show", "mooring", "-p", prop, "--value").Output() // literal: SEC-1 safe (no -c)
+	out, err := exec.Command("systemctl", "show", "mooring", "-p", prop, "--value").Output() // #nosec G204 -- literal binary and argv, no shell (SEC-1); prop is a property name constant of the callers
 	if err != nil {
 		return "", false
 	}
@@ -1181,8 +1178,8 @@ func checkDNSPlugins(cfg *config.Config) []result {
 // already in use" cause, which otherwise shows up only as a mysterious cert failure at
 // deploy time). Literal binary, no shell — SEC-1 safe.
 func checkDistroService(name, ports string) result {
-	active, _ := exec.Command("systemctl", "is-active", name).Output()
-	enabled, _ := exec.Command("systemctl", "is-enabled", name).Output()
+	active, _ := exec.Command("systemctl", "is-active", name).Output()   // #nosec G204 -- no shell; name is "caddy" or "nginx" from the callers
+	enabled, _ := exec.Command("systemctl", "is-enabled", name).Output() // #nosec G204 -- as above
 	a, e := strings.TrimSpace(string(active)), strings.TrimSpace(string(enabled))
 	if a == "active" || e == "enabled" {
 		return result{name + " conflict", "fail",
@@ -1470,7 +1467,7 @@ var serviceProcessGroups = func() ([]string, bool) {
 	if n, err := strconv.Atoi(pid); !ok || err != nil || n <= 0 {
 		return nil, false
 	}
-	b, err := os.ReadFile(filepath.Join("/proc", pid, "status"))
+	b, err := os.ReadFile(filepath.Join("/proc", pid, "status")) // #nosec G304 -- pid parsed as a positive integer above: the path is /proc/<pid>/status
 	if err != nil {
 		return nil, false
 	}
@@ -1857,16 +1854,17 @@ func scanDockerdProcs(procRoot string) ([]dockerdProc, error) {
 			continue // not a pid dir
 		}
 		dir := filepath.Join(procRoot, e.Name())
-		comm, err := os.ReadFile(filepath.Join(dir, "comm"))
+		comm, err := os.ReadFile(filepath.Join(dir, "comm")) // #nosec G304 -- dir is procRoot/<pid>: the name parsed as an integer above
 		if err != nil || strings.TrimSpace(string(comm)) != "dockerd" {
 			continue // exited mid-scan, or another program
 		}
 		p := dockerdProc{pid: pid, uid: -1}
 		p.exe, _ = os.Readlink(filepath.Join(dir, "exe")) // EACCES unless root: leave "" and still count it
+		// #nosec G304 -- procRoot/<pid>/cgroup, as above
 		if b, err := os.ReadFile(filepath.Join(dir, "cgroup")); err == nil {
 			p.unit = cgroupUnit(string(b))
 		}
-		if b, err := os.ReadFile(filepath.Join(dir, "status")); err == nil {
+		if b, err := os.ReadFile(filepath.Join(dir, "status")); err == nil { // #nosec G304 -- procRoot/<pid>/status, as above
 			p.uid, p.nested = parseStatusIDs(string(b))
 		}
 		out = append(out, p)
@@ -2216,12 +2214,14 @@ func dockerLogsNeedCap() bool {
 	return !dockerLogRotated(b)
 }
 
-// applyDockerLogCap merges a json-file size cap into /etc/docker/daemon.json, keeping
-// every other key intact and backing up the original. A daemon RESTART (a separate
+// applyDockerLogCap merges a json-file size cap into the daemon.json at path (dockerDaemonJSON),
+// keeping every other key intact and backing up the original. A daemon RESTART (a separate
 // plan step) is needed to apply it. A daemon.json that can't be parsed is left alone
 // (warn, don't fail the run — Docker config is the operator's, we won't clobber it).
-func applyDockerLogCap(apply bool) error {
-	cur, _ := os.ReadFile(dockerDaemonJSON)
+// The new file and the backup keep the original's mode: daemon.json can hold credentials (a
+// proxy URL), and one the operator made 0600 stays 0600.
+func applyDockerLogCap(apply bool, path string) error {
+	cur, _ := os.ReadFile(path) // #nosec G304 -- path is dockerDaemonJSON (tests pass a temp file)
 	out, changed, err := withDockerLogCap(cur)
 	if err != nil {
 		fmt.Printf("       skipping: %v — set log-opts.max-size by hand\n", err)
@@ -2231,20 +2231,44 @@ func applyDockerLogCap(apply bool) error {
 		fmt.Println("       already capped (or a non-json-file driver) — nothing to do")
 		return nil
 	}
-	fmt.Printf("       write %s (+ %s.mooring.bak)\n", dockerDaemonJSON, dockerDaemonJSON)
+	fmt.Printf("       write %s (+ %s.mooring.bak)\n", path, path)
 	if !apply {
 		return nil
 	}
+	mode := fs.FileMode(0o644)
+	if fi, err := os.Stat(path); err == nil {
+		mode = fi.Mode().Perm()
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil { // #nosec G301 -- /etc/docker, Docker's config directory, 0755 as the docker packages make it
+		return err
+	}
 	if len(cur) > 0 {
-		if err := writeRootFile(dockerDaemonJSON+".mooring.bak", cur); err != nil {
+		if err := writeNewFile(path+".mooring.bak", cur, mode); err != nil {
 			return err
 		}
 	}
-	tmp := dockerDaemonJSON + ".mooring.tmp"
-	if err := writeRootFile(tmp, out); err != nil {
+	tmp := path + ".mooring.tmp"
+	if err := writeNewFile(tmp, out, mode); err != nil {
 		return err
 	}
-	return os.Rename(tmp, dockerDaemonJSON) // atomic swap
+	return os.Rename(tmp, path) // atomic swap
+}
+
+// writeNewFile replaces whatever is at path with a new file holding data, created with mode (less
+// the umask): a file left at the name by an earlier run doesn't lend it a wider mode.
+func writeNewFile(path string, data []byte, mode fs.FileMode) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode) // #nosec G304 -- path is next to dockerDaemonJSON in root's /etc/docker; O_EXCL never opens an existing file or a symlink
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // withDockerLogCap returns daemon.json with a json-file max-size/max-file cap merged
@@ -2308,7 +2332,7 @@ func runWithEnv(apply bool, env []string, name string, arg ...string) error {
 // environment; an added variable replaces an inherited one. A var so tests can stand in for apt and
 // systemctl.
 var runCmd = func(env []string, name string, arg ...string) error {
-	cmd := exec.Command(name, arg...) // fixed binary + args; no shell (SEC-1)
+	cmd := exec.Command(name, arg...) // #nosec G204 -- fixed binary + args from the setup steps (apt-get, systemctl, usermod); no shell (SEC-1)
 	if len(env) > 0 {
 		cmd.Env = append(os.Environ(), env...) // os/exec keeps the last value of a duplicated key
 	}
@@ -2334,11 +2358,13 @@ var writeCaddyRepo = func(apply bool) error {
 	return writeRootFile(caddyListPath, []byte(caddySources))
 }
 
+// writeRootFile writes Caddy's apt signing key and sources list. apt reads both as its unprivileged
+// _apt user, so they are world-readable, like the rest of /usr/share/keyrings and sources.list.d.
 func writeRootFile(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil { // #nosec G301 -- a system directory apt reads as _apt (see above)
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	return os.WriteFile(path, data, 0o644) // #nosec G306 -- a public key or a sources line that apt reads as _apt (see above)
 }
 
 func httpGet(url string) ([]byte, error) {
@@ -2371,6 +2397,6 @@ func have(bin string) bool { _, err := exec.LookPath(bin); return err == nil }
 // the distro service" step is a no-op (skipped) rather than an error on hosts that
 // don't have it. Literal binary, no shell — SEC-1 safe. A var so tests can stub it.
 var unitExists = func(unit string) bool {
-	out, err := exec.Command("systemctl", "list-unit-files", unit, "--no-legend").Output()
+	out, err := exec.Command("systemctl", "list-unit-files", unit, "--no-legend").Output() // #nosec G204 -- no shell; unit is a "<name>.service" constant of the callers
 	return err == nil && strings.TrimSpace(string(out)) != ""
 }

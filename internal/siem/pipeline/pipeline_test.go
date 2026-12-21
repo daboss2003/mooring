@@ -518,6 +518,7 @@ func TestParserPanicRecovered(t *testing.T) {
 	h.p.parse.app = func(at time.Time, app, svc, copy, text string) siem.Event {
 		if text == "boom" {
 			var m map[string]int
+			//lint:ignore SA5000 deliberate: the parser must die of a runtime panic, not an explicit panic()
 			m["x"]++ // a nil-map write: a runtime panic
 		}
 		return base(at, app, svc, copy, text)
@@ -831,7 +832,7 @@ func TestDefaultParsersAndRedactor(t *testing.T) {
 	done := make(chan struct{})
 	go func() { p.Run(ctx); close(done) }()
 	ts := time.Date(2026, 11, 23, 9, 0, 0, 0, time.UTC)
-	p.AppLine(ts.Unix(), "shop", "api", "0123456789ab", "plain text line")
+	p.AppLine(ts.Unix(), "shop", "api", "0123456789ab", "plain text line") // gitleaks:allow
 	p.Audit(ts, audit.Event{Action: "login", Actor: "owner"})
 	cancel()
 	<-done

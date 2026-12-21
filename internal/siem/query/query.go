@@ -277,6 +277,7 @@ func fieldName(name string) (string, error) {
 		key := name[2:]
 		switch {
 		case key == "":
+			//lint:ignore ST1005 the trailing "." is the f. field prefix the user typed, not punctuation
 			return "", errors.New("empty field name after f.")
 		case len(key) > siem.MaxFieldKey:
 			return "", fmt.Errorf("field name longer than %d bytes", siem.MaxFieldKey)
@@ -644,6 +645,7 @@ func eqFold(a, b string) bool {
 	if isASCII(a) && isASCII(b) {
 		return equalFoldASCII(a, b)
 	}
+	//lint:ignore SA6005 equal after ToLower, as the index lowercases (see above); EqualFold's simple folding differs (U+0130 İ vs i)
 	return strings.ToLower(a) == strings.ToLower(b)
 }
 

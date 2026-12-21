@@ -309,7 +309,7 @@ func (s *Server) handleSetupRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer os.RemoveAll(scratch)
-	_ = os.Chmod(scratch, 0o700)
+	_ = os.Chmod(scratch, 0o700) // #nosec G302 -- a directory: 0700 is owner-only (x is needed to enter it)
 
 	runID := s.setupStore.RecordRunStart(context.Background(), project, checksum, actor)
 	writeln("$ running setup script in the jail (wall-clock %s)…", s.cfg.Setup.WallClock.D())

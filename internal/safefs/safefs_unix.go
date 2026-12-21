@@ -57,17 +57,17 @@ func openDirs(op, root string, comps []string, create bool, perm fs.FileMode) (i
 		if err == unix.ENOENT && create {
 			merr := retry0(func() error { return unix.Mkdirat(fd, name, uint32(perm.Perm())) })
 			if merr != nil && merr != unix.EEXIST {
-				unix.Close(fd)
+				_ = unix.Close(fd) // a read-only directory fd: closing it can lose nothing
 				return -1, &Error{Op: op, Path: join(comps[:i+1]), Err: merr}
 			}
 			next, err = retry(func() (int, error) { return unix.Openat(fd, name, dirFlags, 0) })
 		}
 		if err != nil {
 			kind := dirFailure(fd, name, err)
-			unix.Close(fd)
+			_ = unix.Close(fd) // a read-only directory fd: closing it can lose nothing
 			return -1, &Error{Op: op, Path: join(comps[:i+1]), Err: kind}
 		}
-		unix.Close(fd)
+		_ = unix.Close(fd) // a read-only directory fd: closing it can lose nothing
 		fd = next
 	}
 	return fd, nil
@@ -251,7 +251,7 @@ func readDirNames(root string, comps []string) ([]string, error) {
 		return nil, err
 	}
 	if err := unix.SetNonblock(fd, false); err != nil {
-		unix.Close(fd)
+		_ = unix.Close(fd) // a read-only directory fd: closing it can lose nothing
 		return nil, &Error{Op: opRead, Path: join(comps), Err: err}
 	}
 	f := os.NewFile(uintptr(fd), join(comps))

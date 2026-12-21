@@ -150,6 +150,16 @@ func (s *Server) handleScalingSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	enabled := r.PostFormValue("enabled") == "on"
+	// The form's min= is only the browser's: a negative reservation gets the refusal mooring.yaml gets
+	// (definition.validateNewInput), before anything is written.
+	if sc := scalingFromForm(service, enabled, r); sc.PerReplicaMemMiB < 0 || sc.PerReplicaCPUMilli < 0 {
+		key := "per_replica_mem_mib"
+		if sc.PerReplicaMemMiB >= 0 {
+			key = "per_replica_cpu_milli"
+		}
+		http.Error(w, fmt.Sprintf("scaling %q: %s must be >= 0", service, key), http.StatusUnprocessableEntity)
+		return
+	}
 
 	if enabled {
 		// The service must exist in the running deployment, so the C4 image gate is

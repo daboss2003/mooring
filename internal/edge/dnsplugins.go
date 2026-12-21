@@ -953,10 +953,10 @@ func openRefreshRoot(dataDir string) (*os.Root, error) {
 		return nil, err
 	}
 	if fi, err := root.Lstat("bin"); err != nil {
-		root.Close()
+		_ = root.Close() // best effort: the Lstat error is the one returned
 		return nil, err
 	} else if !fi.IsDir() {
-		root.Close()
+		_ = root.Close() // best effort: the refusal is the error returned
 		return nil, errors.New("bin is not a directory (a symlink is refused)")
 	}
 	return root, nil

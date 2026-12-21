@@ -67,7 +67,7 @@ func ListDebs(dir, runningVersion string) ([]Deb, error) {
 			Name:    e.Name(),
 			Version: m[1],
 			Arch:    m[2],
-			Size:    uint64(info.Size()),
+			Size:    uint64(info.Size()), // #nosec G115 -- a regular file's size (checked above) is never negative
 			Mod:     info.ModTime(),
 			Running: run != "" && m[1] == run,
 		})

@@ -121,12 +121,6 @@ func ServiceIP(ctx context.Context, dc *docker.Client, project, service string) 
 	return ips[0], true
 }
 
-// replicaIPsByService is the *Server convenience wrapper used by the edge and L4 pool
-// discoverers (both run after the server is built).
-func (s *Server) replicaIPsByService(ctx context.Context) map[string][]string {
-	return ReplicaIPsByService(ctx, s.docker, s.log)
-}
-
 // routableUpstreamIP reports whether ip is a plausible app-container address — a
 // non-loopback, non-link-local, non-unspecified literal. This pre-filters discovery so
 // one pathological IP can't fail a whole render; edge/L4 ValidateRoute remain the

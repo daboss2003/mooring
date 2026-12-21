@@ -161,7 +161,7 @@ func (x *Enricher) swap(p *atomic.Pointer[DB], d *DB) {
 	old := p.Swap(d)
 	x.invalidate()
 	if old != nil && old != d {
-		old.Close()
+		_ = old.Close() // always nil: it drops the owner's reference
 	}
 }
 

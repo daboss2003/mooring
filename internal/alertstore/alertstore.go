@@ -344,16 +344,16 @@ func (s *Store) OpenInfraAlerts(ctx context.Context, kind string) (map[string]st
 	for rows.Next() {
 		var key, target, transition string
 		if err := rows.Scan(&key, &target, &transition); err != nil {
-			rows.Close()
+			_ = rows.Close() // best effort: the Scan error is the one returned
 			return nil, err
 		}
 		latest[key] = last{target, transition} // ordered by id: the last row per key wins
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close() // best effort: the Err error is the one returned
 		return nil, err
 	}
-	rows.Close()
+	_ = rows.Close() // Next and Err already reported the outcome
 	out := map[string]string{}
 	for key, l := range latest {
 		if l.transition == "firing" {

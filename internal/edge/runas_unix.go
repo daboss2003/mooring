@@ -53,7 +53,7 @@ func hardenCaddyCmd(cmd *exec.Cmd) error {
 	if !ok {
 		return fmt.Errorf("refusing to run caddy as root: no unprivileged account (%v) to run it as", unprivilegedUsers)
 	}
-	runAs := uint32(os.Geteuid())
+	runAs := uint32(os.Geteuid()) // #nosec G115 -- a 32-bit uid_t on unix (this file's build tag), never negative
 	if attr == nil {
 		attr = &syscall.SysProcAttr{}
 	} else {

@@ -140,7 +140,7 @@ func TestRemediateRestoresAFixedCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = calls()[1:]
-	if len(got) != 2 || got[0] != "rm -f "+lcAPI2 || !strings.Contains(got[1], " up -d --no-deps --no-build --no-recreate --scale api=2 -- api") ||
+	if len(got) != 2 || got[0] != "rm -f -- "+lcAPI2 || !strings.Contains(got[1], " up -d --no-deps --no-build --no-recreate --scale api=2 -- api") ||
 		strings.Contains(got[1], "--force-recreate") {
 		t.Fatalf("replacement argv = %q, want the sick copy removed, then `up --no-recreate --scale api=2 -- api`", got)
 	}
@@ -173,7 +173,7 @@ func TestRemediateRestoresOneCopyPerStep(t *testing.T) {
 		{"one of three", []string{lcAPI1}, nil, []string{"up -d --no-deps --no-build --no-recreate --scale api=2 -- api"}},
 		{"two of three", []string{lcAPI1, lcAPI2}, nil, []string{"up -d --no-deps --no-build --no-recreate --scale api=3 -- api"}},
 		{"replace two sick of three", []string{lcAPI1, lcAPI2, lcAPI3}, []string{lcAPI2, lcAPI3},
-			[]string{"rm -f " + lcAPI2 + " " + lcAPI3, "up -d --no-deps --no-build --no-recreate --scale api=2 -- api"}},
+			[]string{"rm -f -- " + lcAPI2 + " " + lcAPI3, "up -d --no-deps --no-build --no-recreate --scale api=2 -- api"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := lcDocker(t, "")
@@ -226,7 +226,7 @@ func TestRemediateRefusesARestoreWhenNothingIsMissing(t *testing.T) {
 	if err := e.srv.Remediate(ctx, app, "api", selfheal.RungRecreate, selfheal.Target{Remove: []string{lcAPI3}, Restore: true}); err != nil {
 		t.Fatal(err)
 	}
-	if got := calls(); len(got) != 1 || got[0] != "rm -f "+lcAPI3 {
+	if got := calls(); len(got) != 1 || got[0] != "rm -f -- "+lcAPI3 {
 		t.Fatalf("calls = %q, want only the sick copy removed", got)
 	}
 }

@@ -33,16 +33,21 @@ Any change touching one of these re-triggers the relevant security gates (see
 
 ## Required checks
 
-CI enforces the static-assurance gate (see [docs/security.md](./docs/security.md)):
+CI runs `scripts/security-gate.sh` on every push to `main` and every pull request (see
+[docs/security.md](./docs/security.md)); run it locally before you open a PR:
 
-- `govulncheck`, `gosec`, `staticcheck`, `go vet` — clean.
-- Custom lint rules (must stay green): no `exec.Command` with request/DB/app-derived args outside the
-  compose validator; no `sh -c`; no un-confined path from external input; no `text/template` /
-  `template.HTML` on app-controlled content; no secret type whose `String()`/`MarshalJSON` isn't
-  redacted; no outbound client that isn't the host-pinned SSRF-safe one.
-- `gitleaks` over full history; `trivy`/`grype` with zero Critical/High that has a fix.
-- Tests, including the abuse-test suite (allowlist/XFF bypass, SSRF-to-metadata, the edge-editor
-  abuse tests, the git checkout-time RCE tests, the setup-sandbox escape test).
+- `go vet`, `go build` and the tests, including the abuse tests (allowlist/XFF bypass,
+  SSRF-to-metadata, the edge-editor abuse tests, the git checkout-time RCE tests, the setup-sandbox
+  escape test), and a short run of each fuzz target.
+- `govulncheck` (no reachable vulnerability), `staticcheck` and `gosec` — clean. A `gosec` finding that
+  is not a problem gets an inline `// #nosec Gxxx -- reason`.
+- `gitleaks` over the full history, and `trivy fs` with no High or Critical finding. A test value
+  that looks like a credential carries an inline `gitleaks:allow`.
+
+Review rules (checked in review, not by a tool): no `exec.Command` with request/DB/app-derived args
+outside the compose validator; no `sh -c`; no un-confined path from external input; no
+`text/template` / `template.HTML` on app-controlled content; no secret type whose
+`String()`/`MarshalJSON` isn't redacted; no outbound client that isn't the host-pinned SSRF-safe one.
 
 ## Workflow
 

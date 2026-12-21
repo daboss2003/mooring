@@ -63,7 +63,7 @@ func (s *Server) handleServiceMetricsHistory(w http.ResponseWriter, r *http.Requ
 			var p serviceMetricPoint
 			var mem float64 // AVG() returns a float even over integer bytes
 			if err := rows.Scan(&p.T, &p.CPU, &mem, &p.MemLimit); err != nil {
-				rows.Close()
+				_ = rows.Close() // best effort: the Scan error is the one answered
 				http.Error(w, "internal error", http.StatusInternalServerError)
 				return
 			}
@@ -71,11 +71,11 @@ func (s *Server) handleServiceMetricsHistory(w http.ResponseWriter, r *http.Requ
 			rev = append(rev, p)
 		}
 		if err := rows.Err(); err != nil {
-			rows.Close()
+			_ = rows.Close() // best effort: the Err error is the one answered
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
-		rows.Close()
+		_ = rows.Close() // every row was read and Err was nil: nothing is left to fail
 		out.Points = make([]serviceMetricPoint, 0, len(rev))
 		for i := len(rev) - 1; i >= 0; i-- {
 			out.Points = append(out.Points, rev[i])

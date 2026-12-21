@@ -91,12 +91,12 @@ func writeConfined(staging string, f File) error {
 		mode = 0o640
 	}
 	// O_EXCL: staging is freshly created, so no pre-existing file/symlink to follow.
-	fd, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	fd, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode) // #nosec G304 -- dest is confined to staging by the Clean/Rel checks above
 	if err != nil {
 		return fmt.Errorf("provision: write %q: %w", clean, err)
 	}
 	if _, err := fd.Write(f.Data); err != nil {
-		fd.Close()
+		_ = fd.Close() // best effort: the write error is the one returned, and the staging dir is discarded
 		return err
 	}
 	return fd.Close()

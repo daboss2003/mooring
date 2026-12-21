@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -130,6 +131,81 @@ func TestWithDockerLogCap(t *testing.T) {
 	}
 	if _, _, err := withDockerLogCap([]byte(`not json`)); err == nil {
 		t.Error("invalid daemon.json should error (so we never clobber it)")
+	}
+}
+
+// daemon.json can hold credentials (a proxy URL with a password): the capped file and the backup
+// keep the mode of the file they replace, even over an earlier backup or temp file that was wider.
+func TestApplyDockerLogCapKeepsTheMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix file modes")
+	}
+	perm := func(path string) fs.FileMode {
+		t.Helper()
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.Mode().Perm()
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "daemon.json")
+	orig := []byte(`{"proxies":{"http-proxy":"http://user:secret@proxy.example:3128"}}`)
+	if err := os.WriteFile(path, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, leftover := range []string{path + ".mooring.bak", path + ".mooring.tmp"} {
+		if err := os.WriteFile(leftover, []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(leftover, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var err error
+	captureStdout(t, func() { err = applyDockerLogCap(true, path) })
+	if err != nil {
+		t.Fatalf("applyDockerLogCap: %v", err)
+	}
+	if b, _ := os.ReadFile(path); !dockerLogRotated(b) || !bytes.Contains(b, []byte("secret@proxy")) {
+		t.Errorf("daemon.json = %s, want the cap merged into the original", b)
+	}
+	if got := perm(path); got != 0o600 {
+		t.Errorf("daemon.json is %#o, want the original's 0600", got)
+	}
+	if b, _ := os.ReadFile(path + ".mooring.bak"); !bytes.Equal(b, orig) {
+		t.Errorf("backup = %s, want the original", b)
+	}
+	if got := perm(path + ".mooring.bak"); got != 0o600 {
+		t.Errorf("the backup is %#o, want the original's 0600", got)
+	}
+	if _, err := os.Stat(path + ".mooring.tmp"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the temp file is left behind: %v", err)
+	}
+
+	// No daemon.json yet: a new one, 0644 at most (the umask may take more), and no backup.
+	dir = t.TempDir()
+	path = filepath.Join(dir, "daemon.json")
+	captureStdout(t, func() { err = applyDockerLogCap(true, path) })
+	if err != nil {
+		t.Fatalf("applyDockerLogCap, no file: %v", err)
+	}
+	if b, _ := os.ReadFile(path); !dockerLogRotated(b) {
+		t.Errorf("new daemon.json = %s, want the cap", b)
+	}
+	if got := perm(path); got&^0o644 != 0 {
+		t.Errorf("new daemon.json is %#o, want 0644 at most", got)
+	}
+	if _, err := os.Stat(path + ".mooring.bak"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a backup of nothing: %v", err)
+	}
+
+	// The dry run writes nothing.
+	dir = t.TempDir()
+	path = filepath.Join(dir, "daemon.json")
+	captureStdout(t, func() { err = applyDockerLogCap(false, path) })
+	if _, serr := os.Stat(path); err != nil || !errors.Is(serr, fs.ErrNotExist) {
+		t.Errorf("dry run: err %v, daemon.json %v", err, serr)
 	}
 }
 
@@ -1456,7 +1532,7 @@ func TestOwnedBuildFailureHint(t *testing.T) {
 			return nil
 		})
 		opts := stubOwnedInstall(t)
-		done, err, out := applyEdgeSteps(t, false, cfg)
+		done, out, err := applyEdgeSteps(t, false, cfg)
 		if err != nil || done != (applied{}) || len(*opts) != 1 || len((*opts)[0].WantModules) != 0 {
 			t.Fatalf("err=%v done=%+v installs=%+v; want one failed plugin-less install", err, done, *opts)
 		}
@@ -1475,7 +1551,7 @@ func TestOwnedBuildFailureHint(t *testing.T) {
 		stubUnits(t)
 		stubRunCmd(t, nil)
 		opts := stubOwnedInstall(t)
-		done, err, out := applyEdgeSteps(t, false, cfg)
+		done, out, err := applyEdgeSteps(t, false, cfg)
 		if err != nil || done != (applied{}) || len(*opts) != 1 || !reflect.DeepEqual((*opts)[0].WantModules, []string{"dns.providers.cloudflare"}) {
 			t.Fatalf("err=%v done=%+v installs=%+v; want one failed plugin build", err, done, *opts)
 		}
@@ -1522,7 +1598,7 @@ const (
 func setupCheckConfig(t *testing.T) *config.Config {
 	t.Helper()
 	_, cfg := caddyHost(t)
-	cfg.EncryptionKey = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+	cfg.EncryptionKey = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=" // gitleaks:allow
 	cfg.IPAllowlist = []string{"203.0.113.0/24"}
 	cfg.Admin.Subdomain = "admin"
 	cfg.Edge.ACMEEmail = "ops@example.com"
@@ -1874,7 +1950,7 @@ func TestOwnedCaddyInstallChecksTheEdgeConfig(t *testing.T) {
 				owned := edge.OwnedCaddyPath(opt.DataDir)
 				return owned, os.Rename(cand, owned)
 			}
-			done, err, out := applyEdgeSteps(t, false, cfg)
+			done, out, err := applyEdgeSteps(t, false, cfg)
 			if err != nil || checked != 1 {
 				t.Fatalf("err=%v checked=%d; want setup to go on after checking the build once", err, checked)
 			}
@@ -1985,7 +2061,7 @@ func TestSetupEdgeNote(t *testing.T) {
 func TestUpgradeSystemCaddyStep(t *testing.T) {
 	wantArgv := []string{"DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l",
 		"apt-get", "install", "-y", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold", "caddy"}
-	upgrade := func(t *testing.T, apply bool, apt func(sys string) error) (error, [][]string, string) {
+	upgrade := func(t *testing.T, apply bool, apt func(sys string) error) ([][]string, string, error) {
 		t.Helper()
 		dir, cfg := caddyHost(t)
 		sys := filepath.Join(dir, "caddy")
@@ -1999,11 +2075,11 @@ func TestUpgradeSystemCaddyStep(t *testing.T) {
 		}
 		var err error
 		out := captureStdout(t, func() { err = steps[i].do() })
-		return err, *calls, out
+		return *calls, out, err
 	}
 
 	t.Run("upgraded", func(t *testing.T) {
-		err, calls, out := upgrade(t, true, func(sys string) error {
+		calls, out, err := upgrade(t, true, func(sys string) error {
 			fakeCaddy(t, sys, "v2.11.2 h1:x") // apt replaced the distribution's build
 			return nil
 		})
@@ -2019,7 +2095,7 @@ func TestUpgradeSystemCaddyStep(t *testing.T) {
 	})
 
 	t.Run("apt kept the distribution's build", func(t *testing.T) {
-		err, _, _ := upgrade(t, true, func(string) error { return nil })
+		_, _, err := upgrade(t, true, func(string) error { return nil })
 		var warn stepWarning
 		if !errors.As(err, &warn) {
 			t.Fatalf("do() = %v, want a stepWarning", err)
@@ -2032,7 +2108,7 @@ func TestUpgradeSystemCaddyStep(t *testing.T) {
 	// The upgrade is optional: apt failing (its lock held by unattended-upgrades, the repo unreachable, a
 	// held package) leaves the old Caddy in place and must not stop the rest of setup.
 	t.Run("apt failed", func(t *testing.T) {
-		err, _, _ := upgrade(t, true, func(string) error { return errors.New("exit status 100") })
+		_, _, err := upgrade(t, true, func(string) error { return errors.New("exit status 100") })
 		var warn stepWarning
 		if !errors.As(err, &warn) {
 			t.Fatalf("do() = %v, want a stepWarning", err)
@@ -2043,7 +2119,7 @@ func TestUpgradeSystemCaddyStep(t *testing.T) {
 	})
 
 	t.Run("dry run", func(t *testing.T) {
-		err, calls, out := upgrade(t, false, func(string) error { t.Error("the dry run ran apt"); return nil })
+		calls, out, err := upgrade(t, false, func(string) error { t.Error("the dry run ran apt"); return nil })
 		if err != nil || len(calls) != 0 {
 			t.Errorf("dry run: err=%v ran %v", err, calls)
 		}
@@ -2124,12 +2200,12 @@ func TestServiceRunningEdge(t *testing.T) {
 
 // applyEdgeSteps applies the Caddy and nginx steps of `setup --yes` with apt, systemctl, the Caddy repo
 // and the owned-build download stood in for, and returns what applySteps reported and printed.
-func applyEdgeSteps(t *testing.T, l4 bool, cfg *config.Config) (applied, error, string) {
+func applyEdgeSteps(t *testing.T, l4 bool, cfg *config.Config) (applied, string, error) {
 	t.Helper()
 	var done applied
 	var err error
 	out := captureStdout(t, func() { done, err = applySteps(os.Stdout, edgeOnly(planned(true, l4, cfg))) })
-	return done, err, out
+	return done, out, err
 }
 
 // `setup --yes` on a host with the distribution's 2.6.2 and edge.trusted_proxies set. The upgrade is
@@ -2168,7 +2244,7 @@ func TestApplyCaddyUpgrade(t *testing.T) {
 			}
 			return nil
 		})
-		done, err, out := applyEdgeSteps(t, false, cfg)
+		done, out, err := applyEdgeSteps(t, false, cfg)
 		if err != nil || done != (applied{systemCaddyUpgraded: true}) || *owned != 0 {
 			t.Errorf("err=%v done=%+v owned installs=%d; want the upgrade counted and no owned build", err, done, *owned)
 		}
@@ -2182,7 +2258,7 @@ func TestApplyCaddyUpgrade(t *testing.T) {
 
 	t.Run("apt kept 2.6.2: the owned build is installed", func(t *testing.T) {
 		cfg, _, _, owned := host(t, nil, nil)
-		done, err, out := applyEdgeSteps(t, false, cfg)
+		done, out, err := applyEdgeSteps(t, false, cfg)
 		if err != nil || done != (applied{ownedCaddy: true}) || *owned != 1 {
 			t.Errorf("err=%v done=%+v owned installs=%d; want only the owned build counted", err, done, *owned)
 		}
@@ -2198,7 +2274,7 @@ func TestApplyCaddyUpgrade(t *testing.T) {
 			}
 			return nil
 		})
-		done, err, out := applyEdgeSteps(t, false, cfg)
+		done, out, err := applyEdgeSteps(t, false, cfg)
 		if err != nil || done != (applied{ownedCaddy: true}) || *owned != 1 {
 			t.Errorf("err=%v done=%+v owned installs=%d; want setup to go on to the owned build", err, done, *owned)
 		}
@@ -2212,7 +2288,7 @@ func TestApplyCaddyUpgrade(t *testing.T) {
 
 	t.Run("the Caddy repo couldn't be added: the upgrade is skipped, setup goes on", func(t *testing.T) {
 		cfg, _, calls, owned := host(t, errors.New("fetch Caddy signing key: dial tcp: i/o timeout"), nil)
-		done, err, out := applyEdgeSteps(t, false, cfg)
+		done, out, err := applyEdgeSteps(t, false, cfg)
 		if err != nil || done != (applied{ownedCaddy: true}) || *owned != 1 {
 			t.Errorf("err=%v done=%+v owned installs=%d", err, done, *owned)
 		}
@@ -2232,7 +2308,7 @@ func TestApplyCaddyUpgrade(t *testing.T) {
 			}
 			return nil
 		})
-		done, err, out := applyEdgeSteps(t, false, cfg)
+		done, out, err := applyEdgeSteps(t, false, cfg)
 		if err != nil || done != (applied{ownedCaddy: true}) || *owned != 1 {
 			t.Errorf("err=%v done=%+v owned installs=%d", err, done, *owned)
 		}
@@ -2247,7 +2323,7 @@ func TestApplyCaddyUpgrade(t *testing.T) {
 	t.Run("the owned build failed too", func(t *testing.T) {
 		cfg, _, _, _ := host(t, nil, nil)
 		failed := stubInstallOwnedCaddy(t, stepWarning{errors.New("download: no route to host"), "Mooring retries it at startup."})
-		done, err, _ := applyEdgeSteps(t, false, cfg)
+		done, _, err := applyEdgeSteps(t, false, cfg)
 		if err != nil || done != (applied{}) || *failed != 1 {
 			t.Errorf("err=%v done=%+v attempts=%d; a failed build must not count as installed", err, done, *failed)
 		}
@@ -2265,7 +2341,7 @@ func TestApplyCaddyInstallFailureStopsSetup(t *testing.T) {
 		}
 		return nil
 	})
-	_, err, _ := applyEdgeSteps(t, false, cfg)
+	_, _, err := applyEdgeSteps(t, false, cfg)
 	if err == nil || !strings.Contains(err.Error(), `step "install caddy" failed: exit status 100`) {
 		t.Errorf("err = %v, want the install to stop setup", err)
 	}
@@ -2282,7 +2358,7 @@ func TestSetupAptCommandsAreNonInteractive(t *testing.T) {
 	stubUnits(t, "caddy.service", "nginx.service")
 	stubWriteCaddyRepo(t, nil)
 	calls := stubRunCmd(t, nil)
-	if _, err, _ := applyEdgeSteps(t, true, cfg); err != nil {
+	if _, _, err := applyEdgeSteps(t, true, cfg); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{

@@ -36,7 +36,6 @@ type sample struct {
 	Name     string            `yaml:"name"`
 	Untagged string            // key "untagged"
 	Skipped  string            `yaml:"-"`
-	hidden   string            //nolint:unused // an unexported field is not a key
 	Flag     *bool             `yaml:"flag,omitempty"`
 	Ratio    float64           `yaml:"ratio"`
 	Size     uint16            `yaml:"size"`
@@ -51,6 +50,9 @@ type sample struct {
 	Flat     flat              `yaml:",inline"`
 	Embedded                   // yaml.v3 does not flatten it: the key is "embedded"
 	Gone     string            `yaml:"gone"`
+
+	//lint:ignore U1000 an unexported field is not a key: sampleSchema and TestKeysAreTheStrictDecoders check that
+	hidden string
 }
 
 func sampleOptions() Options {

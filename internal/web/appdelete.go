@@ -152,6 +152,8 @@ func (s *Server) deleteRunning(slug string) bool { return s.heldDownByDeploy(slu
 //     errs holds any non-fatal cleanup failures (e.g. a leftover DB row). Identity rows
 //     (git config / provision registry) are deleted LAST so a mid-teardown failure
 //     still leaves the app discoverable for an idempotent retry.
+//
+//lint:ignore ST1008 two errors on purpose: the gate error is the one callers must act on, so it comes first
 func (s *Server) teardownApp(ctx context.Context, slug string) (error, []error) {
 	// Detach from the request context and give the teardown its own deadline. Otherwise, if the
 	// operator's browser disconnects mid-`down` (or the box is slow under load), the request context is

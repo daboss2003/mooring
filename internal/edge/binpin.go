@@ -705,8 +705,8 @@ func writeCaddySums(root *os.Root, sums []string, macKey []byte, owner *Owner) e
 		return werr
 	}
 	if d, err := root.Open("bin"); err == nil {
-		_ = d.Sync() // the rename itself; not every filesystem can sync a directory
-		d.Close()
+		_ = d.Sync()  // the rename itself; not every filesystem can sync a directory
+		_ = d.Close() // read-only directory handle: nothing to lose
 	}
 	return nil
 }
@@ -723,19 +723,19 @@ func lockBinDir(ctx context.Context, root *os.Root) (unlock func(), err error) {
 	for {
 		ok, err := tryLockDir(d)
 		if err != nil {
-			d.Close()
+			_ = d.Close() // best effort: the lock error is the one returned
 			return nil, fmt.Errorf("edge: lock the bin directory: %w", err)
 		}
 		if ok {
-			return func() { d.Close() }, nil // closing the descriptor releases the lock
+			return func() { _ = d.Close() }, nil // closing the descriptor releases the lock
 		}
 		if time.Now().After(deadline) {
-			d.Close()
+			_ = d.Close() // best effort: the timeout is the error returned
 			return nil, errors.New("edge: another Caddy build install holds the bin directory's lock")
 		}
 		select {
 		case <-ctx.Done():
-			d.Close()
+			_ = d.Close() // best effort: the context's error is the one returned
 			return nil, ctx.Err()
 		case <-time.After(50 * time.Millisecond):
 		}

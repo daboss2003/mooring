@@ -71,8 +71,12 @@ func New(binary, image string, timeout time.Duration) *Scanner {
 
 // ScanImage scans an image reference pulled from its REGISTRY (no local Docker
 // access — Trivy resolves the ref itself). Good for upstream `image:` services and
-// pinned base images.
+// pinned base images. A ref that starts with "-" is refused without running anything: Trivy would
+// read it as a flag (mooring.yaml's image check allows a leading "-").
 func (s *Scanner) ScanImage(ctx context.Context, ref string) (Report, error) {
+	if strings.HasPrefix(ref, "-") {
+		return Report{}, fmt.Errorf("imagescan: image reference %q starts with \"-\"", ref)
+	}
 	name, err := newScanName()
 	if err != nil {
 		return Report{}, err
@@ -171,6 +175,10 @@ func (s *Scanner) lstatPath(p string) (fs.FileInfo, error) {
 func (s *Scanner) run(ctx context.Context, name string, args []string, read func(io.Reader) error) error {
 	rc, cancel := context.WithTimeout(ctx, s.timeout+30*time.Second)
 	defer cancel()
+	// #nosec G204 -- s.binary is the docker CLI (New) and no shell runs. args are runArgs + trivyArgs (static
+	// flags, a generated container name, the pinned image), the mounts (ScanFS's app checkout dir, or host
+	// paths checkMount accepted) and a target: an image ref ScanImage checked can't be read as a flag,
+	// "/scan", or hostRoot.
 	cmd := exec.CommandContext(rc, s.binary, args...)
 	cmd.Env = minimalEnv()
 	// Intentional: a stop (a limit, the timeout, shutdown) is SIGTERM, not exec's default SIGKILL.

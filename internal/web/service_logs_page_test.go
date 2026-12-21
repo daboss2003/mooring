@@ -40,7 +40,7 @@ func TestLogLevel(t *testing.T) {
 	}
 	for _, c := range cases {
 		if got := logLevel(c.in); got != c.want {
-			t.Errorf("logLevel(%q) = %q, want %q", short(c.in), got, c.want)
+			t.Errorf("logLevel(%q) = %q, want %q", shortLine(c.in), got, c.want)
 		}
 	}
 }

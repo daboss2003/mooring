@@ -579,7 +579,7 @@ func removeStaleDownloads(root *os.Root, dir string) {
 		return
 	}
 	entries, _ := d.ReadDir(-1)
-	d.Close()
+	_ = d.Close() // read-only directory handle: nothing to lose
 	for _, e := range entries {
 		if !strings.HasPrefix(e.Name(), "caddy.new") && !strings.HasPrefix(e.Name(), "caddy.sums.tmp.") {
 			continue
@@ -698,7 +698,7 @@ func runCaddy(ctx context.Context, bin string, args ...string) ([]byte, error) {
 	}
 	cctx, cancel := context.WithTimeout(ctx, caddyCmdTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, bin, args...)
+	cmd := exec.CommandContext(cctx, bin, args...) // #nosec G204 -- bin is the Caddy the edge runs (the system caddy or the Mooring-owned build) and args are literals (version, list-modules); no shell, and hardenCaddyCmd below
 	cmd.Env = []string{"HOME=" + os.TempDir()}
 	cmd.Dir = "/" // traversable by the dropped-to account, whatever the caller's cwd
 	// Never as root, no controlling terminal, the whole group killed on timeout (hardenCaddyCmd).

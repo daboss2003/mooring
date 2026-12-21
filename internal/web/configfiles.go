@@ -445,7 +445,7 @@ func atomicWrite(dest string, data []byte, mode os.FileMode, runDir string) erro
 		return err
 	}
 	// runDir itself is Mooring's own path: created if missing, as this always did.
-	if err := os.MkdirAll(runDir, 0o755); err != nil {
+	if err := os.MkdirAll(runDir, 0o755); err != nil { // #nosec G301 -- only creates a missing run dir (a deploy makes it 0700 first); other host users are kept out by the 0700 apps root above it
 		return err
 	}
 	return safefs.WriteFile(filepath.Clean(runDir), rel, data, safefs.WriteOptions{Perm: mode, DirPerm: 0o755})

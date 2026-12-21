@@ -100,6 +100,44 @@ func TestPollDiscoversAppsAndPersists(t *testing.T) {
 	}
 }
 
+// A memory limit past what an SQLite integer holds (2^64-1, how a cgroup with no limit can be reported) is
+// stored as the largest integer, never as the negative number with the same bits.
+func TestPollStoresHugeByteCountsAsLargest(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"Version":"26.1.0"}`))
+	})
+	mux.HandleFunc("/containers/json", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`[{"Id":"abc","Names":["/shop-web-1"],"Image":"nginx","State":"running","Status":"Up",
+			"Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"web"}}]`))
+	})
+	mux.HandleFunc("/containers/abc/json", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"Id":"abc","State":{"Status":"running","Running":true}}`))
+	})
+	mux.HandleFunc("/containers/abc/stats", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"cpu_stats":{"cpu_usage":{"total_usage":2000},"system_cpu_usage":100000,"online_cpus":2},
+			"precpu_stats":{},"memory_stats":{"usage":1048576,"limit":18446744073709551615,"stats":{}}}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	db, err := store.Open(filepath.Join(t.TempDir(), "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	m := New(db, docker.New(strings.TrimPrefix(srv.URL, "http://")), hostmon.New("/"), time.Second, time.Hour, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	if snap := m.pollOnce(context.Background()); len(snap.Apps) != 1 || snap.Apps[0].Services[0].MemLimit != math.MaxUint64 {
+		t.Fatalf("the fake daemon's limit did not reach the snapshot: %+v", snap.Apps)
+	}
+	var limit, used int64
+	if err := db.QueryRow(`SELECT mem_limit, mem_bytes FROM container_metrics WHERE container_id='abc'`).Scan(&limit, &used); err != nil {
+		t.Fatal(err)
+	}
+	if limit != math.MaxInt64 || used != 1048576 {
+		t.Errorf("stored mem_limit %d, mem_bytes %d; want %d and 1048576", limit, used, int64(math.MaxInt64))
+	}
+}
+
 func TestPollDockerDownIsGraceful(t *testing.T) {
 	db, err := store.Open(filepath.Join(t.TempDir(), "m.db"))
 	if err != nil {

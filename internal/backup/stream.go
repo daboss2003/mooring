@@ -145,7 +145,7 @@ func writeChunk(dst io.Writer, aead cipher.AEAD, pt, streamID []byte, idx uint64
 	}
 	ct := aead.Seal(nil, nonce, pt, aad(streamID, idx, final))
 	var lenbuf [4]byte
-	binary.BigEndian.PutUint32(lenbuf[:], uint32(len(ct)))
+	binary.BigEndian.PutUint32(lenbuf[:], uint32(len(ct))) // #nosec G115 -- pt is at most chunkSize (64 KiB, Encrypt's buffer), so len(ct) <= chunkSize+tagLen
 	if _, err := dst.Write(lenbuf[:]); err != nil {
 		return err
 	}

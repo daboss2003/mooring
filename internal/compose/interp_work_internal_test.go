@@ -113,7 +113,7 @@ func TestAbuse_DotEnvBoundNamesNoKeyFromAValue(t *testing.T) {
 	for i := 0; i < 1023; i++ {
 		b.WriteString("R" + strings.Repeat("0", 4-len(itoa(i))) + itoa(i) + "=$X\n")
 	}
-	b.WriteString("PEM='-----BEGIN PRIVATE KEY-----\n" + strings.Repeat("QUJDREVGR0hJSktMTU5PUFFSU1RVVldY\n", 30) + "TOPSECRETTAIL==\n-----END PRIVATE KEY-----'\n")
+	b.WriteString("PEM='-----BEGIN PRIVATE KEY-----\n" + strings.Repeat("QUJDREVGR0hJSktMTU5PUFFSU1RVVldY\n", 30) + "TOPSECRETTAIL==\n-----END PRIVATE KEY-----'\n") // gitleaks:allow
 	data := []byte(b.String())
 
 	stmts, literal := composeDotEnvStatements(string(data))

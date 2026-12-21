@@ -90,7 +90,7 @@ func (s *Scanner) removeContainer(ctx context.Context, name string) {
 	// scan timed out or Mooring is shutting down), and bounded by its own timeout.
 	rc, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
 	defer cancel()
-	cmd := exec.CommandContext(rc, s.binary, removeArgs(name)...)
+	cmd := exec.CommandContext(rc, s.binary, removeArgs(name)...) // #nosec G204 -- the docker CLI with `rm -f <name>`, name checked against scanNameRE above; no shell
 	cmd.Env = minimalEnv()
 	cmd.WaitDelay = 2 * time.Second // a child of a killed docker CLI that holds stderr can't hang Wait
 	stderr := &tailWriter{max: 4 << 10}

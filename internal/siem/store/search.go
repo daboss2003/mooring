@@ -75,7 +75,7 @@ var errGone = errors.New("store: segment removed")
 // when the file was removed since the snapshot; an unreadable or damaged file yields what decoded
 // and no error. The line is only valid during the call.
 func readSegment(ctx context.Context, path string, size int64, budget *int64, buf []byte, fn func(n int, line []byte) bool) error {
-	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow, 0) // #nosec G304 -- the segment directory and a name segName made or parseSegName accepted; O_NOFOLLOW refuses a link
 	if errors.Is(err, fs.ErrNotExist) {
 		return errGone
 	}

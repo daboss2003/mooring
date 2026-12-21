@@ -122,7 +122,7 @@ func (ff *fileFollower) step() {
 		ff.last.Offset = c.done
 		if err != nil {
 			// Not flushed: a reopen of the same file resumes at last.Offset and reads it again.
-			c.f.Close()
+			_ = c.f.Close() // read-only: a close error loses nothing
 			ff.cur, ff.nextOpen = nil, now.Add(ff.f.retry)
 			ff.f.setErr(ff.si, errText(err), "path", ff.path)
 		}
@@ -184,7 +184,7 @@ func (ff *fileFollower) open(now time.Time) {
 func (ff *fileFollower) closePrev(q *quota) {
 	_ = ff.prev.read(ff.buf, q, ff.line)
 	ff.prev.flush(ff.line) // nothing else will finish its last line
-	ff.prev.f.Close()
+	_ = ff.prev.f.Close()  // read-only: a close error loses nothing
 	ff.prev = nil
 }
 
@@ -196,7 +196,7 @@ func (ff *fileFollower) close() {
 		ff.closePrev(&q)
 	}
 	if ff.cur != nil {
-		ff.cur.f.Close()
+		_ = ff.cur.f.Close() // read-only: a close error loses nothing
 		ff.cur = nil
 	}
 	ff.persist(ff.f.now(), true)
@@ -370,11 +370,11 @@ func openLog(path string, confine bool) (*tail, int64, error) {
 	}
 	fi, err := f.Stat()
 	if err != nil {
-		f.Close()
+		_ = f.Close() // read-only: a close error loses nothing
 		return nil, 0, err
 	}
 	if !fi.Mode().IsRegular() {
-		f.Close()
+		_ = f.Close() // read-only: a close error loses nothing
 		return nil, 0, refusedError("not a regular file")
 	}
 	dev, ino := devIno(fi)
@@ -406,7 +406,7 @@ func underVarLog(real string) bool {
 
 func devIno(fi os.FileInfo) (dev, ino uint64) {
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		return uint64(st.Dev), st.Ino // Dev is int32 on darwin
+		return uint64(st.Dev), st.Ino // #nosec G115 -- an identity, only compared: Dev is int32 on darwin (sign-extended the same way each time), uint64 on Linux
 	}
 	return 0, 0
 }

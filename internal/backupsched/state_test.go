@@ -102,20 +102,6 @@ func (a *alertRec) fn(al Alert) {
 	a.msgs = append(a.msgs, al.Level+" "+al.Title)
 }
 
-// uploads is what was sent about off-box uploads of volume backups (keys "upload:…"), without
-// the "failed:…" alerts about making the backup.
-func (a *alertRec) uploads() []Alert {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	var out []Alert
-	for _, al := range a.all {
-		if strings.HasPrefix(al.Key, "upload:") {
-			out = append(out, al)
-		}
-	}
-	return out
-}
-
 func (a *alertRec) n() int { a.mu.Lock(); defer a.mu.Unlock(); return len(a.msgs) }
 
 func stateRunner(t *testing.T, b *memBucket, al *alertRec, clock *time.Time) *StateRunner {

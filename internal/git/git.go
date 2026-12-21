@@ -62,7 +62,7 @@ const archiveAttributes = "# Written by Mooring: the run dir gets each file of a
 func writeArchiveAttributes(dir string) error {
 	info := filepath.Join(dir, "info")
 	path := filepath.Join(info, "attributes")
-	if b, err := os.ReadFile(path); err == nil && string(b) == archiveAttributes {
+	if b, err := os.ReadFile(path); err == nil && string(b) == archiveAttributes { // #nosec G304 -- path is info/attributes in the object store dir Mooring owns
 		return nil
 	}
 	if err := os.MkdirAll(info, 0o700); err != nil {
@@ -124,6 +124,9 @@ func (r *Repo) baseEnv(extra ...string) []string {
 
 // run executes a hardened git command, capping stdout/stderr.
 func (r *Repo) run(ctx context.Context, env []string, args ...string) (stdout, stderr []byte, err error) {
+	// #nosec G204 -- r.binary is "git" (Open) and no shell runs. args are static flags, shas and refs
+	// Mooring resolved itself (a rollback's commit is checked to be a full sha), repo paths after "--" or
+	// behind "<sha>:", and a repo URL that ValidateRepoURL accepted.
 	cmd := exec.CommandContext(ctx, r.binary, append(r.hardenedFlags(), args...)...)
 	cmd.Env = r.baseEnv(env...)
 	var out, errb cappedBuffer

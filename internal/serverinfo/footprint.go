@@ -79,7 +79,7 @@ func dirSize(ctx context.Context, root string) (bytes uint64, files int, partial
 			return nil
 		}
 		if info, err := d.Info(); err == nil {
-			bytes += uint64(info.Size())
+			bytes += uint64(info.Size()) // #nosec G115 -- a regular file's size (checked above) is never negative
 			files++
 		}
 		return nil

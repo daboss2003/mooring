@@ -148,6 +148,9 @@ func fetchStateBackup(ctx context.Context, cfg *config.Config, which string, std
 	// The download and the decrypted copy both land in the data dir.
 	// Intentional: when free space can't be read, the restore goes ahead; a full disk then fails the
 	// download or the decrypt, which removes its temp files and replaces nothing.
+	// #nosec G115 -- pick.Size is the listed size of a state backup (one PUT: 5 GiB at most) and free a
+	// statfs count; whatever this pre-check makes of a nonsense listed size, the download stays capped
+	// at maxStateDownload.
 	if free, ferr := restoreDiskFree(cfg.DataDir); ferr == nil && uint64(2*pick.Size) > free {
 		return "", "", fmt.Errorf("not enough free space in %s: restoring %s (%s) needs about %s for the download and the decrypted database, %s free",
 			cfg.DataDir, src, humanSize(pick.Size), humanSize(2*pick.Size), humanSize(int64(free)))
@@ -172,7 +175,7 @@ func fetchStateBackup(ctx context.Context, cfg *config.Config, which string, std
 		err = fmt.Errorf("larger than %d bytes", int64(maxStateDownload))
 	}
 	if err != nil {
-		os.Remove(f.Name())
+		_ = os.Remove(f.Name()) // best effort: the download error is the one reported
 		return "", "", fmt.Errorf("downloading %s: %w", src, err)
 	}
 	fmt.Fprintf(stdout, "downloaded %s (%d bytes)\n", src, n)
@@ -207,22 +210,24 @@ func restoreDB(cfg *config.Config, key []byte, archive, source string, force boo
 	tmp := dbPath + ".restore-tmp"
 
 	// 1. Decrypt the archive to a temp file.
-	enc, err := os.Open(archive)
+	enc, err := os.Open(archive) // #nosec G304 -- the archive the operator names with --from, or the one this command downloaded; it is only read and decrypted
 	if err != nil {
 		return fmt.Errorf("open archive: %w", err)
 	}
 	defer enc.Close()
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) // #nosec G304 -- a fixed name next to the database in the configured data dir
 	if err != nil {
 		return err
 	}
+	// The removals on the way out below are best effort: the error returned is the one that matters,
+	// and a leftover temp file is replaced (O_TRUNC) by the next restore.
 	if err := backup.Decrypt(out, enc, key); err != nil {
-		out.Close()
-		os.Remove(tmp)
+		_ = out.Close()
+		_ = os.Remove(tmp)
 		return fmt.Errorf("decrypt archive (wrong master key, or corrupt/tampered backup): %w", err)
 	}
 	if err := out.Close(); err != nil {
-		os.Remove(tmp)
+		_ = os.Remove(tmp)
 		return err
 	}
 
@@ -230,23 +235,23 @@ func restoreDB(cfg *config.Config, key []byte, archive, source string, force boo
 	// SQLite file must NEVER be installed over the live DB — store.Open alone would
 	// happily migrate a fresh/empty file, so check the real schema first, read-only).
 	if _, err := store.Inspect(tmp); err != nil {
-		os.Remove(tmp)
+		_ = os.Remove(tmp)
 		return fmt.Errorf("the archive is not a valid mooring backup: %w", err)
 	}
 	// 2b. Open it too (also runs migrations + refuses a downgrade from a newer binary).
 	vdb, err := store.Open(tmp)
 	if err != nil {
-		os.Remove(tmp)
-		os.Remove(tmp + "-wal")
-		os.Remove(tmp + "-shm")
+		_ = os.Remove(tmp)
+		_ = os.Remove(tmp + "-wal")
+		_ = os.Remove(tmp + "-shm")
 		return fmt.Errorf("the archive is not a valid/compatible mooring database: %w", err)
 	}
-	vdb.Close()
-	os.Remove(tmp + "-wal")
-	os.Remove(tmp + "-shm")
+	_ = vdb.Close() // best effort: opened only for the checks above; Mooring opens and migrates the file again at start
+	_ = os.Remove(tmp + "-wal")
+	_ = os.Remove(tmp + "-shm")
 
 	if !force {
-		os.Remove(tmp)
+		_ = os.Remove(tmp)
 		return fmt.Errorf("this REPLACES the current database at %s. Stop the service first, then re-run with --force", dbPath)
 	}
 
@@ -254,13 +259,16 @@ func restoreDB(cfg *config.Config, key []byte, archive, source string, force boo
 	if _, statErr := os.Stat(dbPath); statErr == nil {
 		aside := fmt.Sprintf("%s.pre-restore-%d", dbPath, time.Now().Unix())
 		if err := os.Rename(dbPath, aside); err != nil {
-			os.Remove(tmp)
+			_ = os.Remove(tmp)
 			return fmt.Errorf("set current db aside: %w", err)
 		}
 		fmt.Fprintf(stdout, "previous database kept at %s\n", aside)
 	}
-	os.Remove(dbPath + "-wal")
-	os.Remove(dbPath + "-shm")
+	// Intentional: errors ignored. Mostly there is no such file (the stopped service's SQLite removed
+	// them); one that is there and can't be removed means the directory can't be written, and then
+	// the rename below fails too.
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
 	if err := os.Rename(tmp, dbPath); err != nil {
 		return fmt.Errorf("install restored db: %w", err)
 	}

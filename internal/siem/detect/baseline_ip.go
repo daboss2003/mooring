@@ -224,7 +224,7 @@ func (b *baselines) ipEvent(e *Engine, c *compiled, key string, ev *siem.Event, 
 		return
 	}
 	n, auth, admin, errs, byBrowser, byAgent := x.v.window(t)
-	if n < uint32(c.r.Count) {
+	if n < uint32(c.r.Count) { // #nosec G115 -- Count is 1..maxCount: validate (stored rules), TestPackRulesAreValid (the pack)
 		return
 	}
 	best, bestQ := -1, 0.0
@@ -241,7 +241,7 @@ func (b *baselines) ipEvent(e *Engine, c *compiled, key string, ev *siem.Event, 
 	if best < 0 {
 		return
 	}
-	k := kinds[best]
+	k := kinds[best] // #nosec G602 -- best is an index of kinds from the range above (best < 0 returned)
 	reason := fmt.Sprintf("%d of %d requests in %s %s (usually %s)", k.k, n, fmtDur(c.r.Window), k.what,
 		pct(float64(k.usual)/float64(x.v.total)))
 	// What sent the requests counted (fire adds this event's own, which a rule that doesn't count it
@@ -286,6 +286,6 @@ func decodeIP(b []byte) (addrMix, error) {
 	if r.err != nil || len(r.b) != 0 || x.first < 0 || v[0] > math.MaxUint32 || v[1] > v[0] || v[2] > v[0] || v[3] > v[0] {
 		return x, errState
 	}
-	x.total, x.auth, x.admin, x.errs = uint32(v[0]), uint32(v[1]), uint32(v[2]), uint32(v[3])
+	x.total, x.auth, x.admin, x.errs = uint32(v[0]), uint32(v[1]), uint32(v[2]), uint32(v[3]) // #nosec G115 -- checked above: v[0] <= MaxUint32, the others <= v[0]
 	return x, nil
 }

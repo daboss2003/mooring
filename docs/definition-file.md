@@ -505,8 +505,8 @@ policy it already has.
 | `down_cpu_pct` | number | `40` | Allow removing a copy below this CPU percentage. At least 20 below `up_cpu_pct`. |
 | `up_mem_pct` | number | `80` | Add a copy at or above this memory percentage (memory used ÷ `mem_limit`). |
 | `down_mem_pct` | number | `40` | Allow removing a copy below this memory percentage. At least 20 below `up_mem_pct`. |
-| `per_replica_mem_mib` | int | none | Memory one copy is expected to use, in MiB. Used to check the server has room for another copy. |
-| `per_replica_cpu_milli` | int | none | CPU one copy is expected to use, in millicores. |
+| `per_replica_mem_mib` | int | none | Memory one copy is expected to use, in MiB. Used to check the server has room for another copy. 0 or more. |
+| `per_replica_cpu_milli` | int | none | CPU one copy is expected to use, in millicores. 0 or more. |
 | `breach_for_secs` | int | `60` | How long a threshold must be crossed before a change. |
 | `cooldown_up_secs` | int | `60` | Shortest time between two scale-ups. |
 | `cooldown_down_secs` | int | `300` | Shortest time between two scale-downs. Not below `cooldown_up_secs`. |

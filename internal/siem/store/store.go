@@ -239,7 +239,7 @@ func ensureDir(dir string, own bool) error {
 		return fmt.Errorf("store: %s is not a directory (a symlink is refused)", dir)
 	}
 	if fi.Mode().Perm() != 0o700 {
-		if err := os.Chmod(dir, 0o700); err != nil {
+		if err := os.Chmod(dir, 0o700); err != nil { // #nosec G302 -- a directory: 0700 is owner-only (x is needed to enter it)
 			return fmt.Errorf("store: chmod %s: %w", dir, err)
 		}
 	}

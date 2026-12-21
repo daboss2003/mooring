@@ -40,8 +40,8 @@ func TestEdgeBaseConfig(t *testing.T) {
 			Mode: config.EdgeManaged, ACMEEmail: "ops@example.com", ACMECA: "https://acme.example.net/directory",
 			CAs:            []config.EdgeCA{{Name: "corp", DirectoryURL: "https://ca.corp.example/acme", Email: "pki@corp.example", TrustedRoot: "/etc/mooring/corp.pem"}, {Name: "lab", DirectoryURL: "https://lab.example/acme"}},
 			BaseDomain:     "example.com",
-			DNS01:          &config.EdgeDNS01{Provider: "cloudflare", APIToken: "tok-cf-0123456789"},
-			BaseDomains:    []config.EdgeBaseDomain{{Name: "shop", Domain: "shop.example.net", DNS01: &config.EdgeDNS01{Provider: "route53", APIToken: "tok-r53-0123456789"}}},
+			DNS01:          &config.EdgeDNS01{Provider: "cloudflare", APIToken: "tok-cf-0123456789"},                                                                           // gitleaks:allow
+			BaseDomains:    []config.EdgeBaseDomain{{Name: "shop", Domain: "shop.example.net", DNS01: &config.EdgeDNS01{Provider: "route53", APIToken: "tok-r53-0123456789"}}}, // gitleaks:allow
 			TrustedProxies: []string{"cloudflare", "10.0.0.0/8"},
 			ClientIPHeader: "CF-Connecting-IP",
 		},

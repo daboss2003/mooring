@@ -166,7 +166,7 @@ func TestAbuseDockerignoreOverTheCapIsRefused(t *testing.T) {
 
 // deployFixture deploys files as the app "shop" with a write-disabled runner: the deploy writes the run
 // dir (checkout, Dockerfiles, ignore files) and then fails at the build. pre runs on the run dir first.
-func deployFixture(t *testing.T, files map[string]string, pre func(rd string)) (*testEnv, string, error, string) {
+func deployFixture(t *testing.T, files map[string]string, pre func(rd string)) (*testEnv, string, string, error) {
 	t.Helper()
 	e := buildServer(t, []string{"127.0.0.1/32"}, false, nil, "")
 	e.srv.runner = dockerexec.NewRunner(dockerexec.NewSemaphore(), false, "disabled for test")
@@ -182,7 +182,7 @@ func deployFixture(t *testing.T, files map[string]string, pre func(rd string)) (
 	}
 	var out strings.Builder
 	_, err := e.srv.deployRepoApp(context.Background(), cfg, sha, "manual", "operator", false, false, func(l string) { out.WriteString(l + "\n") })
-	return e, rd, err, out.String()
+	return e, rd, out.String(), err
 }
 
 const twoBuildsDef = "apiVersion: mooring/v1\nkind: App\nmetadata: {slug: app}\nspec:\n" +
@@ -198,7 +198,7 @@ const twoBuildsDef = "apiVersion: mooring/v1\nkind: App\nmetadata: {slug: app}\n
 // for a builder that reads only the root (the classic builder, which compose falls back to without buildx).
 func TestDeployWritesAnIgnoreFileForEveryBuildService(t *testing.T) {
 	const repoIgnore = ".mooring\n!.mooring\n"
-	_, rd, err, _ := deployFixture(t, map[string]string{
+	_, rd, _, err := deployFixture(t, map[string]string{
 		"mooring.yaml": twoBuildsDef, "go.mod": "module x\n\ngo 1.23\n", "main.go": "package main\nfunc main(){}\n",
 		".dockerignore": repoIgnore,
 	}, func(rd string) {
@@ -235,7 +235,7 @@ func TestDeployWritesAnIgnoreFileForEveryBuildService(t *testing.T) {
 func TestDeployRemovesDockerfilesItDidNotWrite(t *testing.T) {
 	outside := outsideState(t)
 	var stale = []string{"Dockerfile.web", "Dockerfile.web.dockerignore", "Dockerfile.gone", "Dockerfile.gone.dockerignore", "Dockerfile.x.y"}
-	_, rd, err, out := deployFixture(t, map[string]string{
+	_, rd, out, err := deployFixture(t, map[string]string{
 		"mooring.yaml": twoBuildsDef, "go.mod": "module x\n\ngo 1.23\n", "main.go": "package main\nfunc main(){}\n",
 	}, func(rd string) {
 		for _, n := range stale {
@@ -291,7 +291,7 @@ func TestDeployWithoutBuildsRemovesEveryDockerfile(t *testing.T) {
 
 // A repository .dockerignore over the cap fails the deploy before anything is built, with a plain message.
 func TestAbuseDeployRefusesADockerignoreOverTheCap(t *testing.T) {
-	_, _, err, _ := deployFixture(t, map[string]string{
+	_, _, _, err := deployFixture(t, map[string]string{
 		"mooring.yaml": twoBuildsDef, "go.mod": "module x\n\ngo 1.23\n", "main.go": "package main\nfunc main(){}\n",
 		".dockerignore": strings.Repeat("#", runDirReadCap) + "\n",
 	}, nil)

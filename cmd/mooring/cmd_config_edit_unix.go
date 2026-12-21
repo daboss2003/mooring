@@ -311,16 +311,16 @@ func (e *configEdit) acquireLock(dir string) error {
 // waiting. Closing the returned file releases it. config edit and config init share it.
 func lockConfigDir(dir, path string) (*os.File, error) {
 	name := filepath.Join(dir, configLockName)
-	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600) // #nosec G304 -- a fixed name in the config file's directory, which the callers checked with checkEditDir (root's, writable by root only); a symlink is not followed
 	if err != nil {
 		return nil, fmt.Errorf("lock %s: %w", name, err)
 	}
 	if fi, serr := f.Stat(); serr != nil || !fi.Mode().IsRegular() {
-		f.Close()
+		_ = f.Close() // best effort: refused already
 		return nil, fmt.Errorf("lock %s: not a regular file", name)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
+		_ = f.Close() // best effort: the lock was not taken, and that is the error reported
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return nil, fmt.Errorf("%s is already being edited (another `mooring config edit` holds %s)", path, name)
 		}
@@ -409,7 +409,7 @@ func (e *configEdit) startFromExample(t *editTarget) error {
 		example string
 	)
 	for _, cand := range e.examples {
-		b, err := os.ReadFile(cand)
+		b, err := os.ReadFile(cand) // #nosec G304 -- cand is one of configExamplePaths, fixed paths of the packages
 		if err != nil {
 			continue
 		}
@@ -465,7 +465,7 @@ func (e *configEdit) createPrivateLocked(dir, prefix, suffix string, content []b
 	}
 	e.temps[name] = struct{}{}
 	if err := fillPrivateFile(f, content); err != nil {
-		f.Close()
+		_ = f.Close() // best effort: the write already failed, and that is the error returned; the name is in e.temps for removal
 		return "", nil, err
 	}
 	return name, f, nil
@@ -479,7 +479,7 @@ func newPrivateFile(dir, prefix, suffix string) (string, *os.File, error) {
 		return "", nil, err
 	}
 	name := filepath.Join(dir, prefix+hex.EncodeToString(rnd[:])+suffix)
-	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600) // #nosec G304 -- a new random name in dir (the callers checked it with checkEditDir); O_EXCL|O_NOFOLLOW never opens an existing file or a symlink
 	if err != nil {
 		return "", nil, err
 	}
@@ -519,7 +519,7 @@ func chownFile(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
 
 // syncDir flushes dir's entries (a rename or a link in it) to disk.
 func syncDir(dir string) error {
-	d, err := os.Open(dir)
+	d, err := os.Open(dir) // #nosec G304 -- dir is the config file's directory, checked with checkEditDir; it is only synced
 	if err != nil {
 		return err
 	}
@@ -531,7 +531,7 @@ func syncDir(dir string) error {
 // file, so what is at the name now is checked from scratch: not a symlink, a regular file, one
 // name, owned by this user.
 func readEditedCopy(name string) ([]byte, error) {
-	f, err := os.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := os.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) // #nosec G304 -- name is the copy this process made with newPrivateFile; checked below as a regular file of this user with one name
 	if err != nil {
 		return nil, fmt.Errorf("the edited copy can't be read back (%v)", err)
 	}

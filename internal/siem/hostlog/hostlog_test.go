@@ -55,7 +55,7 @@ func TestFromConfigDefaults(t *testing.T) {
 func TestFromConfigExplicitPaths(t *testing.T) {
 	setVarLog(t, t.TempDir())
 	c := FromConfig(config.SecurityLogsHost{AuthLog: "/srv/log/auth.log", Fail2BanLog: "/srv/log/f2b.log"}, "", nil)
-	if c.AuthLog != "/srv/log/auth.log" || c.Fail2BanLog != "/srv/log/f2b.log" || c.Journal {
+	if c.AuthLog != "/srv/log/auth.log" || c.Fail2BanLog != "/srv/log/f2b.log" || c.Journal { // gitleaks:allow
 		t.Fatalf("%+v", c)
 	}
 }
@@ -276,9 +276,9 @@ func TestSwitchBetweenFileAndJournalStartsAtNow(t *testing.T) {
 		if appendText != "" {
 			appendFile(t, p, appendText)
 		}
-		got := s.waitFor(len(want), 3*time.Second)
+		s.waitFor(len(want), 3*time.Second)
 		time.Sleep(50 * time.Millisecond) // nothing more than want arrives
-		got = s.texts()
+		got := s.texts()
 		stop()
 		wantLines(t, got, want...)
 	}

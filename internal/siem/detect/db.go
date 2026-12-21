@@ -53,7 +53,7 @@ func openDB(dir string) (*db, error) {
 		}
 	}
 	// SQLite creates -wal and -shm with the database file's mode.
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|oNoFollow, 0o600)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|oNoFollow, 0o600) // #nosec G304 -- dir is the configured security-log directory, the name the constant dbFile; O_NOFOLLOW refuses a link
 	if err != nil {
 		return nil, fmt.Errorf("detect: create %s: %w", path, err)
 	}
@@ -487,7 +487,7 @@ func (d *db) list(ctx context.Context, f siem.DetectionFilter) ([]siem.Detection
 	}
 	q := `SELECT ` + detCols + ` FROM detections`
 	if len(where) > 0 {
-		q += ` WHERE ` + strings.Join(where, " AND ")
+		q += ` WHERE ` + strings.Join(where, " AND ") // #nosec G202 -- every fragment of where is a constant above; every value is a ? bound from args
 	}
 	q += ` ORDER BY last_ns DESC, id DESC LIMIT ?`
 	args = append(args, limit)

@@ -106,7 +106,7 @@ func unreadable(p string) bool {
 	if err != nil {
 		return errors.Is(err, fs.ErrPermission)
 	}
-	t.f.Close()
+	_ = t.f.Close() // read-only: a close error loses nothing
 	return false
 }
 
@@ -305,7 +305,7 @@ func (f *Follower) readState(name string, v any) bool {
 	if f.cfg.StateDir == "" {
 		return false
 	}
-	r, err := os.Open(filepath.Join(f.cfg.StateDir, name))
+	r, err := os.Open(filepath.Join(f.cfg.StateDir, name)) // #nosec G304 -- name is a constant state-file name (journal.cursor, <source>.offset) in Mooring's own 0700 state directory
 	if err != nil {
 		return false
 	}
@@ -322,7 +322,7 @@ func (f *Follower) writeState(name string, v any) error {
 	}
 	f.dirOnce.Do(func() {
 		if f.dirErr = os.MkdirAll(dir, 0o700); f.dirErr == nil {
-			f.dirErr = os.Chmod(dir, 0o700)
+			f.dirErr = os.Chmod(dir, 0o700) // #nosec G302 -- a directory: 0700 is owner-only (x is needed to enter it)
 		}
 	})
 	if f.dirErr != nil {
@@ -347,7 +347,7 @@ func (f *Follower) writeState(name string, v any) error {
 		err = os.Rename(tmp.Name(), filepath.Join(dir, name))
 	}
 	if err != nil {
-		os.Remove(tmp.Name())
+		_ = os.Remove(tmp.Name()) // best effort: the write's error is returned
 	}
 	return err
 }

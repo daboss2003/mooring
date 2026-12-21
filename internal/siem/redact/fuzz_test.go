@@ -10,8 +10,8 @@ import (
 func FuzzRedact(f *testing.F) {
 	for _, s := range []string{
 		"password=hunter2 user=bob", `{"password":"x","email":"a@b.co"}`, "Bearer abcdef1234567890",
-		"-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----",
-		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", "postgres://u:p@h/db", "AKIAIOSFODNN7EXAMPLE",
+		"-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----",                     // gitleaks:allow
+		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", "postgres://u:p@h/db", "AKIAIOSFODNN7EXAMPLE", // gitleaks:allow
 		"ghp_" + "1234567890abcdefghijABCDEFGHIJ123456", "xox" + "b-123456789012-abcdefghij", "sk_" + "live_abcdefghijkl",
 		"?token=a&lat=1&email=a%40b.co", `{\"pin\":\"1\"}`, "Cookie: a=b; c=d", "a=", ":", `"="`, "\x00=\xff",
 		"user%5Bpassword%5D=x", "h:0123456789abcdef", "+2348012345678",

@@ -3,7 +3,9 @@ package backup
 import (
 	"archive/tar"
 	"bytes"
+	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -132,6 +134,55 @@ func TestSafeExtractSkipsRootDir(t *testing.T) {
 	}, map[string]string{"f": "x"})
 	if _, err := extract(t, b, SaneLimits()); err != nil {
 		t.Errorf("a './' root entry must be skipped, not error: %v", err)
+	}
+}
+
+// legacyTypeflags rewrites every header block of a tar (the first member at block 0, each next one
+// after its body) to typeflag '\x00' (the pre-POSIX "regular file", tar.TypeRegA, which tar.Writer
+// no longer writes) and recomputes its checksum.
+func legacyTypeflags(t *testing.T, b []byte, members int) []byte {
+	t.Helper()
+	out := append([]byte(nil), b...)
+	off := 0
+	for i := 0; i < members; i++ {
+		hdr := out[off : off+512]
+		size, err := strconv.ParseInt(strings.TrimRight(string(hdr[124:136]), "\x00 "), 8, 64)
+		if err != nil {
+			t.Fatalf("member %d: size field: %v", i, err)
+		}
+		hdr[156] = 0
+		copy(hdr[148:156], "        ")
+		sum := 0
+		for _, c := range hdr {
+			sum += int(c)
+		}
+		copy(hdr[148:156], fmt.Sprintf("%06o\x00 ", sum))
+		off += 512 + int((size+511)/512)*512
+	}
+	return out
+}
+
+// A backup written by an old tar marks regular files with typeflag '\x00' (tar.TypeRegA); it must still
+// restore: the file as a file, and a '\x00' member whose name ends in "/" as a directory.
+func TestSafeExtractLegacyRegularFileType(t *testing.T) {
+	b := buildTar(t, []tar.Header{
+		{Name: "olddir/", Typeflag: tar.TypeDir, Mode: 0o755},
+		{Name: "olddir/old.txt", Typeflag: tar.TypeReg, Mode: 0o644},
+	}, map[string]string{"olddir/old.txt": "legacy body"})
+	b = legacyTypeflags(t, b, 2)
+	// The archive really carries the legacy flag (the reader is what maps it).
+	if b[156] != 0 || b[512+156] != 0 {
+		t.Fatalf("typeflags not rewritten: %q %q", b[156], b[512+156])
+	}
+	fs, err := extract(t, b, SaneLimits())
+	if err != nil {
+		t.Fatalf("a legacy archive must restore: %v", err)
+	}
+	if got := string(fs.files["olddir/old.txt"]); got != "legacy body" {
+		t.Errorf("legacy regular file = %q, want %q (files %v)", got, "legacy body", fs.files)
+	}
+	if len(fs.dirs) != 1 || fs.dirs[0] != "olddir" {
+		t.Errorf("legacy directory entry: dirs = %v, want [olddir]", fs.dirs)
 	}
 }
 

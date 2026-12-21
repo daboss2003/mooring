@@ -63,6 +63,7 @@ type tConfig struct {
 	Common  tCommon           `yaml:",inline"`
 	Skipped string            `yaml:"-"`
 	Any     interface{}       `yaml:"extra"`
+	//lint:ignore U1000 an unexported field is not a key: TestInlineAndSkippedFields expects "private" to be refused
 	private string
 }
 
@@ -513,7 +514,7 @@ func TestOpaqueUnmarshaler(t *testing.T) {
 }
 
 func TestRedaction(t *testing.T) {
-	const secret = "hunter2-SECRET"
+	const secret = "hunter2-SECRET" // gitleaks:allow
 	o := Options{File: "config.yaml", RedactValues: true}
 	cases := []struct {
 		name, raw, excerpt string
@@ -876,7 +877,7 @@ func TestIndex(t *testing.T) {
 }
 
 func TestSemantic(t *testing.T) {
-	const secret = "hunter2-SECRET"
+	const secret = "hunter2-SECRET" // gitleaks:allow
 	raw := "bind_addr: 0.0.0.0\nport: 70000\nencryption_key: " + secret + "\nedge:\n  base_domains:\n    - domain: bad_domain\nlabels:\n  color: #fff\n"
 	cause := errors.New("config invalid")
 	o := Options{File: "config.yaml", RedactValues: true, Schema: tType}

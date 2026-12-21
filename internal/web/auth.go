@@ -192,7 +192,7 @@ func (s *Server) checkTOTPOnce(ctx context.Context, username, code string) totpR
 	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO settings(key, value) VALUES(@k, @s)
 		 ON CONFLICT(key) DO UPDATE SET value = @s WHERE CAST(value AS INTEGER) < @s`,
-		sql.Named("k", totpLastStepKey+":"+username), sql.Named("s", int64(step)))
+		sql.Named("k", totpLastStepKey+":"+username), sql.Named("s", int64(step))) // #nosec G115 -- step is the TOTP counter of time.Now() within one step (Unix seconds / 30), far below 2^63
 	if err != nil {
 		return totpCheckFailed
 	}

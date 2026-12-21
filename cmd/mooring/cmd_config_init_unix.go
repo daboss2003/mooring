@@ -753,7 +753,7 @@ func (w *configInit) install(dir, base string, content []byte) (uid, gid int, mo
 	}
 	w.temp = name
 	if err := fillPrivateFile(f, content); err != nil {
-		f.Close()
+		_ = f.Close() // best effort: the write already failed, and that is the error reported
 		return fail("write the new file", err)
 	}
 	if err := sealConfigFile(f, uid, gid, mode, w.chown); err != nil {
@@ -971,6 +971,7 @@ func runWho(args ...string) string {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
+		// #nosec G204 -- bin is one of the fixed paths above; args are detectClientIP's constants
 		cmd := exec.CommandContext(ctx, bin, args...)
 		cmd.Stdin = os.Stdin // who -m asks which terminal stdin is
 		cmd.Env = []string{"LC_ALL=C", "PATH=/usr/bin:/bin"}

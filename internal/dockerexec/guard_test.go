@@ -362,3 +362,52 @@ func heldDo(r *Runner, f func() error) error {
 	defer r.sem.Release()
 	return f()
 }
+
+// RemoveContainers takes only container ids (hex) and passes them after a `--`, held or not, so a value read
+// back from docker can never become a flag of `docker rm`.
+func TestRemoveContainersAbuse(t *testing.T) {
+	ctx := context.Background()
+	g := newGuardRunner(t)
+	if err := g.r.RemoveContainers(ctx, []string{idA, idB[:12]}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := heldDo(g.r, func() error { return g.r.RemoveContainersHeld(ctx, []string{idB}, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.calls(); len(got) != 2 || got[0] != "rm -f -- "+idA+" "+idB[:12] || got[1] != "rm -f -- "+idB {
+		t.Fatalf("argv = %q", got)
+	}
+	for _, bad := range [][]string{
+		{"-v"}, {"--volumes"}, {"web-1"}, {idA, "--link"}, {strings.ToUpper(idA)}, {idA[:11]}, {idA + "0"}, {""}, {idA + " x"},
+	} {
+		if err := g.r.RemoveContainers(ctx, bad, nil); err == nil {
+			t.Errorf("RemoveContainers(%q) must be refused", bad)
+		}
+		if err := heldDo(g.r, func() error { return g.r.RemoveContainersHeld(ctx, bad, nil) }); err == nil {
+			t.Errorf("RemoveContainersHeld(%q) must be refused", bad)
+		}
+	}
+	if got := g.calls(); len(got) != 2 {
+		t.Fatalf("refused removals must execute nothing: %q", got)
+	}
+}
+
+// ReapOneOffHeld removes only the container ids `docker ps` printed, after a `--`; any other line is dropped.
+func TestReapOneOffPassesOnlyIDs(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls.log")
+	fake := filepath.Join(dir, "fakedocker")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + log + "'\n" +
+		"if [ \"$1\" = ps ]; then printf '%s\\n' '" + idA + "' '--volumes' 'web-1' '" + idB + "'; fi\nexit 0\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := NewRunner(NewSemaphore(), true, "")
+	r.binary = fake
+	heldDo(r, func() error { r.ReapOneOffHeld(context.Background(), "shop"); return nil })
+	b, _ := os.ReadFile(log)
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) != 2 || lines[1] != "rm -f -- "+idA+" "+idB {
+		t.Fatalf("calls = %q", lines)
+	}
+}

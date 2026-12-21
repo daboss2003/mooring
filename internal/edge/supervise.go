@@ -176,7 +176,7 @@ func (s *Supervisor) launch(ctx context.Context) error {
 			go func() {
 				defer close(drained)
 				s.drainAccess(pr)
-				pr.Close()
+				_ = pr.Close() // read end, drained to EOF: nothing to lose
 			}()
 		} else {
 			// Fail SAFE without breaking the secret-hygiene invariant: a reconcile can turn the
@@ -196,7 +196,7 @@ func (s *Supervisor) launch(ctx context.Context) error {
 	// lands either before (this launch already runs the swapped binary) or after (it stops this child)
 	// — never in between, where it would miss the child and leave the old binary running.
 	s.mu.Lock()
-	cmd := exec.CommandContext(ctx, s.bin(), "run", "--config", "-", "--adapter", "")
+	cmd := exec.CommandContext(ctx, s.bin(), "run", "--config", "-", "--adapter", "") // #nosec G204 -- s.bin() is the configured Caddy (the system caddy or the Mooring-owned build); the args are literals and the config goes in on stdin
 	cmd.Stdin = bytes.NewReader(s.initialCfg())
 	cmd.Env = caddyEnv()
 	cmd.Stderr = os.Stderr // Caddy's own logs + errors always surface in journald (not /dev/null)
@@ -223,8 +223,8 @@ func (s *Supervisor) launch(ctx context.Context) error {
 		}
 	}
 	if pw != nil {
-		pw.Close() // close our write end so the drain goroutine sees EOF and exits
-		<-drained  // and finish draining before we loop/backoff (bounded: pipe EOF)
+		_ = pw.Close() // close our write end so the drain goroutine sees EOF and exits; the child has exited, so nothing is lost
+		<-drained      // and finish draining before we loop/backoff (bounded: pipe EOF)
 	}
 	return err
 }

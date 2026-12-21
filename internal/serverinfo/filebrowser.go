@@ -2,6 +2,7 @@ package serverinfo
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -103,7 +104,7 @@ func (b *FileBrowser) List(rootName, rel string) ([]Entry, error) {
 		}
 		e := Entry{Name: de.Name(), IsDir: de.IsDir(), Mod: info.ModTime()}
 		if info.Mode().IsRegular() {
-			e.Size = uint64(info.Size())
+			e.Size = uint64(info.Size()) // #nosec G115 -- a regular file's size (checked above) is never negative
 		}
 		out = append(out, e)
 		if len(out) >= b.maxList {
@@ -121,12 +122,22 @@ func (b *FileBrowser) List(rootName, rel string) ([]Entry, error) {
 
 // Read returns a regular file's contents, capped at maxRead. binary=true (with no
 // content) when the file looks binary, so the UI can refuse to render it inline.
+// readHook, when set by a test, runs between the size check and the read.
+var readHook func()
+
 func (b *FileBrowser) Read(rootName, rel string) (content []byte, binary bool, err error) {
 	real, _, err := b.resolve(rootName, rel)
 	if err != nil {
 		return nil, false, err
 	}
-	info, err := os.Stat(real)
+	// The checks are made on the file that was opened, and the read stops one byte past maxRead: a file
+	// swapped or grown after resolve (an active log) can neither be a device nor be read past the cap.
+	f, err := os.OpenFile(real, readFlags, 0) // #nosec G304 -- real comes from resolve: symlinks resolved, inside an allow-listed root, under no denied prefix
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = f.Close() }() // read-only fd
+	info, err := f.Stat()
 	if err != nil {
 		return nil, false, err
 	}
@@ -136,9 +147,15 @@ func (b *FileBrowser) Read(rootName, rel string) (content []byte, binary bool, e
 	if info.Size() > b.maxRead {
 		return nil, false, ErrTooBig
 	}
-	data, err := os.ReadFile(real)
+	if readHook != nil {
+		readHook()
+	}
+	data, err := io.ReadAll(io.LimitReader(f, b.maxRead+1))
 	if err != nil {
 		return nil, false, err
+	}
+	if int64(len(data)) > b.maxRead {
+		return nil, false, ErrTooBig
 	}
 	if looksBinary(data) {
 		return nil, true, nil

@@ -153,7 +153,7 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 						fl.Flush()
 					}
 				}
-				fmt.Fprintf(w, "$ docker %s %s\n", action, shortContainerID(copyID))
+				fmt.Fprintf(w, "$ docker %s %s\n", action, shortContainerID(copyID)) // #nosec G705 -- a text/plain, nosniff response; action is restart or start and copyID matched hexIDRe above
 				if fl != nil {
 					fl.Flush()
 				}

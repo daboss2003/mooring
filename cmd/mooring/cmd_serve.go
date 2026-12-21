@@ -1381,7 +1381,8 @@ func cmdServe(args []string) error {
 		Interval:         cfg.Monitor.PollInterval.D(),
 		WritePlaneOK:     writeAllowed,
 		Paused:           srv.DaemonMismatch, // read/write planes on different Docker daemons → hold all scaling
-		HostCPUMilli:     uint64(runtime.NumCPU() * 1000),
+		// #nosec G115 -- NumCPU is at least 1
+		HostCPUMilli: uint64(runtime.NumCPU() * 1000),
 		// Edge-measured latency/req-rate for source:edge metrics, wired ONLY when the managed edge is
 		// owned (edgeAgg != nil). When it isn't, both are nil → the scaler OMITS source:edge signals
 		// entirely (inert — never pins scaling), rather than reading them as phantom zero-load.
@@ -1909,7 +1910,7 @@ func probeWritable(dir string) error {
 		return err
 	}
 	name := f.Name()
-	f.Close()
+	_ = f.Close() // best effort: the create already proved the directory writable, and the file is removed next
 	return os.Remove(name)
 }
 

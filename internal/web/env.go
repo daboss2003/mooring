@@ -688,7 +688,7 @@ func (s *Server) fileSecretsForApp(project string) []fileSecretView {
 	var out []fileSecretView
 	seen := map[string]bool{}
 	for _, f := range app.ConfigFiles {
-		data, err := os.ReadFile(f)
+		data, err := os.ReadFile(f) // #nosec G304 -- the compose files Docker reports the app's containers were started from; only parsed for the secret names and paths, never shown
 		if err != nil {
 			continue
 		}
@@ -871,10 +871,12 @@ func resolveEnv(file compose.Env, store map[string]string) (compose.Env, error) 
 		case failed != nil: // a value this one refers to was refused
 			return ""
 		case !ok:
+			//lint:ignore ST1005 shown to the operator as whole sentences; the text is pinned by docs/config-files-and-secrets.md and env_bound_test.go
 			failed = fmt.Errorf("the .env value %s is larger than %d MiB once its variables are filled in; Mooring refuses a value that large. Make it smaller, or make it refer to fewer or smaller variables.", envKeyText(k), maxEnvValue>>20)
 			return ""
 		}
 		if total += len(v); total > maxEnvTotal {
+			//lint:ignore ST1005 shown to the operator as whole sentences; the text is pinned by docs/config-files-and-secrets.md and env_bound_test.go
 			failed = fmt.Errorf("the .env values come to more than %d MiB together once their variables are filled in (the limit is passed at %s); Mooring refuses that much. Make them smaller, or make them refer to fewer or smaller variables.", maxEnvTotal>>20, envKeyText(k))
 			return ""
 		}
@@ -1077,7 +1079,7 @@ func (s *Server) writeEnvFile(project string, body []byte) (string, func(), erro
 	_ = f.Chmod(0o600)
 
 	if _, err := f.Write(body); err != nil {
-		f.Close()
+		_ = f.Close() // best effort: the file is removed next and the write error is returned
 		cleanup()
 		return "", noop, err
 	}

@@ -103,7 +103,7 @@ func staleFrom(procRoot string, pid int, prefixes []string, present func(string)
 		return nil, err
 	}
 	exe, exeDeleted := parseExeLink(link)
-	f, err := os.Open(filepath.Join(dir, "maps"))
+	f, err := os.Open(filepath.Join(dir, "maps")) // #nosec G304 -- <procRoot>/<pid>/maps: procRoot is /proc (tests pass a fixture dir) and pid an int
 	if err != nil {
 		return nil, err
 	}

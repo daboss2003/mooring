@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"os/user"
@@ -173,6 +174,7 @@ func newServiceProbeCmd(ctx context.Context, exe, path string, a unitIdentity) (
 	if err != nil {
 		return nil, err
 	}
+	// #nosec G204 -- exe is this binary's absolute path (checked above), the argv is fixed, and the file path comes after "--"
 	cmd := exec.CommandContext(ctx, exe, "config", serviceProbeCommand, "--", abs)
 	cmd.Env = []string{} // Intentional: empty, not nil (nil would pass root's environment on).
 	cmd.Dir = "/"
@@ -225,28 +227,42 @@ func lookupUnitIdentity() (unitIdentity, bool) {
 	if err != nil {
 		return unitIdentity{}, false
 	}
+	return unitIdentityOf(u, lookupGroupID)
+}
+
+// unitIdentityOf is lookupUnitIdentity for the user u, with groupID looking up a group's id.
+func unitIdentityOf(u *user.User, groupID func(name string) (int, bool)) (unitIdentity, bool) {
 	uid, err := strconv.ParseUint(u.Uid, 10, 32)
-	gid, ok := lookupGroupID(serviceGroup)
-	if err != nil || !ok || uid == 0 || gid < 0 {
+	gid, ok := gid32(groupID(serviceGroup))
+	if err != nil || !ok || uid == 0 {
 		return unitIdentity{}, false
 	}
-	a := unitIdentity{uid: uint32(uid), gid: uint32(gid), groups: []uint32{uint32(gid)}}
-	add := func(id uint64) {
-		if !slices.Contains(a.groups, uint32(id)) {
-			a.groups = append(a.groups, uint32(id))
+	a := unitIdentity{uid: uint32(uid), gid: gid, groups: []uint32{gid}}
+	add := func(id uint32) {
+		if !slices.Contains(a.groups, id) {
+			a.groups = append(a.groups, id)
 		}
 	}
 	if ids, err := u.GroupIds(); err == nil {
 		for _, s := range ids {
 			if id, err := strconv.ParseUint(s, 10, 32); err == nil {
-				add(id)
+				add(uint32(id))
 			}
 		}
 	}
-	if id, ok := lookupGroupID("docker"); ok && id >= 0 {
-		add(uint64(id))
+	if id, ok := gid32(groupID("docker")); ok {
+		add(id)
 	}
 	return a, true
+}
+
+// gid32 is a group id from the account database as the kernel's 32-bit gid. False when the lookup
+// failed or the id doesn't fit: cut to 32 bits it would be another group (2^32 is root's).
+func gid32(id int, ok bool) (uint32, bool) {
+	if !ok || id < 0 || uint64(id) > math.MaxUint32 {
+		return 0, false
+	}
+	return uint32(id), true
 }
 
 func fileOwnerMode(path string) (fs.FileMode, int, int, bool) {

@@ -1,0 +1,29 @@
+# gitleaks: findings in the git history that were checked by hand and are not secrets.
+# Each is a test fixture (documentation example keys such as AWS's ...EXAMPLEKEY, jwt.io's sample token,
+# GitHub's documented gho_ example; base64 of "ABCDEF..."; 0123456789... placeholders; the bytes 0..31 as a
+# test master key) or a false positive (the password alphabet in internal/secretgen, a code comment in
+# internal/siem/redact/text.go). Format: <commit>:<file>:<rule>:<line>. A new finding is never added here
+# without checking it the same way; current fixtures carry an inline gitleaks:allow.
+187d3dcaa5b8f9e1b3d0a832c2bf9acef27e5dba:internal/siem/hostlog/hostlog_test.go:generic-api-key:58
+187d3dcaa5b8f9e1b3d0a832c2bf9acef27e5dba:internal/siem/pipeline/pipeline_test.go:generic-api-key:834
+187d3dcaa5b8f9e1b3d0a832c2bf9acef27e5dba:internal/siem/redact/fuzz_test.go:generic-api-key:13
+187d3dcaa5b8f9e1b3d0a832c2bf9acef27e5dba:internal/siem/redact/redact_test.go:aws-access-token:136
+187d3dcaa5b8f9e1b3d0a832c2bf9acef27e5dba:internal/siem/redact/redact_test.go:github-oauth:138
+187d3dcaa5b8f9e1b3d0a832c2bf9acef27e5dba:internal/siem/redact/redact_test.go:jwt:119
+187d3dcaa5b8f9e1b3d0a832c2bf9acef27e5dba:internal/siem/redact/redact_test.go:private-key:120
+187d3dcaa5b8f9e1b3d0a832c2bf9acef27e5dba:internal/siem/redact/redact_test.go:private-key:132
+187d3dcaa5b8f9e1b3d0a832c2bf9acef27e5dba:internal/siem/redact/round2_test.go:generic-api-key:32
+187d3dcaa5b8f9e1b3d0a832c2bf9acef27e5dba:internal/siem/redact/text.go:generic-api-key:201
+8d4b883374e9556f532d8b7e7b8afecd08ac847b:internal/compose/interp_work_internal_test.go:private-key:116
+8d4b883374e9556f532d8b7e7b8afecd08ac847b:internal/s3/get_test.go:generic-api-key:19
+8d4b883374e9556f532d8b7e7b8afecd08ac847b:internal/web/env_work_test.go:private-key:43
+ace2ab86a9c3d4adec7dfe17ce01a7d664028afc:internal/secretgen/secretgen.go:generic-api-key:40
+ddc7639e5ee00458838cb000339a439e1b9ec786:internal/config/diag_redact_test.go:generic-api-key:439
+ddc7639e5ee00458838cb000339a439e1b9ec786:internal/config/diag_redact_test.go:generic-api-key:440
+ddc7639e5ee00458838cb000339a439e1b9ec786:internal/edge/admin_allowlist_outcome_test.go:generic-api-key:373
+ddc7639e5ee00458838cb000339a439e1b9ec786:internal/yamldiag/redact_test.go:generic-api-key:279
+ddc7639e5ee00458838cb000339a439e1b9ec786:internal/yamldiag/yamldiag_test.go:generic-api-key:516
+ddc7639e5ee00458838cb000339a439e1b9ec786:internal/yamldiag/yamldiag_test.go:generic-api-key:876
+feb3fd39ae06b42dbc8513714cce239867c08c58:cmd/mooring/cmd_doctor_test.go:generic-api-key:1512
+feb3fd39ae06b42dbc8513714cce239867c08c58:cmd/mooring/cmd_serve_test.go:generic-api-key:30
+feb3fd39ae06b42dbc8513714cce239867c08c58:cmd/mooring/cmd_serve_test.go:generic-api-key:31

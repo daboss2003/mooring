@@ -435,7 +435,7 @@ func (e *Engine) ping(ctx context.Context) {
 		e.log.Warn("alert: dead-man heartbeat failed")
 		return
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close() // the ping is the request reaching the monitor; nothing in the reply is used
 }
 
 // heartbeatClient blocks loopback/link-local dial targets (SSRF posture).

@@ -162,7 +162,7 @@ func (s *Server) readOwnComposeFile(slug string) ([]byte, error) {
 	case !fi.Mode().IsRegular():
 		return nil, fmt.Errorf("compose file %s is not a regular file", f)
 	}
-	return os.ReadFile(f)
+	return os.ReadFile(f) // #nosec G304 -- composeFile(slug): Mooring's own compose file for the app, checked a regular file above
 }
 
 // validateAppCompose runs slug's compose file through the §5.6 validator, as a deploy checks the compose
@@ -415,7 +415,7 @@ func privateDir(dir string) error {
 		return fmt.Errorf("%s is not a directory", dir)
 	}
 	if fi.Mode().Perm() != 0o700 {
-		return os.Chmod(dir, 0o700)
+		return os.Chmod(dir, 0o700) // #nosec G302 -- a directory: 0700 is owner-only (x is needed to enter it)
 	}
 	return nil
 }

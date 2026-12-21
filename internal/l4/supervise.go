@@ -45,7 +45,7 @@ func VerifyDigest(nginxPath, want string) error {
 	if want == "" {
 		return nil
 	}
-	f, err := os.Open(nginxPath)
+	f, err := os.Open(nginxPath) // #nosec G304 -- the nginx binary the command resolved to, opened read-only to hash it
 	if err != nil {
 		return err
 	}
@@ -215,22 +215,22 @@ func (s *Supervisor) Reconcile(ctx context.Context, routes []Route) error {
 // applyLocked writes cfg next to the live config, tests it with nginx -t, swaps it in and reloads the
 // master. Called under s.mu.
 func (s *Supervisor) applyLocked(ctx context.Context, cfg string) error {
-	if err := os.MkdirAll(filepath.Dir(s.ConfigPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.ConfigPath), 0o755); err != nil { // #nosec G301 -- <data_dir>/l4, inside the 0700 data dir
 		return err
 	}
 	tmp := s.ConfigPath + ".new"
-	if err := os.WriteFile(tmp, []byte(cfg), 0o644); err != nil {
+	if err := os.WriteFile(tmp, []byte(cfg), 0o644); err != nil { // #nosec G306 -- listen ports, upstream addresses and the block list, no secret; inside the 0700 data dir
 		return err
 	}
 	if err := s.runTest(ctx, tmp); err != nil {
-		os.Remove(tmp)
+		_ = os.Remove(tmp) // best effort: the refusal is the error returned
 		if errors.As(err, new(pinRefusedError)) {
 			return fmt.Errorf("l4: rendered config not tested or applied (keeping last-good): %w", err)
 		}
 		return fmt.Errorf("l4: rendered config rejected by nginx -t (keeping last-good): %w", err)
 	}
 	if err := os.Rename(tmp, s.ConfigPath); err != nil { // atomic swap
-		os.Remove(tmp)
+		_ = os.Remove(tmp) // best effort: the rename error is the one returned
 		return err
 	}
 	if s.proc != nil {
@@ -245,7 +245,7 @@ func (s *Supervisor) applyLocked(ctx context.Context, cfg string) error {
 // first, as at every launch: serve reconciles before Run's own check and every few seconds after, also
 // once Run has refused to start the binary, so without it a package upgrade's unpinned nginx would run.
 func (s *Supervisor) runTest(ctx context.Context, configPath string) error {
-	cmd := exec.CommandContext(ctx, "nginx", "-t", "-c", configPath, "-p", s.Prefix) // literal: SEC-1 requires it
+	cmd := exec.CommandContext(ctx, "nginx", "-t", "-c", configPath, "-p", s.Prefix) // #nosec G204 -- literal (SEC-1 requires it): nginx by name; the config path and prefix are Mooring's own files under the data dir
 	// cmd.Err (no nginx on PATH) fails the run below.
 	if s.Digest != "" && cmd.Err == nil {
 		if err := VerifyDigest(cmd.Path, s.Digest); err != nil {
@@ -284,7 +284,7 @@ func (s *Supervisor) ensureModuleDir() {
 	if cur, err := os.Readlink(link); err == nil && cur == dir {
 		return // already correct
 	}
-	if err := os.MkdirAll(s.Prefix, 0o755); err != nil {
+	if err := os.MkdirAll(s.Prefix, 0o755); err != nil { // #nosec G301 -- <data_dir>/l4, inside the 0700 data dir
 		s.Log.Warn("l4: could not create prefix dir for the module link", "err", err)
 		return
 	}
@@ -406,7 +406,7 @@ func (s *Supervisor) launch(ctx context.Context) error {
 	if s.command != nil {
 		cmd = s.command(ctx)
 	} else {
-		cmd = exec.CommandContext(ctx, "nginx", "-c", s.ConfigPath, "-p", s.Prefix, "-g", "daemon off;") // literal: SEC-1 requires it
+		cmd = exec.CommandContext(ctx, "nginx", "-c", s.ConfigPath, "-p", s.Prefix, "-g", "daemon off;") // #nosec G204 -- literal (SEC-1 requires it): nginx by name; the config path and prefix are Mooring's own files under the data dir
 		cmd.Env = []string{"HOME=" + s.Prefix}
 	}
 	if s.Digest != "" && cmd.Err == nil { // cmd.Err (no nginx on PATH) fails Start below

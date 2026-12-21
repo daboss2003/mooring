@@ -798,19 +798,13 @@ func TestS3CheckDoesNotRepeatItsAlertPerRecheck(t *testing.T) {
 // fakeInfra is an alert store that keeps every row it is handed, as the real one does once the row
 // before it was delivered: a "firing" handed over twice is two messages. It can fail on demand.
 type fakeInfra struct {
-	mu          sync.Mutex
-	rows        []alert.Outbox
-	failOpen    int // the next n OpenInfraAlerts calls fail
-	failEnqueue int // the next n EnqueueInfra calls fail
+	mu   sync.Mutex
+	rows []alert.Outbox
 }
 
 func (f *fakeInfra) EnqueueInfra(ctx context.Context, o alert.Outbox) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.failEnqueue > 0 {
-		f.failEnqueue--
-		return errors.New("database is locked")
-	}
 	f.rows = append(f.rows, o)
 	return nil
 }
@@ -818,10 +812,6 @@ func (f *fakeInfra) EnqueueInfra(ctx context.Context, o alert.Outbox) error {
 func (f *fakeInfra) OpenInfraAlerts(ctx context.Context, kind string) (map[string]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.failOpen > 0 {
-		f.failOpen--
-		return nil, errors.New("database is locked")
-	}
 	out := map[string]string{}
 	for _, o := range f.rows {
 		if o.Kind != kind {
@@ -849,12 +839,6 @@ func (f *fakeInfra) n(key, transition string) int {
 	return n
 }
 
-func (f *fakeInfra) fails(open, enqueue int) {
-	f.mu.Lock()
-	f.failOpen, f.failEnqueue = open, enqueue
-	f.mu.Unlock()
-}
-
 // CloseInfraAlert ends an open alert the way the store does: a "resolved" row nobody is sent.
 func (f *fakeInfra) CloseInfraAlert(ctx context.Context, o alert.Outbox) error {
 	f.mu.Lock()
@@ -862,26 +846,6 @@ func (f *fakeInfra) CloseInfraAlert(ctx context.Context, o alert.Outbox) error {
 	o.Transition, o.Summary = "resolved", "closed: "+o.Summary
 	f.rows = append(f.rows, o)
 	return nil
-}
-
-// prune removes every row under key, as the alert store's retention does to a "firing" row a week
-// after it was sent.
-func (f *fakeInfra) prune(key string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	kept := f.rows[:0]
-	for _, o := range f.rows {
-		if o.DedupeKey != key {
-			kept = append(kept, o)
-		}
-	}
-	f.rows = kept
-}
-
-func (f *fakeInfra) count() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.rows)
 }
 
 var errS3Timeout = errors.New("context deadline exceeded")
@@ -1132,20 +1096,6 @@ func TestSecurityLogsArchiveBlockNotUsableAlertsOnce(t *testing.T) {
 	if st := s.webSource().Status(); st.ArchiveOn || st.ArchiveErr != "" {
 		t.Errorf("no archive block: status = on %v, err %q; want off", st.ArchiveOn, st.ArchiveErr)
 	}
-}
-
-// listExplain is fakeExplain that tells the "writes work, listing is denied" answer apart.
-func listExplain(t *testing.T) {
-	t.Helper()
-	old := s3Explain
-	s3Explain = func(err error, tg s3.Target) (string, string) {
-		var ce *s3.CheckError
-		if errors.As(err, &ce) && ce.Stage == "list" && ce.Wrote {
-			return "can write to " + tg.Bucket + " but can't list it", "allow listing"
-		}
-		return old(err, tg)
-	}
-	t.Cleanup(func() { s3Explain = old })
 }
 
 type fakeArchive struct {

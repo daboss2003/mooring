@@ -32,7 +32,7 @@ func rebootRequired(flag, list string) (bool, []string) {
 	if _, err := os.Stat(flag); err != nil {
 		return false, nil
 	}
-	f, err := os.Open(list)
+	f, err := os.Open(list) // #nosec G304 -- list is rebootPkgsPath (tests pass a fixture file)
 	if err != nil {
 		return true, nil
 	}

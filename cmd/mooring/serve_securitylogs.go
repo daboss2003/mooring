@@ -436,7 +436,7 @@ func cliAuditRows(ctx context.Context, db *store.DB, lo, hi int64) ([]cliAuditRo
 }
 
 func readSeqFile(path string) (int64, bool) {
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(path) // #nosec G304 -- path is <security logs dir>/cli-audit.seq, a fixed name in Mooring's own directory
 	if err != nil {
 		return 0, false
 	}

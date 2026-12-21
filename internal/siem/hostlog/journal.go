@@ -148,7 +148,7 @@ func (f *Follower) runJournal(ctx context.Context, emit func(Line)) {
 // once runs journalctl until it exits or ctx ends; ctx cancel kills it.
 func (j *journal) once(ctx context.Context) error {
 	f := j.f
-	cmd := exec.CommandContext(ctx, f.journalctl, journalArgs(j.cursor)...)
+	cmd := exec.CommandContext(ctx, f.journalctl, journalArgs(j.cursor)...) // #nosec G204 -- journalctl is the constant "journalctl" (tests set a fake); journalArgs is constants and a cursor that passed validCursor
 	cmd.Env = journalEnv()
 	cmd.WaitDelay = 2 * time.Second
 	stderr := &stderrBuf{hint: func() { f.setErr(f.journalSI, permHint) }}

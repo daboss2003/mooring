@@ -46,7 +46,7 @@ func readDisk(path string) (total, used uint64, err error) {
 	if err := syscall.Statfs(path, &st); err != nil {
 		return 0, 0, err
 	}
-	bsize := uint64(st.Bsize)
+	bsize := uint64(st.Bsize) // #nosec G115 -- statfs reports the filesystem's block size, a positive number
 	total = st.Blocks * bsize
 	free := st.Bfree * bsize
 	if free > total {
@@ -60,7 +60,7 @@ func diskFree(path string) (uint64, error) {
 	if err := syscall.Statfs(path, &st); err != nil {
 		return 0, err
 	}
-	return st.Bavail * uint64(st.Bsize), nil
+	return st.Bavail * uint64(st.Bsize), nil // #nosec G115 -- statfs reports the filesystem's block size, a positive number
 }
 
 // readProcesses walks /proc, reading each numeric PID's status for name + RSS, and

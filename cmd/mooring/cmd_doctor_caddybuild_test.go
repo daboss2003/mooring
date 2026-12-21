@@ -275,7 +275,7 @@ func setupInstall(t *testing.T, cfg *config.Config, body []byte, gid int) (appli
 		opt.BuildServer, opt.Client = dl.BuildServer, dl.Client
 		return edge.InstallPluginBuild(ctx, opt)
 	}
-	done, err, out := applyEdgeSteps(t, false, cfg)
+	done, out, err := applyEdgeSteps(t, false, cfg)
 	if err != nil {
 		t.Fatalf("setup: %v\n%s", err, out)
 	}

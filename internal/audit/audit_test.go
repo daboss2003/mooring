@@ -236,7 +236,7 @@ func TestUserAgentStoredCutAndCleaned(t *testing.T) {
 	}
 
 	// Control characters (incl. newline/ESC/DEL/C1) and bidi/format characters are removed.
-	if err := l.Log(ctx, Event{Action: "ctrl", UA: "curl/8\r\nX-Forged: 1\x1b[31m\x7f\u0085‮evil​"}); err != nil {
+	if err := l.Log(ctx, Event{Action: "ctrl", UA: "curl/8\r\nX-Forged: 1\x1b[31m\x7f\u0085\u202eevil\u200b"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := storedUA(t, db, "ctrl"); got != "curl/8X-Forged: 1[31mevil" {

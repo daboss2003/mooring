@@ -65,7 +65,7 @@ func (s *Store) Create(ctx context.Context, now time.Time) (Record, error) {
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return Record{}, fmt.Errorf("backupstore: mkdir: %w", err)
 	}
-	_ = os.Chmod(s.dir, 0o700) // tighten a pre-existing, looser dir (MkdirAll won't)
+	_ = os.Chmod(s.dir, 0o700) // #nosec G302 -- a directory: 0700 is owner-only (x is needed to enter it). Tightens a pre-existing, looser dir (MkdirAll won't)
 	id, err := randHex(12)
 	if err != nil {
 		return Record{}, err
@@ -86,34 +86,37 @@ func (s *Store) Create(ctx context.Context, now time.Time) (Record, error) {
 		return Record{}, fmt.Errorf("backupstore: secure snapshot: %w", err)
 	}
 
-	in, err := os.Open(tmp)
+	// tmp and final are in the backups dir, named from the random id above (no input reaches them).
+	in, err := os.Open(tmp) // #nosec G304 -- see above: a generated name in the backups dir
 	if err != nil {
 		return Record{}, err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(final, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	out, err := os.OpenFile(final, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) // #nosec G304 -- see above: a generated name in the backups dir
 	if err != nil {
 		return Record{}, err
 	}
+	// The removals of final below are best effort: an uncatalogued archive is ciphertext, and the
+	// first error is the one returned.
 	if err := backup.Encrypt(out, in, s.key, 0); err != nil {
-		out.Close()
-		os.Remove(final)
+		_ = out.Close()
+		_ = os.Remove(final)
 		return Record{}, fmt.Errorf("backupstore: encrypt: %w", err)
 	}
 	if err := out.Close(); err != nil {
-		os.Remove(final)
+		_ = os.Remove(final)
 		return Record{}, err
 	}
 	size, sum, err := fileSizeSHA(final)
 	if err != nil {
-		os.Remove(final)
+		_ = os.Remove(final)
 		return Record{}, err
 	}
 	rec := Record{ID: id, CreatedAt: now.Unix(), SizeBytes: size, File: id + ".mbk", SHA256: sum, Kind: "mooring-state", Location: "local"}
 	if _, err := s.db.ExecContext(ctx,
 		`INSERT INTO backups(id, created_at, size_bytes, file, sha256, kind, note) VALUES(?, ?, ?, ?, ?, ?, '')`,
 		rec.ID, rec.CreatedAt, rec.SizeBytes, rec.File, rec.SHA256, rec.Kind); err != nil {
-		os.Remove(final)
+		_ = os.Remove(final)
 		return Record{}, err
 	}
 	return rec, nil
@@ -261,7 +264,7 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 }
 
 func fileSizeSHA(path string) (int64, string, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- only called with Create's final: a generated name in the backups dir
 	if err != nil {
 		return 0, "", err
 	}

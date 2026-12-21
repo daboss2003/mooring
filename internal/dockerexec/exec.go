@@ -382,7 +382,7 @@ func (r *Runner) runStreamHeld(ctx context.Context, argv []string, stdout io.Wri
 	if err := rawArgvRefusal(argv); err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, r.binary, argv...)
+	cmd := exec.CommandContext(ctx, r.binary, argv...) // #nosec G204 -- r.binary is "docker" (tests swap in a fake); argv is Mooring-built, no shell, and rawArgvRefusal above admits only the raw commands Mooring runs
 	cmd.Env = minimalEnv()
 	setPgid(cmd)                                        // own process group (unix)
 	cmd.Cancel = func() error { return killGroup(cmd) } // kill the group on ctx cancel
@@ -393,7 +393,7 @@ func (r *Runner) runStreamHeld(ctx context.Context, argv []string, stdout io.Wri
 	cmd.Stderr = pw
 
 	if err := cmd.Start(); err != nil {
-		pw.Close()
+		_ = pw.Close() // an io.PipeWriter's Close always returns nil
 		return err
 	}
 	// Drain stderr line-by-line with truncation, off the command goroutine.
@@ -413,7 +413,7 @@ func (r *Runner) runStreamHeld(ctx context.Context, argv []string, stdout io.Wri
 	}()
 
 	waitErr := cmd.Wait()
-	pw.Close() // unblock the stderr reader
+	_ = pw.Close() // unblock the stderr reader (an io.PipeWriter's Close always returns nil)
 	<-done
 	return waitErr
 }
@@ -553,7 +553,7 @@ func (r *Runner) runStreamStdinHeld(ctx context.Context, argv []string, stdin io
 	if err := rawArgvRefusal(argv); err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, r.binary, argv...)
+	cmd := exec.CommandContext(ctx, r.binary, argv...) // #nosec G204 -- r.binary is "docker" (tests swap in a fake); argv is Mooring-built, no shell, and rawArgvRefusal above admits only the raw commands Mooring runs
 	cmd.Env = minimalEnv()
 	setPgid(cmd)
 	cmd.Cancel = func() error { return killGroup(cmd) }
@@ -564,7 +564,7 @@ func (r *Runner) runStreamStdinHeld(ctx context.Context, argv []string, stdin io
 	cmd.Stdout = pw
 	cmd.Stderr = pw
 	if err := cmd.Start(); err != nil {
-		pw.Close()
+		_ = pw.Close() // an io.PipeWriter's Close always returns nil
 		return err
 	}
 	done := make(chan struct{})
@@ -582,7 +582,7 @@ func (r *Runner) runStreamStdinHeld(ctx context.Context, argv []string, stdin io
 		}
 	}()
 	waitErr := cmd.Wait()
-	pw.Close()
+	_ = pw.Close() // unblock the reader (an io.PipeWriter's Close always returns nil)
 	<-done
 	return waitErr
 }
@@ -627,14 +627,14 @@ func (r *Runner) ReapOneOffHeld(ctx context.Context, project string) {
 		"--filter", "label=com.docker.compose.oneoff=True"}, &out, nil)
 	var ids []string
 	for _, line := range strings.Split(out.String(), "\n") {
-		if id := strings.TrimSpace(line); id != "" {
+		if id := strings.TrimSpace(line); containerIDRe.MatchString(id) {
 			ids = append(ids, id)
 		}
 	}
 	if len(ids) == 0 {
 		return
 	}
-	_ = r.runArgv(ctx, "", append([]string{"rm", "-f"}, ids...), nil)
+	_ = r.runArgv(ctx, "", append([]string{"rm", "-f", "--"}, ids...), nil)
 }
 
 var (
@@ -709,7 +709,7 @@ func (r *Runner) UntagImage(ctx context.Context, ref string, onLine func(string)
 	return r.runArgv(ctx, "", argv, onLine)
 }
 
-// RemoveContainers force-removes containers by id (`docker rm -f <id>...`) — write-plane, §0
+// RemoveContainers force-removes containers by id (`docker rm -f -- <id>...`) — write-plane, §0
 // resource-gated, acquiring the one-docker-child semaphore. It does NO scoping of its own: the
 // CALLER must pass only ids it has already verified belong to the intended project (the web-layer
 // conflict reconcile resolves each id's compose project/service label over the READ plane first,
@@ -718,8 +718,8 @@ func (r *Runner) RemoveContainers(ctx context.Context, ids []string, onLine func
 	if !r.writeAllowed {
 		return ErrWritePlaneDisabled
 	}
-	if len(ids) == 0 {
-		return nil
+	if err := validContainerIDs(ids); err != nil || len(ids) == 0 {
+		return err
 	}
 	if err := r.sem.Acquire(ctx); err != nil {
 		return err
@@ -730,15 +730,16 @@ func (r *Runner) RemoveContainers(ctx context.Context, ids []string, onLine func
 
 // RemoveContainersHeld is RemoveContainers for a caller that ALREADY HOLDS the one-docker-child
 // semaphore (e.g. the self-heal remediation path, which runs its `up` via RunHeld). It must not
-// be called without holding the semaphore. Same no-scoping contract as RemoveContainers.
+// be called without holding the semaphore. Same no-scoping contract as RemoveContainers. Only hex container
+// ids are accepted.
 func (r *Runner) RemoveContainersHeld(ctx context.Context, ids []string, onLine func(string)) error {
 	if !r.writeAllowed {
 		return ErrWritePlaneDisabled
 	}
-	if len(ids) == 0 {
-		return nil
+	if err := validContainerIDs(ids); err != nil || len(ids) == 0 {
+		return err
 	}
-	return r.runArgv(ctx, "", append([]string{"rm", "-f"}, ids...), onLine)
+	return r.runArgv(ctx, "", append([]string{"rm", "-f", "--"}, ids...), onLine)
 }
 
 // RestartContainersHeld restarts specific containers by id (`docker restart <id>...`) for a caller that
@@ -867,6 +868,7 @@ func (r *Runner) StartContainers(ctx context.Context, ids []string, onLine func(
 func (r *Runner) keepStorageFlag(ctx context.Context) string {
 	r.keepFlagOnce.Do(func() {
 		r.keepFlag = "--keep-storage" // older Docker default
+		// #nosec G204 -- r.binary is "docker" (tests swap in a fake); the args are literals
 		out, err := exec.CommandContext(ctx, r.binary, "builder", "prune", "--help").CombinedOutput()
 		if err == nil && strings.Contains(string(out), "--reserved-space") {
 			r.keepFlag = "--reserved-space"
@@ -880,7 +882,7 @@ func (r *Runner) keepStorageFlag(ctx context.Context) string {
 // commands (build-cache prune). The argv is always static (no shell), keeping the
 // no-command-injection discipline.
 func (r *Runner) runArgv(ctx context.Context, dir string, argv []string, onLine func(string)) error {
-	cmd := exec.CommandContext(ctx, r.binary, argv...)
+	cmd := exec.CommandContext(ctx, r.binary, argv...) // #nosec G204 -- r.binary is "docker" (tests swap in a fake); argv is built in this package (a Job's argv, -- before the service, or a fixed verb with container ids); no shell
 	cmd.Dir = dir
 	cmd.Env = minimalEnv()
 	setPgid(cmd)                                        // own process group (unix)
@@ -892,7 +894,7 @@ func (r *Runner) runArgv(ctx context.Context, dir string, argv []string, onLine 
 	cmd.Stderr = pw
 
 	if err := cmd.Start(); err != nil {
-		pw.Close()
+		_ = pw.Close() // an io.PipeWriter's Close always returns nil
 		return err
 	}
 	// Drain output line-by-line with truncation, off the command goroutine.
@@ -912,7 +914,7 @@ func (r *Runner) runArgv(ctx context.Context, dir string, argv []string, onLine 
 	}()
 
 	waitErr := cmd.Wait()
-	pw.Close() // unblock the reader
+	_ = pw.Close() // unblock the reader (an io.PipeWriter's Close always returns nil)
 	<-done
 	return waitErr
 }

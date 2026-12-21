@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"sort"
@@ -766,8 +767,24 @@ func scalingPolicyRow(sc definition.Scaling) scale.PolicyRow {
 			NoCPUMem: sc.ScaleOnCPUMem != nil && !*sc.ScaleOnCPUMem,
 		},
 		Enabled:       sc.Enabled,
-		PerReplicaMem: uint64(sc.PerReplicaMemMiB) << 20,
-		PerReplicaCPU: uint64(sc.PerReplicaCPUMilli),
+		PerReplicaMem: perReplicaReservation(sc.PerReplicaMemMiB, 1<<20),
+		PerReplicaCPU: perReplicaReservation(sc.PerReplicaCPUMilli, 1),
 		Metrics:       metrics,
 	}
+}
+
+// perReplicaReservation is a mooring.yaml per-replica reservation (MiB or milli-CPU) in the controller's
+// unit (bytes or milli-CPU).
+//
+// Intentional: a negative value is 0, which SavePolicy refuses for an enabled policy, and a value too large
+// for the unit is math.MaxUint64 (a reservation no host can fund). A plain conversion wrapped both into an
+// ordinary-looking reservation: -4096 MiB into nearly 2^64 bytes, 1<<44 + 512 MiB into 512 MiB.
+func perReplicaReservation(v int, unit uint64) uint64 {
+	if v <= 0 {
+		return 0
+	}
+	if uint64(v) > math.MaxUint64/unit {
+		return math.MaxUint64
+	}
+	return uint64(v) * unit
 }

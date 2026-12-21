@@ -43,7 +43,7 @@ func openRegular(dir int, name string, comps []string) (int, error) {
 	}
 	var got unix.Stat_t
 	if err := unix.Fstat(fd, &got); err != nil || kindOf(&got) != unix.S_IFREG || got.Dev != st.Dev || got.Ino != st.Ino {
-		unix.Close(fd)
+		_ = unix.Close(fd) // read-only and handed to nobody: closing it can lose nothing
 		return -1, ErrNotRegular
 	}
 	return fd, nil

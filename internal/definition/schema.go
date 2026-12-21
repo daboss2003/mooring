@@ -1933,6 +1933,17 @@ func (s *Spec) validateNewInput() error {
 			return atf(fmt.Sprintf("spec.edge.l4_routes[%d].listen", i), "edge l4_route listen port 9001 is not allowed: %s", mooringHostPorts[9001])
 		}
 	}
+	// A negative per-copy reservation would wrap around in the scaler's capacity math (which now saturates).
+	for i, sc := range s.Scaling {
+		for _, r := range []struct {
+			name string
+			v    int
+		}{{"per_replica_mem_mib", sc.PerReplicaMemMiB}, {"per_replica_cpu_milli", sc.PerReplicaCPUMilli}} {
+			if r.v < 0 {
+				return atf(fmt.Sprintf("spec.scaling[%d].%s", i, r.name), "scaling %q: %s must be >= 0", sc.Service, r.name)
+			}
+		}
+	}
 	if err := s.validateGeneratedCounts(); err != nil {
 		return err
 	}

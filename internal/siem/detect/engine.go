@@ -943,7 +943,7 @@ func (e *Engine) applyRule(c *compiled, st *ruleState, ev *siem.Event, w uint32)
 		k := st.key(key)
 		k.ring.add(t, w, c.r.Window, ringCap(c.r.Count))
 		k.ev.add(ev)
-		if k.ring.sum >= uint64(c.r.Count) {
+		if k.ring.sum >= uint64(c.r.Count) { // #nosec G115 -- Count is 1..maxCount: validate (stored rules), TestPackRulesAreValid (the pack)
 			f := firing{count: int(min(k.ring.sum, math.MaxInt32)), evidence: k.ev.list()}
 			f.browser, f.agent = k.ev.sent(t - int64(c.r.Window))
 			e.fire(c, key, ev, f)
@@ -995,7 +995,7 @@ func (e *Engine) applyRule(c *compiled, st *ruleState, ev *siem.Event, w uint32)
 		st.anDirty = true
 		k.ev.add(ev)
 		n := k.an.windowCount(t, c.r.Window)
-		if n >= uint64(c.r.Count) && t-st.anStart >= int64(c.r.Learn) {
+		if n >= uint64(c.r.Count) && t-st.anStart >= int64(c.r.Learn) { // #nosec G115 -- Count is 1..maxCount: validate (stored rules), TestPackRulesAreValid (the pack)
 			if exp := k.an.expected(t, c.r.Window); float64(n) > c.r.Factor*exp {
 				f := firing{count: int(min(n, math.MaxInt32)), expected: exp, evidence: k.ev.list()}
 				// The window's count is to slot precision (windowCount): so is its start here.
@@ -1037,7 +1037,7 @@ func (e *Engine) applyRule(c *compiled, st *ruleState, ev *siem.Event, w uint32)
 				return
 			}
 			k.ring.expire(t - int64(c.r.Window))
-			if k.ring.sum >= uint64(c.r.Count) {
+			if k.ring.sum >= uint64(c.r.Count) { // #nosec G115 -- Count is 1..maxCount: validate (stored rules), TestPackRulesAreValid (the pack)
 				f := firing{count: int(min(k.ring.sum, math.MaxInt32)), evidence: append(k.ev.list(), evidenceOf(ev))}
 				// The closing event's own sender is added by fire.
 				f.browser, f.agent = k.ev.sent(t - int64(c.r.Window))

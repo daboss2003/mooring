@@ -300,7 +300,7 @@ func (s *Store) resumeRowGCLocked() error {
 		}
 	}
 	err = rows.Err()
-	rows.Close()
+	_ = rows.Close() // a no-op: the full read closed them
 	cancel()
 	if err != nil {
 		return fmt.Errorf("store: read row_gc: %w", err)

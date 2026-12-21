@@ -84,7 +84,7 @@ func (m *Manager) installDBIP(ctx context.Context, f *feed, ver string) error {
 		return err
 	}
 	if err := m.root.Rename(tmp, f.file); err != nil {
-		db.Close()
+		_ = db.Close() // always nil (enrich.DB.Close); the rename error is returned
 		return err
 	}
 	installed = true

@@ -92,7 +92,7 @@ func TestRootDockerignoreRefusesALinkToADirectory(t *testing.T) {
 // refuses), with the line in its log.
 func TestDeployReplacesAStaleDockerignoreDirectory(t *testing.T) {
 	var outside string
-	_, rd, err, out := deployFixture(t, map[string]string{
+	_, rd, out, err := deployFixture(t, map[string]string{
 		"mooring.yaml": twoBuildsDef, "go.mod": "module x\n\ngo 1.23\n", "main.go": "package main\nfunc main(){}\n",
 		".dockerignore": "node_modules\n",
 	}, func(rd string) { outside = staleDockerignoreDir(t, rd) })

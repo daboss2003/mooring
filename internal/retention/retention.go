@@ -185,17 +185,17 @@ func (r *Runner) pruneBatch(ctx context.Context, selectSQL string, selectArgs []
 	for rows.Next() {
 		var e eventRow
 		if err := rows.Scan(&e.Seq, &e.TS, &e.Actor, &e.IP, &e.Action, &e.Target, &e.Outcome, &e.Level, &e.Detail, &e.UA); err != nil {
-			rows.Close()
+			_ = rows.Close() // best effort: the Scan error is the one returned
 			return 0, fmt.Errorf("retention: scan: %w", err)
 		}
 		batch = append(batch, e)
 		lastSeq = e.Seq
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close() // best effort: the Err error is the one returned
 		return 0, fmt.Errorf("retention: rows: %w", err)
 	}
-	rows.Close()
+	_ = rows.Close() // Next and Err already reported the outcome; this frees the connection for the delete
 	if len(batch) == 0 {
 		return 0, nil
 	}

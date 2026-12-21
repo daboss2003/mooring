@@ -1,6 +1,7 @@
 package socketproxy
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,7 +96,7 @@ func TestMaterializeWritesCompose(t *testing.T) {
 }
 
 func TestEnsureRunningNilRunner(t *testing.T) {
-	if err := EnsureRunning(nil, nil, t.TempDir(), nil); err == nil {
+	if err := EnsureRunning(context.Background(), nil, t.TempDir(), nil); err == nil {
 		t.Error("nil runner must error")
 	}
 }

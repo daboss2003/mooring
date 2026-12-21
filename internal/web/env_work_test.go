@@ -40,7 +40,7 @@ func certTailDotEnv() string {
 	for i := 0; i < 1023; i++ {
 		fmt.Fprintf(&b, "R%04d=$X\n", i)
 	}
-	b.WriteString("PEM='-----BEGIN PRIVATE KEY-----\n" + strings.Repeat("QUJDREVGR0hJSktMTU5PUFFSU1RVVldY\n", 30) + "TOPSECRETTAIL==\n-----END PRIVATE KEY-----'\n")
+	b.WriteString("PEM='-----BEGIN PRIVATE KEY-----\n" + strings.Repeat("QUJDREVGR0hJSktMTU5PUFFSU1RVVldY\n", 30) + "TOPSECRETTAIL==\n-----END PRIVATE KEY-----'\n") // gitleaks:allow
 	return b.String()
 }
 

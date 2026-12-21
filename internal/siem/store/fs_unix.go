@@ -16,7 +16,7 @@ const oNoFollow = syscall.O_NOFOLLOW
 // second store on the same directory (another process, or a second Open in this one) would seal
 // the first one's open segments under it.
 func lockDir(dir string) (*os.File, error) {
-	f, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_RDWR|os.O_CREATE|oNoFollow, 0o600)
+	f, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_RDWR|os.O_CREATE|oNoFollow, 0o600) // #nosec G304 -- dir is the store's own directory, the name the constant ".lock"; O_NOFOLLOW refuses a link
 	if err != nil {
 		return nil, err
 	}

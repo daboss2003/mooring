@@ -162,7 +162,9 @@ func (s *Server) handleAPIDeploy(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditAPIDeploy(ctx, actor, ip, target, audit.OK, "deploy started")
 	handedOff = true
-	go func() {
+	// Intentional: a fresh context, not the request's: the deploy outlives the request (the caller already
+	// has its 202) and, like a queued deploy, runs without the request's values; repoDeployTimeout bounds it.
+	go func() { // #nosec G118 -- detached on purpose (above), bounded by repoDeployTimeout
 		defer s.gitDeploy.Release()
 		defer func() {
 			if rec := recover(); rec != nil { // a deploy is driven by untrusted repo content

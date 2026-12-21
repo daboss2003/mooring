@@ -245,7 +245,7 @@ func (s *Store) newSegLocked(hour time.Time, capNS int64) (*seg, error) {
 	for tries := 0; tries < 64; tries, seq = tries+1, seq+1 {
 		name := segName(hour, box, seq)
 		path := filepath.Join(s.segDir, name)
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|oNoFollow, 0o600)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|oNoFollow, 0o600) // #nosec G304 -- the segment directory and a name segName made; O_EXCL|O_NOFOLLOW never opens an existing file or a link
 		if errors.Is(err, fs.ErrExist) {
 			s.noteSeqLocked(hour, box, seq)
 			continue
@@ -577,7 +577,7 @@ type fileStats struct {
 // scanFile hashes a segment file and counts the events in it that still decode (a truncated or
 // damaged gzip stream ends the count, not the hash).
 func scanFile(path string) (fileStats, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow, 0) // #nosec G304 -- the segment directory and a name segName made or parseSegName accepted; O_NOFOLLOW refuses a link
 	if err != nil {
 		return fileStats{}, err
 	}
@@ -621,7 +621,7 @@ func scanFile(path string) (fileStats, error) {
 }
 
 func syncDir(dir string) error {
-	d, err := os.Open(dir)
+	d, err := os.Open(dir) // #nosec G304 -- dir is the store's segment directory (s.segDir)
 	if err != nil {
 		return err
 	}

@@ -17,7 +17,7 @@ func (s *Store) importLegacy(path string) {
 		_ = os.Remove(path)
 		_ = os.Remove(path + ".tmp")
 	}()
-	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow, 0) // #nosec G304 -- path is the legacy log file Mooring wrote in its data dir (Options.LegacyFile); O_NOFOLLOW refuses a link
 	if err != nil {
 		return
 	}

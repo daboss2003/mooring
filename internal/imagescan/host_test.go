@@ -205,6 +205,20 @@ func TestScanImageAndFSArgv(t *testing.T) {
 	}
 }
 
+// Abuse test: the image ref is the last argument Trivy gets, after its flags. A ref from a hostile
+// mooring.yaml that starts with "-" (the definition's image check lets "-o:1" through) would be read
+// as a Trivy flag (-o writes the report to a file instead of stdout), so it is refused before docker runs.
+func TestScanImageRefusesAFlagShapedRef(t *testing.T) {
+	for _, ref := range []string{"-o:1", "--server:1", "-"} {
+		called := false
+		sc := New("docker", "", 5*time.Minute)
+		sc.execFn = func(context.Context, []string) ([]byte, error) { called = true; return []byte(`{"Results":[]}`), nil }
+		if _, err := sc.ScanImage(context.Background(), ref); err == nil || called {
+			t.Errorf("ScanImage(%q): err=%v docker ran=%v; want an error and no docker run", ref, err, called)
+		}
+	}
+}
+
 func TestScanHostParsesRealTrivyRootfs(t *testing.T) {
 	plan, files := ubuntuPlan()
 	sc := testScanner(files, loadFixture(t), nil, nil)

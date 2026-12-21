@@ -241,6 +241,7 @@ func (b *baselines) closeHour(e *Engine, h int64, rules []*compiled, ready bool)
 	start := time.Unix(h*3600, 0).UTC()
 	watched := len(rules) > 0 && !b.since.After(start)
 	whole := watched && !b.lossy.After(start) // and no event of it dropped unevaluated
+	// #nosec G115 -- start is an hour of the engine's wall clock (trafficTick): weeks since 1970 fit int32
 	slot, week := slotOf(start, b.loc), int32(weekOf(start, b.loc))
 	var hosts []*tent[hostTraffic]
 	b.traffic.each(func(x *tent[hostTraffic]) { hosts = append(hosts, x) })
@@ -310,10 +311,10 @@ func (b *baselines) trafficCheck(e *Engine, c *compiled, x *tent[hostTraffic], s
 			parts = append(parts, fmt.Sprintf("%d requests (usually about %s)", n.req, fmtNum(ureq)))
 		}
 	} else {
-		if n.req >= uint32(c.r.Count) && float64(n.req) >= c.r.Factor*ureq {
+		if n.req >= uint32(c.r.Count) && float64(n.req) >= c.r.Factor*ureq { // #nosec G115 -- Count is 1..maxCount: validate (stored rules), TestPackRulesAreValid (the pack)
 			parts = append(parts, fmt.Sprintf("%d requests (usually about %s)", n.req, fmtNum(ureq)))
 		}
-		if n.err >= uint32(minErrors(c.r.Count)) && float64(n.err) >= c.r.Factor*uerr {
+		if n.err >= uint32(minErrors(c.r.Count)) && float64(n.err) >= c.r.Factor*uerr { // #nosec G115 -- Count is 1..maxCount: validate (stored rules), TestPackRulesAreValid (the pack)
 			parts = append(parts, fmt.Sprintf("%d server errors (usually about %s)", n.err, fmtNum(uerr)))
 		}
 	}
@@ -391,7 +392,7 @@ func decodeTraffic(b []byte) (hostTraffic, error) {
 				if req > 1<<32-1 || errs > req {
 					return x, errState
 				}
-				s.v[p] = tcount{req: uint32(req), err: uint32(errs)}
+				s.v[p] = tcount{req: uint32(req), err: uint32(errs)} // #nosec G115 -- checked above: req <= 1<<32-1, errs <= req
 			}
 		}
 	}

@@ -650,7 +650,7 @@ func (m *Manager) get(ctx context.Context, u, ua string) (*http.Response, error)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-		resp.Body.Close()
+		_ = resp.Body.Close() // a refused response, drained: the status is the error
 	}()
 	switch resp.StatusCode {
 	case http.StatusNotFound:
@@ -745,7 +745,7 @@ func (m *Manager) removeTemp() {
 		return
 	}
 	names, _ := d.Readdirnames(-1)
-	d.Close()
+	_ = d.Close() // read-only: a close error loses nothing
 	for _, n := range names {
 		if strings.Contains(n, tmpMark) {
 			_ = m.root.Remove(n)

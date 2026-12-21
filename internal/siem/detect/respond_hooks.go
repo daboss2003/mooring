@@ -1,6 +1,7 @@
 package detect
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -99,7 +100,7 @@ func (e *Engine) respondUnwritten() {
 			waiting = append(waiting, a)
 		}
 	}
-	slices.SortFunc(waiting, func(x, y *activeDet) int { return cmpInt(int64(x.seq), int64(y.seq)) })
+	slices.SortFunc(waiting, func(x, y *activeDet) int { return cmp.Compare(x.seq, y.seq) })
 	for _, a := range waiting {
 		e.sendResponses(a)
 	}

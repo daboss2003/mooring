@@ -370,7 +370,7 @@ func (r *Runner) uploadVolume(ctx context.Context, project, volume, path, id str
 	alert := func(prefix, title, detail string) Alert {
 		return Alert{Key: prefix + what, Level: "warning", Title: title, Detail: fmt.Sprintf("%s volume %s", project, volume) + detail}
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- path is the .mbk produce wrote: the backups dir + a generated backup id (appbackup.LocalFile)
 	if err != nil {
 		// The local file, not S3: its own words, and nothing is reported about the bucket.
 		r.logWarn("backup: s3 upload "+what, project, err)
@@ -381,7 +381,7 @@ func (r *Runner) uploadVolume(ctx context.Context, project, volume, path, id str
 	uctx, cancel := context.WithTimeout(ctx, r.uploadTimeout(size))
 	err = r.s3.Put(uctx, r.cfg.S3Prefix+id+".mbk", f, size, "application/octet-stream")
 	cancel()
-	f.Close()
+	_ = f.Close() // read only: nothing to lose; the upload's own error is what counts
 	if err == nil {
 		r.hooks.result(nil)
 		delete(r.fails, what)

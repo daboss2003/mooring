@@ -95,7 +95,7 @@ func secLogsDecryptCmd(args []string, stdout, stderr io.Writer) error {
 // secLogsDecrypt decrypts the object at in to out ("" = in without .enc, "-" = stdout). The
 // whole object is authenticated before anything is written.
 func secLogsDecrypt(in, out string, keys [][]byte, stdout, stderr io.Writer) error {
-	f, err := os.Open(in)
+	f, err := os.Open(in) // #nosec G304 G703 -- the file the operator names on the command line; checked as a regular file below and only read
 	if err != nil {
 		return err
 	}
@@ -122,7 +122,7 @@ func secLogsDecrypt(in, out string, keys [][]byte, stdout, stderr io.Writer) err
 		}
 		return nil
 	}
-	w, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	w, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 G703 -- the operator's -o (or their input without .enc); O_EXCL never overwrites
 	if errors.Is(err, fs.ErrExist) {
 		return fmt.Errorf("%s already exists; not overwriting it", out)
 	}
@@ -133,7 +133,7 @@ func secLogsDecrypt(in, out string, keys [][]byte, stdout, stderr io.Writer) err
 	idx, derr := archive.Decrypt(cw, f, keys)
 	cerr := w.Close()
 	if derr != nil || cerr != nil {
-		os.Remove(out)
+		_ = os.Remove(out) // #nosec G703 -- best effort: the file this call created (0600); the decrypt or close error is the one reported
 		if derr != nil {
 			return secLogsDecryptErr(derr)
 		}
@@ -176,7 +176,7 @@ func secLogsVerifyCmd(ctx context.Context, args []string, stdout io.Writer) erro
 
 // secLogsVerify prints what archive.Verify found and fails on any problem.
 func secLogsVerify(ctx context.Context, dir string, keys [][]byte, w io.Writer) error {
-	if fi, err := os.Stat(dir); err != nil {
+	if fi, err := os.Stat(dir); err != nil { // #nosec G703 -- the directory the operator names on the command line; it is only read
 		return err
 	} else if !fi.IsDir() {
 		return fmt.Errorf("%s is not a directory", dir)
@@ -342,7 +342,7 @@ func secLogsDownload(ctx context.Context, b secLogsBucket, key, path string, max
 	if size > max {
 		return 0, fmt.Errorf("the object is %d bytes, over the %d-byte limit", size, max)
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- under the operator's -o dir: secLogsFetch takes only keys archive.ParseKey accepts (fixed layout, safe names); O_EXCL never overwrites
 	if err != nil {
 		return 0, err
 	}
@@ -358,7 +358,7 @@ func secLogsDownload(ctx context.Context, b secLogsBucket, key, path string, max
 		err = cerr
 	}
 	if err != nil {
-		os.Remove(path)
+		_ = os.Remove(path) // best effort: the partial file this call created; the download error is the one reported
 		return 0, err
 	}
 	return n, nil

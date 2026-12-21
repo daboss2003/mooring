@@ -619,7 +619,7 @@ type User struct {
 func (c *Config) Users() []User {
 	out := []User{{Username: c.Auth.Username, PasswordHash: c.Auth.PasswordHash, TOTPSecret: c.Auth.TOTPSecret, Role: RoleOwner}}
 	for _, u := range c.ExtraUsers {
-		out = append(out, User{Username: u.Username, PasswordHash: u.PasswordHash, TOTPSecret: u.TOTPSecret, Role: u.Role})
+		out = append(out, User(u))
 	}
 	return out
 }
@@ -1210,7 +1210,7 @@ func Load(path string) (*Config, error) {
 	if err := checkPerms(path); err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) // #nosec G304 -- the host config path the operator ran mooring with; checkPerms just checked its owner and mode
 	if err != nil {
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
 	}
@@ -1273,7 +1273,7 @@ func checkPerms(path string) error {
 // the caller's primary group, unless the group or the caller is root. The error wraps ErrOtherGroup
 // (the file may be fine for the service; this caller cannot tell).
 func checkGroup(path string, perm os.FileMode, fileGID uint32, euid, gid int) error {
-	if perm&0o040 != 0 && fileGID != 0 && euid != 0 && fileGID != uint32(gid) {
+	if perm&0o040 != 0 && fileGID != 0 && euid != 0 && fileGID != uint32(gid) { // #nosec G115 -- gid comes from os.Getgid(): a 32-bit gid_t on unix, never negative
 		return &otherGroupError{msg: fmt.Sprintf("config: %s is group-readable by gid %d, not the service group %d", path, fileGID, gid)}
 	}
 	return nil

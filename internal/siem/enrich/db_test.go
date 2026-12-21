@@ -114,7 +114,7 @@ func TestCleanText(t *testing.T) {
 		"Lagos":                        "Lagos",
 		"\xff\xfeSydney":               "Sydney",
 		"a\x00b\x1bc\x7fd\u0085e":      "abcde",
-		"‮evil​":                       "evil",
+		"\u202eevil\u200b":             "evil",
 		"  São Paulo ":                 "São Paulo",
 		strings.Repeat("é", 40):        strings.Repeat("é", 32),
 		"Ab" + strings.Repeat("x", 70): "Ab" + strings.Repeat("x", 62),

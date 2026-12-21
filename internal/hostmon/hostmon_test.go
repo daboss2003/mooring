@@ -72,6 +72,18 @@ func TestParseMemInfoMissingFieldsFails(t *testing.T) {
 	}
 }
 
+func TestParseSwapTotal(t *testing.T) {
+	data := "MemTotal:       2048 kB\nSwapCached: 0 kB\nSwapTotal:       1024 kB\nSwapFree:  512 kB\n"
+	if got := parseSwapTotal(data); got != 1024*1024 {
+		t.Errorf("swap total=%d, want %d", got, 1024*1024)
+	}
+	for _, none := range []string{"MemTotal: 2048 kB\n", "SwapTotal: x kB\n", ""} {
+		if got := parseSwapTotal(none); got != 0 {
+			t.Errorf("parseSwapTotal(%q)=%d, want 0 (absent or unreadable)", none, got)
+		}
+	}
+}
+
 func TestParseLoadAvg(t *testing.T) {
 	l, err := parseLoadAvg("0.42 0.31 0.10 1/234 5678")
 	if err != nil || l != 0.42 {

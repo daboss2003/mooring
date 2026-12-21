@@ -241,7 +241,7 @@ func (s *Store) persistLocked() {
 		return
 	}
 	tmp := s.path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600) // #nosec G304 -- s.path is Mooring's own file in data_dir (edge-errors.jsonl), set at startup
 	if err != nil {
 		return
 	}

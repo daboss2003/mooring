@@ -277,7 +277,7 @@ func TestKeyNamesUnderRedaction(t *testing.T) {
 		t.Error("with no schema a key is named")
 	}
 
-	secretKey := "0123456789abcdef0123456789abcdef"
+	secretKey := "0123456789abcdef0123456789abcdef" // gitleaks:allow
 	o := Options{RedactValues: true}
 	type row struct{ msg, path, excerpt, hint string }
 	for _, c := range []struct {

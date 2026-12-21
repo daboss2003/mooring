@@ -30,7 +30,6 @@ var readScopes = map[string]bool{
 }
 
 var (
-	slugRe   = regexp.MustCompile(`^[a-z][a-z0-9-]{1,30}$`)
 	deployRe = regexp.MustCompile(`^deploy:write:([a-z][a-z0-9-]{1,30})$`)
 	tokenRe  = regexp.MustCompile(`^hmt_([a-f0-9]{24})_([A-Za-z0-9_-]{43})$`)
 	idRe     = regexp.MustCompile(`^[a-f0-9]{24}$`)

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -54,9 +55,24 @@ const minPasswordLen = 12
 // hashOwnerPassword is the argon2id auth.password_hash of pw with memMiB of memory cost
 // (hash-password, config init). The caller checks the length.
 func hashOwnerPassword(pw string, memMiB uint) (string, error) {
+	if err := checkArgon2MemMiB(memMiB); err != nil {
+		return "", err
+	}
 	params := crypto.DefaultArgon2Params
-	params.Memory = uint32(memMiB) * 1024
+	params.Memory = uint32(memMiB) * 1024 // #nosec G115 -- bounded by checkArgon2MemMiB: the KiB fit in 32 bits
 	return crypto.HashPassword([]byte(pw), params)
+}
+
+// maxArgon2MemMiB is the largest memory cost argon2id takes: its cost is KiB in 32 bits.
+const maxArgon2MemMiB = math.MaxUint32 / 1024
+
+// checkArgon2MemMiB refuses a memory cost argon2id can't take. Past maxArgon2MemMiB the KiB would
+// wrap around to a much smaller cost (4194305 MiB to 1 MiB), and 0 is no cost at all.
+func checkArgon2MemMiB(memMiB uint) error {
+	if memMiB == 0 || memMiB > maxArgon2MemMiB {
+		return fmt.Errorf("--memory-mib must be from 1 to %d", maxArgon2MemMiB)
+	}
+	return nil
 }
 
 // defaultArgon2MemMiB is hash-password's default --memory-mib.
@@ -82,6 +98,9 @@ func cmdHashPassword(args []string) error {
 	fs := flag.NewFlagSet("hash-password", flag.ContinueOnError)
 	memMiB := fs.Uint("memory-mib", defaultArgon2MemMiB, "argon2id memory cost in MiB (raise on a larger host)")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := checkArgon2MemMiB(*memMiB); err != nil {
 		return err
 	}
 	pw, err := readSecretTTY("New password: ")

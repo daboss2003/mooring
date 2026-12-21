@@ -266,7 +266,7 @@ func ownAddrs(fibTrie, ifInet6 string) []netip.Prefix {
 }
 
 func scan(path string, fn func(string)) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- path is procFibTrie or procIfInet6 (tests pass fixture files)
 	if err != nil {
 		return
 	}

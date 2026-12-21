@@ -339,6 +339,10 @@ func validateImageRef(ref string) error {
 	if ref == "" {
 		return fmt.Errorf("image is required")
 	}
+	if strings.HasPrefix(ref, "-") {
+		// Docker refuses such a reference too; refused here so it never reaches a tool's argv as a flag.
+		return fmt.Errorf("image reference %q must not start with \"-\"", ref)
+	}
 	if len(ref) > 512 || !imageRe.MatchString(ref) {
 		return fmt.Errorf("image reference %q is invalid", ref)
 	}

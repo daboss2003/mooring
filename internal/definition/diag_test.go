@@ -436,7 +436,7 @@ func TestFileNameInMessages(t *testing.T) {
 // The file is hostile text: whatever it holds, Error() is one bounded line and the excerpt has no
 // control characters.
 func TestRefusalOfHostileTextStaysOneLine(t *testing.T) {
-	evil := "\x1b[31m<script>alert(1)</script>‮"
+	evil := "\x1b[31m<script>alert(1)</script>\u202e"
 	for name, src := range map[string]string{
 		"unknown key":   goodDef + "\"" + evil + "\": 1 # \x07\n",
 		"semantic":      strings.Replace(goodDef, "service: web", "service: \"a\\nb\\e[0m<script>\"", 1),

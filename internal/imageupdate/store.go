@@ -121,7 +121,7 @@ func (s *Store) PruneExcept(ctx context.Context, keep map[string]map[string]bool
 	for rows.Next() {
 		var k key
 		if err := rows.Scan(&k.project, &k.service); err != nil {
-			rows.Close()
+			_ = rows.Close() // best effort: the Scan error is the one returned
 			return err
 		}
 		if !keep[k.project][k.service] {
@@ -129,10 +129,10 @@ func (s *Store) PruneExcept(ctx context.Context, keep map[string]map[string]bool
 		}
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close() // best effort: the Err error is the one returned
 		return err
 	}
-	rows.Close()
+	_ = rows.Close() // Next and Err already reported the outcome; this frees the connection for the deletes
 	for _, k := range stale {
 		if _, err := s.db.ExecContext(ctx, `DELETE FROM image_service_updates WHERE project=? AND service=?`, k.project, k.service); err != nil {
 			return err

@@ -33,9 +33,13 @@ func PostureWidenings(d *Defaults) []Widening {
 		return nil
 	}
 	var w []Widening
+	// Each check compares against the builtin constant AND names the widening direction, so it stays
+	// right if a builtin changes.
+	//lint:ignore S1002 the comparison to the builtin constant is the point (see above)
 	if d.AutoDeploy != nil && *d.AutoDeploy != builtinAutoDeploy && *d.AutoDeploy {
 		w = append(w, Widening{Field: "defaults.auto_deploy", Detail: "enables git auto-deploy for apps that don't set it"})
 	}
+	//lint:ignore S1002 the comparison to the builtin constant is the point (see above)
 	if d.SelfHealing != nil && *d.SelfHealing != builtinSelfHeal && !*d.SelfHealing {
 		w = append(w, Widening{Field: "defaults.self_healing", Detail: "disables the self-healing supervisor"})
 	}

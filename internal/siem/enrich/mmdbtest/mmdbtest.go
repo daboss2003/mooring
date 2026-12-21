@@ -125,6 +125,7 @@ func Write(opt Options, nets []Network) []byte {
 	}
 	count := len(order)
 	var out bytes.Buffer
+	// #nosec G115 -- a fixture of a few networks: node numbers and data offsets are far below 1<<32, and the loop below panics past 1<<24
 	rec := func(n *node, side int) uint32 {
 		switch {
 		case n.child[side] != nil:
@@ -140,7 +141,7 @@ func Write(opt Options, nets []Network) []byte {
 			if v >= 1<<24 {
 				panic("mmdbtest: too large for 24-bit records")
 			}
-			out.Write([]byte{byte(v >> 16), byte(v >> 8), byte(v)})
+			out.Write([]byte{byte(v >> 16), byte(v >> 8), byte(v)}) // #nosec G115 -- the three bytes of a 24-bit record (checked above)
 		}
 	}
 	out.Write(make([]byte, 16))
@@ -154,7 +155,7 @@ func Write(opt Options, nets []Network) []byte {
 		"description":                 map[string]any{"en": "mmdbtest " + opt.DatabaseType},
 		"ip_version":                  uint16(6),
 		"languages":                   []any{"en", "de"},
-		"node_count":                  uint32(count + opt.NodeCountDelta),
+		"node_count":                  uint32(count + opt.NodeCountDelta), // #nosec G115 -- NodeCountDelta makes a corrupt file on purpose
 		"record_size":                 uint16(24),
 	})
 	return out.Bytes()
@@ -175,27 +176,27 @@ const (
 func ctrl(b *bytes.Buffer, typ, size int) {
 	var first byte
 	if typ <= 7 {
-		first = byte(typ) << 5
+		first = byte(typ) << 5 // #nosec G115 -- typ <= 7 here: the 3-bit type field
 	}
 	var extra []byte
 	switch {
 	case size < 29:
-		first |= byte(size)
+		first |= byte(size) // #nosec G115 -- size < 29 here
 	case size < 29+256:
 		first |= 29
 		extra = []byte{byte(size - 29)}
 	case size < 285+65536:
 		first |= 30
 		s := size - 285
-		extra = []byte{byte(s >> 8), byte(s)}
+		extra = []byte{byte(s >> 8), byte(s)} // #nosec G115 -- s < 65536 here: two bytes
 	default:
 		first |= 31
 		s := size - 65821
-		extra = []byte{byte(s >> 16), byte(s >> 8), byte(s)}
+		extra = []byte{byte(s >> 16), byte(s >> 8), byte(s)} // #nosec G115 -- the format's three size bytes; fixture values are far smaller
 	}
 	b.WriteByte(first)
 	if typ > 7 {
-		b.WriteByte(byte(typ - 7))
+		b.WriteByte(byte(typ - 7)) // #nosec G115 -- typ is 8..14 here (an extended type)
 	}
 	b.Write(extra)
 }

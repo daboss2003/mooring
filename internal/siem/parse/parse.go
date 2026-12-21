@@ -82,7 +82,7 @@ func firstIP(s string) string {
 			w = w[j+1:]
 		}
 		w = strings.Trim(w, "[](),;:.")
-		if len(w) < 2 || strings.IndexAny(w, ".:") < 0 {
+		if len(w) < 2 || !strings.ContainsAny(w, ".:") {
 			continue
 		}
 		if ip := parseIP(w); ip != "" {

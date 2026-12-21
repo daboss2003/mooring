@@ -215,7 +215,7 @@ func writeCredEnvFile(spec Spec, dir string) (string, func(), error) {
 	path := f.Name()
 	cleanup := func() { _ = os.Remove(path) }
 	if err := f.Chmod(0o600); err != nil {
-		f.Close()
+		_ = f.Close() // best effort: the file is removed next and the Chmod error is returned
 		cleanup()
 		return "", func() {}, err
 	}
@@ -227,7 +227,7 @@ func writeCredEnvFile(spec Spec, dir string) (string, func(), error) {
 		line = "MYSQL_PWD=" + spec.Password + "\n"
 	}
 	if _, err := io.WriteString(f, line); err != nil {
-		f.Close()
+		_ = f.Close() // best effort: the file is removed next and the write error is returned
 		cleanup()
 		return "", func() {}, err
 	}
@@ -251,7 +251,7 @@ type countingSHA struct {
 func (c *countingSHA) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	if n > 0 {
-		c.h.Write(p[:n])
+		_, _ = c.h.Write(p[:n]) // a hash's Write never returns an error
 		c.n += int64(n)
 	}
 	return n, err
@@ -293,26 +293,27 @@ func RestoreVolume(ctx context.Context, r StdinRunner, volume, image string, key
 	}
 	tfPath := tf.Name()
 	defer os.Remove(tfPath)
+	// The tf.Close calls below ignore the error: tf is only read back and is removed on return.
 	if err := tf.Chmod(0o600); err != nil {
-		tf.Close()
+		_ = tf.Close()
 		return err
 	}
 	if err := backup.Decrypt(tf, src, key); err != nil {
-		tf.Close()
+		_ = tf.Close()
 		return fmt.Errorf("appbackup: decrypt archive (wrong master key, or corrupt/tampered backup — the volume was NOT touched): %w", err)
 	}
 	if _, err := tf.Seek(0, io.SeekStart); err != nil {
-		tf.Close()
+		_ = tf.Close()
 		return err
 	}
 	// 2. Gunzip the VERIFIED plaintext into the tar sidecar's stdin.
 	gz, err := gzip.NewReader(tf)
 	if err != nil {
-		tf.Close()
+		_ = tf.Close()
 		return fmt.Errorf("appbackup: restore gunzip: %w", err)
 	}
 	err = r.RunStreamStdinHeld(ctx, restoreArgv(volume, image), gz, onLine)
-	tf.Close()
+	_ = tf.Close()
 	if err != nil {
 		return fmt.Errorf("appbackup: restore extract: %w", err)
 	}
@@ -326,7 +327,7 @@ func LocalFile(dir, id string) (*os.File, string, error) {
 		return nil, "", err
 	}
 	path := filepath.Join(dir, id+".mbk")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) // #nosec G304 -- dir is the 0700 backups dir and id a generated backup id (backupstore.NewID, 24 hex)
 	return f, path, err
 }
 

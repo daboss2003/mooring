@@ -19,7 +19,7 @@ import (
 
 // fakeEngine is the read plane (the socket-proxy's Engine API) for the mount guard: a container list and
 // per-container inspects. A container's state follows the fake docker CLI's calls when calls is set
-// (`stop -- <id>` exits it, `start|restart -- <id>` runs it, `rm -f <id>` removes it).
+// (`stop -- <id>` exits it, `start|restart -- <id>` runs it, `rm -f -- <id>` removes it).
 type fakeEngine struct {
 	mu          sync.Mutex
 	ctrs        []*fakeCtr

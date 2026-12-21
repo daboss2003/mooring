@@ -46,11 +46,11 @@ func TestFailedReleaseRemovesWhatCantStartAgainNextToItsDependency(t *testing.T)
 				t.Fatalf("want the release job to fail the deploy, got %v\n%s", err, m.output())
 			}
 			calls := strings.Join(m.docker.calls(), "\n")
-			depsUp, run, rm := m.index(" up -d --no-deps --no-build --wait ", true), m.index(" run --rm --no-deps -T -- web /migrate", true), m.index("rm -f "+webID, false)
+			depsUp, run, rm := m.index(" up -d --no-deps --no-build --wait ", true), m.index(" run --rm --no-deps -T -- web /migrate", true), m.index("rm -f -- "+webID, false)
 			if depsUp < 0 || run < depsUp || rm < run {
 				t.Fatalf("want db started, the job run, then web removed (deps %d, run %d, rm %d):\n%s", depsUp, run, rm, calls)
 			}
-			if startCall(m, webID) >= 0 || m.index("rm -f "+workerID, false) >= 0 {
+			if startCall(m, webID) >= 0 || m.index("rm -f -- "+workerID, false) >= 0 {
 				t.Fatalf("web is never started again and db is left running:\n%s", calls)
 			}
 			out := m.output()
@@ -134,10 +134,10 @@ func TestFinishMountStopsRemovesWhatMayNotStartAgain(t *testing.T) {
 			if got := strings.Join(lines, "\n"); got != tc.want {
 				t.Fatalf("lines:\n%s\nwant:\n%s", got, tc.want)
 			}
-			if rm := m.index("rm -f "+webID, false) >= 0; rm != tc.rm {
+			if rm := m.index("rm -f -- "+webID, false) >= 0; rm != tc.rm {
 				t.Fatalf("removed = %v, want %v: %q", rm, tc.rm, m.docker.calls())
 			}
-			if m.index("rm -f "+otherID, false) >= 0 || m.index("start ", false) >= 0 {
+			if m.index("rm -f -- "+otherID, false) >= 0 || m.index("start ", false) >= 0 {
 				t.Fatalf("nothing else may be removed or started: %q", m.docker.calls())
 			}
 		})
@@ -238,7 +238,7 @@ func TestPacedDeployCutOffBeforeAnyStepStartsWhatItStopped(t *testing.T) {
 		t.Fatalf("want the deploy cut off before the rollout's first step, got %v\n%s", err, m.output())
 	}
 	calls := strings.Join(m.docker.calls(), "\n")
-	if m.index(" up ", true) >= 0 || startCall(m, webID) < m.index("stop -- "+webID, false) || m.index("rm -f "+webID, false) >= 0 {
+	if m.index(" up ", true) >= 0 || startCall(m, webID) < m.index("stop -- "+webID, false) || m.index("rm -f -- "+webID, false) >= 0 {
 		t.Fatalf("web is stopped, nothing comes up, and web is started again (never removed):\n%s", calls)
 	}
 	out := m.output()
@@ -280,7 +280,7 @@ func TestPacedDeployCutOffAfterAStepRanCountsAsStarted(t *testing.T) {
 		t.Fatalf("want the rollout cut off after its first step, got %v\n%s", err, m.output())
 	}
 	calls := strings.Join(m.docker.calls(), "\n")
-	if m.index(" -- web", true) < 0 || startCall(m, webID) >= 0 || m.index("rm -f "+webID, false) < m.index(" -- web", true) {
+	if m.index(" -- web", true) < 0 || startCall(m, webID) >= 0 || m.index("rm -f -- "+webID, false) < m.index(" -- web", true) {
 		t.Fatalf("web's step runs, then the stopped web is removed, never started again:\n%s\n%s", calls, m.output())
 	}
 }
@@ -361,10 +361,10 @@ func TestDeployUpRetryRefusedCountsAsStarted(t *testing.T) {
 		t.Fatalf("want the retry refused, got %v\n%s", err, m.output())
 	}
 	calls := strings.Join(m.docker.calls(), "\n")
-	if m.index("rm -f "+otherID, false) < 0 {
+	if m.index("rm -f -- "+otherID, false) < 0 {
 		t.Fatalf("the name holder must have been reaped (the retry ran):\n%s", calls)
 	}
-	if startCall(m, webID) >= 0 || m.index("rm -f "+webID, false) < 0 {
+	if startCall(m, webID) >= 0 || m.index("rm -f -- "+webID, false) < 0 {
 		t.Fatalf("web must be removed, not started again:\n%s\n%s", calls, m.output())
 	}
 	if want := "removed shop-web-1: it was stopped before writing the new release, and the deploy had started the new release when it failed"; !strings.Contains(m.output(), want) {
@@ -441,7 +441,7 @@ func TestProvisionDeployGuardRefusedUpStartsWhatItStopped(t *testing.T) {
 	if !strings.Contains(out, "refused for the test") {
 		t.Fatalf("want the up refused:\n%s", out)
 	}
-	if startCall(m, webID) < m.index("stop -- "+webID, false) || m.index("rm -f "+webID, false) >= 0 {
+	if startCall(m, webID) < m.index("stop -- "+webID, false) || m.index("rm -f -- "+webID, false) >= 0 {
 		t.Fatalf("web is stopped, then started again, never removed:\n%s\n%s", strings.Join(m.docker.calls(), "\n"), out)
 	}
 	if want := "started shop-web-1 again: the deploy ended before it started the new release"; !strings.Contains(out, want) {
