@@ -61,7 +61,7 @@ func Gates(in GateInput) (GateOutcome, string) {
 	// the explicit opt-in; without them the rung is structurally unavailable (the
 	// ladder should have stopped before here, but defend in depth).
 	if !in.WritePlaneOK {
-		return GateDefer, "write plane disabled (§0 resource gate)"
+		return GateDefer, "deploys are disabled on this server (too little RAM and swap)"
 	}
 	if in.Rung == RungRedeploy && !in.RedeployEnabled {
 		return GateDefer, "redeploy not available on this host"

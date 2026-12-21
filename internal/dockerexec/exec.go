@@ -15,9 +15,11 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -96,7 +98,7 @@ func WritePlaneGate(memTotal, swapTotal, floorBytes uint64) (bool, string) {
 		floor = defaultWritePlaneFloor
 	}
 	if memTotal+swapTotal < floor {
-		return false, "host has less than 1 GB of RAM + swap; the write plane is disabled (§0 resource gate). Add swap, or lower docker.write_plane_min_mb if you accept the risk. Note: on-box image builds still need real headroom."
+		return false, fmt.Sprintf("this server has less than %d MiB of RAM and swap together, so deploys and builds are disabled. Add swap, or lower docker.write_plane_min_mb if you accept the risk; image builds still need real headroom.", floor>>20)
 	}
 	return true, ""
 }
@@ -110,6 +112,67 @@ type Runner struct {
 
 	keepFlagOnce sync.Once // memoizes the build-cache keep-size flag name (see keepStorageFlag)
 	keepFlag     string
+
+	guard atomic.Pointer[StartGuard] // consulted before every call that creates or starts a container
+}
+
+// StartRequest is a docker call that is about to create or start containers. Exactly one form is set: Job
+// for a compose job (startsContainers(Job.Action)), or IDs with Verb "start" / "restart" for a start or
+// restart by container id.
+type StartRequest struct {
+	Job  *Job
+	IDs  []string
+	Verb string
+}
+
+// StartGuard decides whether a StartRequest may run. The runner calls it after it holds the
+// one-docker-child slot and before it execs, so nothing can start a container in between. It runs with the
+// slot HELD: it may only use *Held runner methods or the read plane (the semaphore is not reentrant; any
+// other runner call deadlocks). A non-nil error refuses the call: nothing executes and the caller gets the
+// error as is.
+type StartGuard func(ctx context.Context, req StartRequest) error
+
+// SetStartGuard installs g (nil removes it). Safe to call while the runner is in use.
+func (r *Runner) SetStartGuard(g StartGuard) {
+	if g == nil {
+		r.guard.Store(nil)
+		return
+	}
+	r.guard.Store(&g)
+}
+
+// checkStart asks the guard, if one is installed, about req. The caller holds the slot.
+func (r *Runner) checkStart(ctx context.Context, req StartRequest) error {
+	g := r.guard.Load()
+	if g == nil {
+		return nil
+	}
+	return (*g)(ctx, req)
+}
+
+// nonStartActions are the compose subcommands that never create or start a container.
+var nonStartActions = map[string]bool{
+	"build": true, "config": true, "down": true, "events": true, "images": true, "kill": true, "logs": true,
+	"ls": true, "pause": true, "port": true, "ps": true, "pull": true, "push": true, "rm": true, "stop": true,
+	"top": true, "unpause": true, "version": true,
+}
+
+// startsContainers reports whether a compose job with this action may create or start a container.
+// Intentional: anything not known to start nothing counts as a start (an unknown subcommand, a global flag
+// written ahead of the subcommand), so a new action can't slip past the guard.
+func startsContainers(action []string) bool {
+	return len(action) == 0 || !nonStartActions[action[0]]
+}
+
+// checkJob asks the guard about job when its action may start containers.
+func (r *Runner) checkJob(ctx context.Context, job Job) error {
+	if !startsContainers(job.Action) {
+		return nil
+	}
+	j := job
+	j.ConfigFiles = append([]string(nil), job.ConfigFiles...)
+	j.Action = append([]string(nil), job.Action...)
+	return r.checkStart(ctx, StartRequest{Job: &j})
 }
 
 // NewRunner builds a Runner. writeAllowed/writeReason come from the §0 gate.
@@ -186,6 +249,9 @@ func (r *Runner) RunInternal(ctx context.Context, job Job, onLine func(string)) 
 }
 
 func (r *Runner) runHeld(ctx context.Context, job Job, onLine func(string)) error {
+	if err := r.checkJob(ctx, job); err != nil {
+		return err
+	}
 	return r.runArgv(ctx, job.Dir, job.argv(), onLine)
 }
 
@@ -266,9 +332,14 @@ func (r *Runner) ReconcileVolumeOwner(ctx context.Context, volName string, uid i
 }
 
 // validVolumeName bounds a docker volume name to the safe character set docker itself allows
-// ([a-zA-Z0-9][a-zA-Z0-9_.-]*), so a compose-derived name can never smuggle an argv/option.
+// ([a-zA-Z0-9][a-zA-Z0-9_.-]*), so a compose-derived name can never smuggle an argv/option, and can't be
+// read as a path: docker CLI 29 binds a `-v` source that starts with "." (".", "..", ".x") relative to the
+// working directory.
 func validVolumeName(s string) bool {
-	if s == "" || len(s) > 255 || strings.HasPrefix(s, "-") {
+	if s == "" || len(s) > 255 {
+		return false
+	}
+	if c := s[0]; !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
 		return false
 	}
 	for _, c := range s {
@@ -308,6 +379,9 @@ func (r *Runner) RunStreamHeld(ctx context.Context, argv []string, stdout io.Wri
 }
 
 func (r *Runner) runStreamHeld(ctx context.Context, argv []string, stdout io.Writer, onErrLine func(string)) error {
+	if err := rawArgvRefusal(argv); err != nil {
+		return err
+	}
 	cmd := exec.CommandContext(ctx, r.binary, argv...)
 	cmd.Env = minimalEnv()
 	setPgid(cmd)                                        // own process group (unix)
@@ -342,6 +416,86 @@ func (r *Runner) runStreamHeld(ctx context.Context, argv []string, stdout io.Wri
 	pw.Close() // unblock the stderr reader
 	<-done
 	return waitErr
+}
+
+// rawRunValueFlags and rawRunBoolFlags are the only `docker run|create` flags a raw call may use: the ones
+// Mooring's sidecars (backups, restores, volume-owner fixes) write.
+var (
+	rawRunValueFlags = map[string]bool{"--network": true, "--env-file": true, "--name": true, "-v": true, "--volume": true, "-e": true, "--env": true,
+		"-u": true, "--user": true, "-w": true, "--workdir": true, "--entrypoint": true, "-l": true, "--label": true, "--cap-drop": true, "--security-opt": true}
+	rawRunBoolFlags = map[string]bool{"--rm": true, "-i": true, "--interactive": true, "-t": true, "--tty": true, "-d": true, "--detach": true,
+		"--init": true, "--read-only": true}
+)
+
+// rawCommands are the only commands the raw-argv methods may run: the ones Mooring runs raw. `run` is the
+// sidecars' (backups, restores, volume-owner fixes: ReconcileVolumeOwner, internal/appbackup); the rest are
+// read-only queries (CaptureTry by internal/imageupdate and the plane check, RunStream* by the deploy's image
+// and container reads and the backup volume listing, ReapOneOffHeld's ps).
+var rawCommands = [][]string{
+	{"run"}, {"info"}, {"ps"}, {"image", "inspect"}, {"container", "inspect"}, {"volume", "ls"},
+	{"buildx", "imagetools", "inspect"},
+}
+
+// rawArgvRefusal keeps the raw-argv methods (RunStream*, CaptureTry, ReconcileVolumeOwner, ReapOneOffHeld)
+// from starting a container past the start guard. Only rawCommands are allowed, with nothing before the
+// command (a global flag such as --context or -H ahead of it would skip every check below); starts and
+// restarts by id have their own guarded methods and compose calls are Jobs. A raw `run` may mount only named
+// volumes — never a host path (a bind source is resolved again at every start), --mount or --volumes-from —
+// and use only the flags the sidecars write. Everything after the image is the container's command and is not
+// read.
+func rawArgvRefusal(argv []string) error {
+	if len(argv) == 0 {
+		return nil
+	}
+	refuse := func(why string) error {
+		return fmt.Errorf("dockerexec: refused raw docker %s: %s", strconv.Quote(cut(argv[0], 40)), why)
+	}
+	if strings.HasPrefix(argv[0], "-") {
+		return refuse("nothing may come before the command")
+	}
+	known := false
+	for _, c := range rawCommands {
+		if len(argv) >= len(c) && slices.Equal(argv[:len(c)], c) {
+			known = true
+			break
+		}
+	}
+	switch {
+	case !known:
+		return refuse("not a command Mooring runs raw (starts by id go through StartContainers or RestartContainers, compose through Run with a Job)")
+	case argv[0] != "run":
+		return nil
+	}
+	for i := 1; i < len(argv); i++ {
+		a := argv[i]
+		if !strings.HasPrefix(a, "-") {
+			return nil // the image: what follows is the container's command
+		}
+		name, val, inline := strings.Cut(a, "=")
+		if !inline && strings.HasPrefix(a, "-v") && len(a) > 2 {
+			name, val, inline = "-v", a[2:], true
+		}
+		switch {
+		case rawRunBoolFlags[name] && !inline:
+			continue
+		case !rawRunValueFlags[name]:
+			return refuse("flag " + strconv.Quote(cut(a, 80)) + " is not allowed")
+		}
+		if !inline {
+			if i+1 >= len(argv) {
+				return refuse("flag " + name + " has no value")
+			}
+			i++
+			val = argv[i]
+		}
+		if name == "-v" || name == "--volume" {
+			src, _, ok := strings.Cut(val, ":")
+			if !ok || !validVolumeName(src) {
+				return refuse("only a named volume may be mounted, not " + strconv.Quote(cut(val, 120)))
+			}
+		}
+	}
+	return refuse("no image")
 }
 
 // CaptureTry runs `docker <argv...>` and returns its captured stdout, WITHOUT ever queuing: if the
@@ -389,6 +543,9 @@ func (r *Runner) RunStreamStdinHeld(ctx context.Context, argv []string, stdin io
 }
 
 func (r *Runner) runStreamStdinHeld(ctx context.Context, argv []string, stdin io.Reader, onLine func(string)) error {
+	if err := rawArgvRefusal(argv); err != nil {
+		return err
+	}
 	cmd := exec.CommandContext(ctx, r.binary, argv...)
 	cmd.Env = minimalEnv()
 	setPgid(cmd)
@@ -587,10 +744,69 @@ func (r *Runner) RestartContainersHeld(ctx context.Context, ids []string, onLine
 	if !r.writeAllowed {
 		return ErrWritePlaneDisabled
 	}
+	return r.startByIDHeld(ctx, "restart", ids, onLine)
+}
+
+// startByIDHeld is `docker start|restart -- <id>...` after the start guard allowed it. Only hex container ids
+// are passed, guard or no guard. The caller holds the slot.
+func (r *Runner) startByIDHeld(ctx context.Context, verb string, ids []string, onLine func(string)) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	return r.runArgv(ctx, "", append([]string{"restart"}, ids...), onLine)
+	if err := validContainerIDs(ids); err != nil {
+		return err
+	}
+	if err := r.checkStart(ctx, StartRequest{IDs: append([]string(nil), ids...), Verb: verb}); err != nil {
+		return err
+	}
+	return r.runArgv(ctx, "", append([]string{verb, "--"}, ids...), onLine)
+}
+
+// containerIDRe is a container id, short or full: the only thing StopContainers passes to `docker stop`.
+var containerIDRe = regexp.MustCompile(`^[0-9a-f]{12,64}$`)
+
+// StopContainers stops containers by id (`docker stop -- <id>...`, each with its own stop grace) under the
+// §0 gate and the one-docker-child semaphore. Only hex container ids are accepted. Same no-scoping contract as
+// RemoveContainers: the CALLER passes only ids it verified belong to the intended app.
+func (r *Runner) StopContainers(ctx context.Context, ids []string, onLine func(string)) error {
+	if !r.writeAllowed {
+		return ErrWritePlaneDisabled
+	}
+	if err := validContainerIDs(ids); err != nil || len(ids) == 0 {
+		return err
+	}
+	if err := r.sem.Acquire(ctx); err != nil {
+		return err
+	}
+	defer r.sem.Release()
+	return r.StopContainersHeld(ctx, ids, onLine)
+}
+
+// StopContainersHeld is StopContainers for a caller that ALREADY HOLDS the one-docker-child semaphore.
+func (r *Runner) StopContainersHeld(ctx context.Context, ids []string, onLine func(string)) error {
+	if !r.writeAllowed {
+		return ErrWritePlaneDisabled
+	}
+	if err := validContainerIDs(ids); err != nil || len(ids) == 0 {
+		return err
+	}
+	return r.runArgv(ctx, "", append([]string{"stop", "--"}, ids...), onLine)
+}
+
+func validContainerIDs(ids []string) error {
+	for _, id := range ids {
+		if !containerIDRe.MatchString(id) {
+			return fmt.Errorf("dockerexec: %q is not a container id", cut(id, 80))
+		}
+	}
+	return nil
+}
+
+func cut(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
 }
 
 // StartContainersHeld starts specific containers by id (`docker start <id>...`) for a caller that
@@ -600,10 +816,7 @@ func (r *Runner) StartContainersHeld(ctx context.Context, ids []string, onLine f
 	if !r.writeAllowed {
 		return ErrWritePlaneDisabled
 	}
-	if len(ids) == 0 {
-		return nil
-	}
-	return r.runArgv(ctx, "", append([]string{"start"}, ids...), onLine)
+	return r.startByIDHeld(ctx, "start", ids, onLine)
 }
 
 // RestartContainers restarts specific containers by id under the §0 gate + the one-docker-child
@@ -620,7 +833,7 @@ func (r *Runner) RestartContainers(ctx context.Context, ids []string, onLine fun
 		return err
 	}
 	defer r.sem.Release()
-	return r.runArgv(ctx, "", append([]string{"restart"}, ids...), onLine)
+	return r.startByIDHeld(ctx, "restart", ids, onLine)
 }
 
 // StartContainers starts specific stopped containers by id under the §0 gate + the one-docker-child
@@ -637,7 +850,7 @@ func (r *Runner) StartContainers(ctx context.Context, ids []string, onLine func(
 		return err
 	}
 	defer r.sem.Release()
-	return r.runArgv(ctx, "", append([]string{"start"}, ids...), onLine)
+	return r.startByIDHeld(ctx, "start", ids, onLine)
 }
 
 // keepStorageFlag returns the correct "keep this much cache" flag for `docker builder
@@ -739,18 +952,39 @@ func minimalEnv() []string {
 	// here; upstream-image integrity is handled by digest-pinning instead.
 	env = append(env, "BUILDX_NO_DEFAULT_ATTESTATIONS=1")
 	// Pin the compose settings compose would otherwise pick up from an env file. Compose fills any
-	// setting the process environment doesn't define from the --env-file — or, when none is passed,
-	// from <project-directory>/.env, which is the app REPO's own committed file. Defined here (even
-	// empty), the process value wins, so an app can't: enable the scheduled profile on every `up`
-	// (COMPOSE_PROFILES), rename containers and images to the v1 "_" scheme (COMPOSE_COMPATIBILITY),
-	// make `--remove-orphans` a hard error (COMPOSE_IGNORE_ORPHANS), or force a foreign build platform
-	// (DOCKER_DEFAULT_PLATFORM). COMPOSE_FILE / COMPOSE_PROJECT_NAME need no pin: Mooring always passes
-	// -f and -p, which take precedence.
+	// setting the process environment doesn't define from the --env-file — a copy of the app's .env
+	// when its Environment page is empty, a file from the app's repository — and copies every COMPOSE_
+	// key of that file into its own process environment before it reads its settings from there
+	// (Compose v5.6 setEnvWithDotEnv). Defined here (even empty), the process value wins, so an app
+	// can't: enable the scheduled profile on every `up` (COMPOSE_PROFILES), rename containers and images
+	// to the v1 "_" scheme (COMPOSE_COMPATIBILITY), make `--remove-orphans` a hard error
+	// (COMPOSE_IGNORE_ORPHANS), force a foreign build platform (DOCKER_DEFAULT_PLATFORM), make every
+	// compose call fail (COMPOSE_PARALLEL_LIMIT=abc) or run one container at a time (=1), remove the
+	// project's containers of services no longer in the file on `up` and `down` (COMPOSE_REMOVE_ORPHANS),
+	// put terminal escapes in the deploy log (COMPOSE_ANSI=always), or turn on `up`'s interactive menu
+	// (COMPOSE_MENU). Each is pinned to compose's own default: -1 is "no limit", the --ansi default is
+	// auto, and the menu is off without a terminal. The rest are read only on paths Mooring never takes
+	// and pinned to their defaults all the same (an empty value is the default for those readers): the
+	// relay image of `provider:` services, git and OCI remote compose files, `watch`'s tar sync, and the
+	// Windows path conversion (a no-op off Windows). COMPOSE_FILE / COMPOSE_PROJECT_NAME /
+	// COMPOSE_PATH_SEPARATOR need no pin: Mooring always passes -f and -p, which take precedence.
+	// COMPOSE_STATUS_STDOUT, COMPOSE_PROGRESS and COMPOSE_ENV_FILES are read before the env file is, and
+	// COMPOSE_DISABLE_ENV_FILE only without --env-file, which every compose call for an app passes.
 	env = append(env,
 		"COMPOSE_PROFILES=",
 		"COMPOSE_COMPATIBILITY=false",
 		"COMPOSE_IGNORE_ORPHANS=false",
 		"DOCKER_DEFAULT_PLATFORM=",
+		"COMPOSE_PARALLEL_LIMIT=-1",
+		"COMPOSE_REMOVE_ORPHANS=false",
+		"COMPOSE_ANSI=auto",
+		"COMPOSE_MENU=false",
+		"COMPOSE_RELAY_IMAGE=",
+		"COMPOSE_EXPERIMENTAL=",
+		"COMPOSE_EXPERIMENTAL_GIT_REMOTE=",
+		"COMPOSE_EXPERIMENTAL_OCI_REMOTE=",
+		"COMPOSE_EXPERIMENTAL_WATCH_TAR=true",
+		"COMPOSE_CONVERT_WINDOWS_PATHS=false",
 	)
 	return env
 }

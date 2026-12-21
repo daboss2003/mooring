@@ -15,16 +15,16 @@ type FileSecret struct {
 }
 
 // FileSecrets extracts top-level `secrets:` entries that have a `file:` path.
-// It is read-only and best-effort: a malformed document yields no secrets rather
-// than an error (the validator is the gate; this is just for the panel).
+// It is read-only and best-effort: a malformed document (or one the validator refuses outright:
+// a second document, a self-referential or oversized anchor, a merge key) yields no secrets
+// rather than an error (the validator is the gate; this is just for the panel). It reads the
+// document exactly as ValidateBytes does: parsed first, then interpolated per value.
 func FileSecrets(raw []byte, env Env) []FileSecret {
-	resolved := Interpolate(string(raw), env)
-	var doc yaml.Node
-	if err := yaml.Unmarshal([]byte(resolved), &doc); err != nil || len(doc.Content) == 0 {
+	tpl, bad := parseTemplate(raw, env)
+	if bad != nil || len(tpl.mergeLines) > 0 {
 		return nil
 	}
-	resolveAliases(&doc, 0)
-	root := doc.Content[0]
+	root := tpl.root
 	if root.Kind != yaml.MappingNode {
 		return nil
 	}

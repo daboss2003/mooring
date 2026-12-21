@@ -1,0 +1,69 @@
+name: stackfull
+services:
+    api:
+        build:
+            context: .
+            dockerfile: .mooring/Dockerfile.api
+        restart: unless-stopped
+        ports:
+            - 127.0.0.1:3000:3000
+            - 19100:9100/udp
+        volumes:
+            - ./data/uploads:/srv/uploads
+            - cache:/var/cache/app:ro
+        environment:
+            - DB_PASSWORD=${DB_PASSWORD}
+            - OPTIONAL_KEY=${OPTIONAL_KEY:-}
+            - PLAIN=hello world
+            - 'PRICE=cost $$5 and a#b: c'
+            - MOORING_COMMIT=0123456789abcdef0123456789abcdef01234567
+        command:
+            - node
+            - server.js
+            - --flag=a b
+        healthcheck:
+            test:
+                - CMD
+                - wget
+                - -qO-
+                - http://127.0.0.1:3000/healthz
+            interval: 10s
+            timeout: 3s
+            retries: 5
+        depends_on:
+            - db
+        mem_limit: 512m
+        mem_reservation: 256m
+        stop_grace_period: 45s
+        ulimits:
+            nofile:
+                soft: 4096
+                hard: 8192
+        cpus: 1.5
+        shm_size: 128m
+    db:
+        image: postgres:16
+        restart: always
+        volumes:
+            - db_data:/var/lib/postgresql/data
+        environment:
+            - POSTGRES_PASSWORD=${DB_PASSWORD}
+        healthcheck:
+            test:
+                - CMD
+                - pg_isready
+                - -U
+                - postgres
+    sweep:
+        image: alpine:3.20
+        environment:
+            - DB_PASSWORD=${DB_PASSWORD}
+        command:
+            - sh
+            - -c
+            - echo sweep
+        profiles:
+            - mooring-scheduled
+volumes:
+    cache: null
+    db_data: null

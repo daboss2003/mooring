@@ -246,15 +246,31 @@ type alertCall struct {
 	segment string // set for SegmentChanged
 }
 
+// fakeAlerts records the archive's alerts as the real receiver keeps them: a "works again" with no
+// failing alert open under it is dropped (counted in dropped), as the first upload after a start
+// sends one.
 type fakeAlerts struct {
-	mu    sync.Mutex
-	calls []alertCall
+	mu      sync.Mutex
+	calls   []alertCall
+	open    bool // an ArchiveFailing(true) not yet ended
+	dropped int
 }
 
 func (a *fakeAlerts) ArchiveFailing(ctx context.Context, failing bool, detail string) {
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !failing && !a.open {
+		a.dropped++
+		return
+	}
+	a.open = failing
 	a.calls = append(a.calls, alertCall{failing: failing, detail: detail})
-	a.mu.Unlock()
+}
+
+func (a *fakeAlerts) droppedResolves() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.dropped
 }
 
 func (a *fakeAlerts) SegmentChanged(ctx context.Context, segment, detail string) {
@@ -379,6 +395,7 @@ func newRig(t *testing.T, nsegs int) *rig {
 	r.a = newArchiver(Options{
 		Up: r.up, Key: r.key, Prefix: "pfx/", Box: "web-1", Retention: 365 * 24 * time.Hour,
 		Alerts: r.alerts, Log: slog.New(slog.NewTextHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug})), Now: r.clk.Now,
+		Explain: echoExplain,
 	}, r.st)
 	if e := r.a.Err(); e != "" {
 		t.Fatalf("valid options rejected: %s", e)
@@ -386,6 +403,10 @@ func newRig(t *testing.T, nsegs int) *rig {
 	r.a.nextPrune = r.clk.Now().Add(firstPruneAfter)
 	return r
 }
+
+// echoExplain is the rig's Options.Explain: it names the error it was given, so a test can tell
+// which failure reached the operator.
+func echoExplain(err error) string { return "explained: " + err.Error() }
 
 func (r *rig) step() { r.a.step(context.Background()) }
 
@@ -639,10 +660,12 @@ func TestBackoff(t *testing.T) {
 	}
 }
 
+// A cause on this host (here: the upload can't be recorded) is the archiver's own alert: once after
+// an hour of it, ended once by the first working upload.
 func TestAlertOnceResolveOnce(t *testing.T) {
 	r := newRig(t, 1)
 	start := r.clk.Now()
-	r.up.putErr = func(string) error { return errors.New("down") }
+	r.st.markErr = errors.New("down")
 	for m := 0; m < 60; m++ {
 		r.clk.set(start.Add(time.Duration(m) * time.Minute))
 		r.step()
@@ -667,7 +690,7 @@ func TestAlertOnceResolveOnce(t *testing.T) {
 	if failed != 1 {
 		t.Errorf("siem.archive_failed events = %d, want 1", failed)
 	}
-	r.up.putErr = nil
+	r.st.markErr = nil
 	r.st.segs = append(r.st.segs, writeSegments(t, filepath.Join(r.dir, "more"), t0.Add(5*time.Hour), 1)...)
 	for m := 180; m < 200; m++ {
 		r.clk.set(start.Add(time.Duration(m) * time.Minute))
@@ -681,7 +704,7 @@ func TestAlertOnceResolveOnce(t *testing.T) {
 
 func TestAlertWhenSixBehind(t *testing.T) {
 	r := newRig(t, 6)
-	r.up.putErr = func(string) error { return errors.New("down") }
+	r.st.markErr = errors.New("down")
 	r.step()
 	calls := r.alerts.all()
 	if len(calls) != 1 || !calls[0].failing || !strings.Contains(calls[0].detail, "6 ") {
@@ -694,7 +717,7 @@ func TestAlertWhenSixBehind(t *testing.T) {
 	}
 	// Five behind and just failed: no alert yet.
 	r2 := newRig(t, 5)
-	r2.up.putErr = func(string) error { return errors.New("down") }
+	r2.st.markErr = errors.New("down")
 	r2.step()
 	if len(r2.alerts.all()) != 0 {
 		t.Errorf("5 behind alerted: %+v", r2.alerts.all())
@@ -1028,5 +1051,83 @@ func TestParseKey(t *testing.T) {
 	}
 	if _, good := ParseKey("", "v1/2026/11/22/14/a-0001.seal.json"); !good {
 		t.Error("empty prefix not parsed")
+	}
+}
+
+// A failed S3 request is never the archiver's alert, however long it lasts or however many
+// segments wait: it is reported to Options.Result every time, and logged in the security log once.
+// A cause on this host that follows it is alerted from when it began, not from when the S3 failures
+// did.
+func TestS3FailuresAreNotAlertedByTheArchiver(t *testing.T) {
+	r := newRig(t, 8)
+	var results []error
+	r.a.opt.Result = func(err error) { results = append(results, err) }
+	start := r.clk.Now()
+	r.up.putErr = func(string) error { return errors.New("down") }
+	for m := 0; m < 180; m++ {
+		r.clk.set(start.Add(time.Duration(m) * time.Minute))
+		r.step()
+	}
+	if calls := r.alerts.all(); len(calls) != 0 {
+		t.Fatalf("3h of failed S3 requests with 8 segments waiting alerted: %+v", calls)
+	}
+	if len(results) < 3 {
+		t.Fatalf("reported %d failed attempts, want every one", len(results))
+	}
+	for _, err := range results {
+		if err == nil {
+			t.Fatalf("a failed attempt was reported as working: %v", results)
+		}
+	}
+	var events int
+	for _, ev := range r.st.events {
+		if ev.Kind == siem.KindArchiveFailed && ev.Src == siem.SrcSIEM {
+			events++
+		}
+	}
+	if events != 1 {
+		t.Errorf("siem.archive_failed events = %d, want 1", events)
+	}
+	if _, failing := r.a.Failing(); !failing || r.a.Behind() != 8 {
+		t.Errorf("failing=%v behind=%d, want the status to say failing with 8 waiting", failing, r.a.Behind())
+	}
+
+	// S3 answers again, and now the upload can't be recorded on this host. With fewer than six
+	// waiting, that is alerted after its own hour.
+	r.st.segs = r.st.segs[:2]
+	r.up.putErr = nil
+	r.st.markErr = errors.New("disk full")
+	localStart := start.Add(180 * time.Minute)
+	for m := 0; m < 60; m++ {
+		r.clk.set(localStart.Add(time.Duration(m) * time.Minute))
+		r.step()
+	}
+	if calls := r.alerts.all(); len(calls) != 0 {
+		t.Fatalf("alerted %+v before the cause on this host had lasted an hour", calls)
+	}
+	for m := 60; m < 130; m++ {
+		r.clk.set(localStart.Add(time.Duration(m) * time.Minute))
+		r.step()
+	}
+	calls := r.alerts.all()
+	if len(calls) != 1 || !calls[0].failing || !strings.Contains(calls[0].detail, "disk full") ||
+		strings.Contains(calls[0].detail, "uploads failing since "+start.UTC().Format(time.RFC3339)) {
+		t.Fatalf("alerts = %+v, want one for the cause on this host, since it began", calls)
+	}
+	// An S3 failure in between starts the hour again.
+	r2 := newRig(t, 2)
+	r2.st.markErr = errors.New("disk full")
+	for m := 0; m < 20; m++ {
+		r2.clk.add(time.Minute)
+		r2.step()
+	}
+	r2.st.markErr = nil
+	r2.up.getErr = &s3.Error{Op: "get", Status: 503}
+	for m := 0; m < 90; m++ {
+		r2.clk.add(time.Minute)
+		r2.step()
+	}
+	if calls := r2.alerts.all(); len(calls) != 0 {
+		t.Errorf("20 minutes of a local cause, then 90 of S3 failures: alerted %+v", calls)
 	}
 }

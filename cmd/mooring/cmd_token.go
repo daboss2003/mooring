@@ -107,8 +107,8 @@ func cmdTokenMint(args []string) error {
 	fmt.Printf("cidrs:   %s\n", *cidrsCSV)
 	fmt.Printf("expires: %s\n", time.Unix(m.Record.ExpiresAt, 0).UTC().Format(time.RFC3339))
 	fmt.Println()
-	fmt.Println("the IP gate admits the token's CIDRs only after a reload:")
-	fmt.Println("  systemctl reload mooring   (or: kill -HUP <pid>)")
+	fmt.Println("the allowlist admits the token's CIDRs within 2 minutes; to admit them at once:")
+	fmt.Println("  sudo systemctl reload mooring")
 	return nil
 }
 
@@ -177,7 +177,7 @@ func cmdTokenRevoke(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("token %s revoked — it is rejected at auth immediately; reload to drop it from the IP gate union\n", *id)
+	fmt.Printf("token %s revoked: it is refused at once; its CIDRs leave the allowlist within 2 minutes, or at once with: sudo systemctl reload mooring\n", *id)
 	return nil
 }
 

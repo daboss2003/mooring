@@ -124,7 +124,7 @@ func TestSelfHealServicesCarriesTheFixedCount(t *testing.T) {
 func TestRemediateRestoresAFixedCount(t *testing.T) {
 	calls := lcDocker(t, "")
 	e, wd := fixedEnv(t)
-	app := monitor.App{Project: "shop", WorkingDir: wd, ConfigFiles: []string{wd + "/docker-compose.yml"}, Services: []monitor.ServiceStatus{
+	app := monitor.App{Project: "shop", WorkingDir: wd, ConfigFiles: []string{lcComposeFile(wd)}, Services: []monitor.ServiceStatus{
 		{Service: "api", ContainerID: lcAPI1, State: "running", Health: "healthy"},
 	}}
 	ctx := context.Background()
@@ -159,7 +159,7 @@ func saveDef(t *testing.T, e *testEnv, yaml string) {
 }
 
 // A restore adds ONE copy: `--scale` is one more than the copies left (after the removals), capped at the
-// count the deployed definition declares — never the run dir's compose `scale:`, which a failed deploy may
+// count the deployed definition declares — never the app's compose file `scale:`, which a failed deploy may
 // have left at another value.
 func TestRemediateRestoresOneCopyPerStep(t *testing.T) {
 	lcAPI3 := lcID('d')
@@ -179,11 +179,11 @@ func TestRemediateRestoresOneCopyPerStep(t *testing.T) {
 			calls := lcDocker(t, "")
 			e, wd := fixedEnv(t)
 			saveDef(t, e, strings.Replace(fixedYAML, "replicas: 2", "replicas: 3", 1))
-			// The run dir's compose (from a deploy that didn't finish) says 5.
-			if err := os.WriteFile(filepath.Join(wd, "docker-compose.yml"), []byte("services:\n  api:\n    image: nginx:1.27\n    scale: 5\n  store:\n    image: postgres:16\n"), 0o644); err != nil {
+			// The app's compose file (from a deploy that didn't finish) says 5.
+			if err := e.srv.writeComposeFile("shop", []byte("services:\n  api:\n    image: nginx:1.27\n    scale: 5\n  store:\n    image: postgres:16\n")); err != nil {
 				t.Fatal(err)
 			}
-			app := monitor.App{Project: "shop", WorkingDir: wd, ConfigFiles: []string{wd + "/docker-compose.yml"}}
+			app := monitor.App{Project: "shop", WorkingDir: wd, ConfigFiles: []string{lcComposeFile(wd)}}
 			for _, id := range tc.copies {
 				app.Services = append(app.Services, monitor.ServiceStatus{Service: "api", ContainerID: id, State: "running", Health: "healthy"})
 			}
@@ -211,7 +211,7 @@ func TestRemediateRefusesARestoreWhenNothingIsMissing(t *testing.T) {
 	calls := lcDocker(t, "")
 	e, wd := fixedEnv(t) // api: replicas 2
 	lcAPI3 := lcID('d')
-	app := monitor.App{Project: "shop", WorkingDir: wd, ConfigFiles: []string{wd + "/docker-compose.yml"}, Services: []monitor.ServiceStatus{
+	app := monitor.App{Project: "shop", WorkingDir: wd, ConfigFiles: []string{lcComposeFile(wd)}, Services: []monitor.ServiceStatus{
 		{Service: "api", ContainerID: lcAPI1, State: "running", Health: "healthy"},
 		{Service: "api", ContainerID: lcAPI2, State: "running", Health: "healthy"},
 	}}
@@ -384,7 +384,7 @@ func TestPerCopyStopRefusedForAFixedCount(t *testing.T) {
 	}
 	// Restarting one copy is still offered and works.
 	out := lcDo(e, "api", "restart", "copy="+lcAPI2)
-	if got := calls(); len(got) != 1 || got[0] != "restart "+lcAPI2 {
+	if got := calls(); len(got) != 1 || got[0] != "restart -- "+lcAPI2 {
 		t.Fatalf("per-copy restart: calls %q\n%s", got, out)
 	}
 }

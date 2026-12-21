@@ -2,6 +2,7 @@ package scale
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"github.com/daboss2003/mooring/internal/dockerexec"
 	"github.com/daboss2003/mooring/internal/monitor"
 	"github.com/daboss2003/mooring/internal/ops"
+	"github.com/daboss2003/mooring/internal/selfheal"
 	"github.com/daboss2003/mooring/internal/startgate"
 )
 
@@ -811,7 +813,10 @@ func (w *Watcher) scaleGated(ctx context.Context, k Key, g replicaGroup, d Decis
 	next := d.Next
 	next.Replicas = d.Target
 	started := time.Now()
-	ok := w.act(ctx, k, target, next, now, d.Reason)
+	ok, leased := w.act(ctx, k, target, next, now, d.Reason)
+	if leased {
+		return scaleDeferred // nothing ran: the next tick after the deploy tries again
+	}
 	if up {
 		delete(w.waits, k)
 		if w.cfg.Gate != nil {
@@ -862,14 +867,19 @@ func (w *Watcher) upBlocked(k Key, g replicaGroup) string {
 
 // act runs one scale call to target copies, reconciles the edge pool, and persists next (whose
 // Replicas is the desired count, which may be above target while copies are added one at a time).
-// It reports whether the scale call succeeded.
-func (w *Watcher) act(ctx context.Context, k Key, target int, next State, now int64, reason string) bool {
+// It reports whether the scale call succeeded, and whether it was skipped because a deploy or restart of
+// the app holds its lease (selfheal.ErrLeased: nothing ran, so it is neither a failure nor a start).
+func (w *Watcher) act(ctx context.Context, k Key, target int, next State, now int64, reason string) (ok, leased bool) {
 	ctx, cancel := context.WithTimeout(ctx, w.callTimeout(k))
 	defer cancel()
 	down := next.Replicas < currentDesired(w.states[k])
 	if err := w.cfg.Scaler.Scale(ctx, k.App, k.Service, target); err != nil {
+		if errors.Is(err, selfheal.ErrLeased) {
+			w.cfg.Log.Info("scale: not run (the app is being deployed or restarted)", "app", k.App, "service", k.Service, "target", target)
+			return false, true
+		}
 		w.cfg.Log.Warn("scale: action failed", "app", k.App, "service", k.Service, "target", target, "err", err)
-		return false // don't persist a desired we couldn't apply
+		return false, false // don't persist a desired we couldn't apply
 	}
 	// Re-discover right after the change in either direction: a scale-up adds the new copy (the edge
 	// admits it once it is ready), and a scale-down drops the removed copies' addresses at once rather
@@ -883,7 +893,7 @@ func (w *Watcher) act(ctx context.Context, k Key, target int, next State, now in
 	}
 	w.cfg.Log.Info("scaled", "app", k.App, "service", k.Service, "replicas", target, "desired", next.Replicas, "reason", reason)
 	w.save(ctx, k, next, now)
-	return true
+	return true, false
 }
 
 // callTimeout bounds one scale call on k: scaleCallTimeout plus the service's stop grace, which a

@@ -1,0 +1,4 @@
+name: hello
+services:
+    web:
+        image: nginx:1.27

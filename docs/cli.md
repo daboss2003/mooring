@@ -1,164 +1,520 @@
-# Mooring CLI Reference
+# Command-line reference
 
-The `mooring` binary is both the long-running server (the dashboard + managed edge) **and** a small set of operator commands you run over SSH on the host. This page documents every command and its real flags.
+`mooring` is one binary: the service that systemd runs, and the commands you run on the server
+over SSH. This page lists every command with its flags, exit status and an example.
 
-> **An app is defined by its `mooring.yaml`.** That file — in the app's Git repo — is the single source of truth for its *shape*: services, build, ports, and edge/L4 routes. You create an app by **connecting its repo**; Mooring fetches the file, generates the compose, and deploys it. The dashboard *reflects* that shape (read-only — edit the file and deploy) and is where you manage the **operational** pieces: **secret values** and **env**, **config files** and **cert bindings** (editable in the dashboard; optionally seeded from the file), the **auto-scaling policy**, and **lifecycle actions** (deploy / restart / scale-now). The CLI is deliberately small and exists for three things:
->
-> 1. **The install-time root of trust** — `gen-key`, `hash-password`, `gen-totp`, `verify-key`. These credentials and keys must be generated over SSH and pasted into the root-owned config; there is no web route that reads or writes them. `config check` and `config edit` check and edit that file.
-> 2. **Authoring helpers** — `validate` (the same checks a deploy runs, no DB, safe in CI), `init` (scaffold a `mooring.yaml`), and `secret import` (load a `.env` into an app's encrypted store).
-> 3. **Disaster recovery** — `restore` rebuilds the database from an encrypted backup with the service stopped.
->
-> Backups themselves are written by the **running server** (under `<data_dir>/backups/`). There is no `mooring backup` command — the CLI only restores.
-
-See also: [README](../README.md) · [Configuration / root of trust](./architecture.md) · [Definition file (`mooring.yaml`)](./definition-file.md) · [Managed edge](./edge-and-tls.md) · [Security model](./security.md).
+See also: [`config.yaml` reference](./host-file.md) · [Checking and editing `config.yaml`](./config-editing.md) · [`mooring.yaml` reference](./definition-file.md) · [Install Mooring](./installation.md)
 
 ---
 
-## Table of contents
+## Commands
 
-- [Conventions](#conventions)
-- [How secret values enter Mooring](#how-secret-values-enter-mooring)
-- [Command reference](#command-reference)
-  - [`serve`](#mooring-serve)
-  - [`doctor` / `setup`](#mooring-doctor--setup)
-  - [`config check`](#mooring-config-check)
-  - [`config edit`](#mooring-config-edit)
-  - [`validate`](#mooring-validate)
-  - [`init`](#mooring-init)
-  - [`secret import`](#mooring-secret-import)
-  - [`token mint` / `list` / `revoke`](#mooring-token-mint--list--revoke)
-  - [`restore`](#mooring-restore)
-  - [`security-logs fetch` / `verify` / `decrypt`](#mooring-security-logs-fetch--verify--decrypt)
-  - [Root-of-trust: `gen-key` / `hash-password` / `gen-totp` / `verify-key`](#root-of-trust-gen-key--hash-password--gen-totp--verify-key)
-  - [`version` / `help`](#mooring-version--help)
-- [Exit codes](#exit-codes)
+| Command | What it does | Reads `config.yaml` |
+|---|---|---|
+| [`serve`](#mooring-serve) | Runs the service. | yes |
+| [`doctor`](#mooring-doctor) | Checks the server and prints a fix for what is wrong. Changes nothing. | yes |
+| [`setup`](#mooring-setup) | Prints a plan that installs what is missing; `--yes` applies it. | yes |
+| [`config init`](#mooring-config-init) | Writes a first `config.yaml` from a few questions. | writes it |
+| [`config check`](#mooring-config-check) | Checks `config.yaml` as the service does at start. | yes |
+| [`config edit`](#mooring-config-edit) | Edits `config.yaml` and installs it only when it is valid. | yes |
+| [`config schema`](#mooring-config-schema) | Prints a JSON Schema. | no |
+| [`validate`](#mooring-validate) | Checks a `mooring.yaml`. | no |
+| [`init`](#mooring-init) | Writes a starter `mooring.yaml`. | no |
+| [`secret import`](#mooring-secret-import) | Imports a `.env` file into an app's encrypted store. | yes |
+| [`restore`](#mooring-restore) | Restores Mooring's database from a backup. | yes |
+| [`restore-volume`](#mooring-restore-volume) | Restores one app volume from a backup. | yes |
+| [`security-logs fetch`](#mooring-security-logs-fetch) | Downloads archived security logs from S3. | yes |
+| [`security-logs verify`](#mooring-security-logs-verify) | Checks downloaded security logs. | yes |
+| [`security-logs decrypt`](#mooring-security-logs-decrypt) | Decrypts one archived object. | yes |
+| [`token mint`](#mooring-token-mint) | Creates an API token. | yes |
+| [`token list`](#mooring-token-list) | Lists API tokens. | yes |
+| [`token revoke`](#mooring-token-revoke) | Revokes an API token. | yes |
+| [`gen-key`](#mooring-gen-key) | Prints a new master key. | no |
+| [`hash-password`](#mooring-hash-password) | Prints the hash of a password. | no |
+| [`gen-totp`](#mooring-gen-totp) | Prints a new TOTP secret. | no |
+| [`verify-key`](#mooring-verify-key) | Checks that `encryption_key` opens the database. | yes |
+| [`version`](#mooring-version) | Prints the version. | no |
+| [`help`](#mooring-help) | Prints the command list. | no |
 
----
+There is no `mooring backup` command: the running service writes the backups
+([Backups and recovery](./backup-and-recovery.md)).
 
 ## Conventions
 
-- **`mooring <command>`** — every command is a subcommand of the single static binary. The same binary systemd runs as the server is the one you invoke by hand.
-- **Run over SSH on the host.** These commands are for a single operator who already has shell access. There is no remote CLI protocol, and the commands are not exposed over the network.
-- **`--config PATH`** — commands that open the database or read the master key take `--config` (default `/etc/mooring/config.yaml`). They read the root-owned config the same way the server does.
-- **`--from PATH`** — on `validate` it is the definition file (default `mooring.yaml`); on `secret import` it is the `.env` to read; on `restore` it is the `.mbk` archive.
-- **Slugs are immutable.** An app slug must match `^[a-z][a-z0-9-]{1,30}$` and cannot change after the app first exists.
+| Rule | Detail |
+|---|---|
+| `sudo` | `config.yaml` is `root:mooring`, mode `0640`. Run every command that reads it with `sudo`. |
+| `--config PATH` | The config file. Default `/etc/mooring/config.yaml`. |
+| Flags | Written `--flag value` or `--flag=value`. One dash works too (`-flag`). |
+| Secret values | Never given as arguments. Passwords are read from the terminal; `.env` values from a file. |
+| App slugs | Match `^[a-z][a-z0-9-]{1,30}$`. A slug cannot change after the app exists. |
+| Errors | Printed on stderr as `mooring <command>: <error>`. |
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success. |
+| `1` | The command failed. `doctor`: at least one check is a `fail`. `validate`: the file is refused. `config init` and `config edit`: nothing was written. |
+| `2` | No command, an unknown command, or wrong arguments of `config …` and `validate`. `config check` and `validate`: the file is missing or cannot be read. `config init` and `config edit`: not root, or no terminal. |
+| `78` | `config check`: `config.yaml` is refused. `serve`: a start that a restart cannot fix. The systemd unit does not restart on this status. |
+
+Each command's section lists its own.
 
 ---
 
-## How secret values enter Mooring
+## `mooring serve`
 
-Secret **values** follow one inflexible rule:
+```text
+mooring serve [--config PATH]
+```
 
-> **A secret value never appears in `argv`.** Passwords are read from `/dev/tty`; secret values are read from a file you point at (`secret import --from <.env>`). There is no `--value`/`--password` flag, by design.
+Loads `config.yaml`, opens the database and runs the dashboard, the edge and the background
+jobs. The systemd unit runs it as the `mooring` user.
 
-Anything on the command line is visible in `ps`, shell history, and process accounting. Reading from `/dev/tty` and from files keeps values out of that channel.
+| Flag | Default | Meaning |
+|---|---|---|
+| `--config PATH` | `/etc/mooring/config.yaml` | The config file. |
 
-Other rules that hold for every value:
+### Exit status at start
 
-- **By reference in the definition.** `mooring.yaml` declares secret *names* (`spec.secrets`) and references them (`env: { KEY: { secret: NAME } }`, `secret_files: [NAME]`, or `bindings: { KEY: { secret: NAME } }` inside a config file). The definition is **never secret-bearing** and is safe to commit. Values arrive out-of-band via `secret import`, the dashboard panel, or the SSH-edited config.
-- **Namespaced per app.** A reference resolves only within the referencing app's own `(slug, name)` namespace.
-- **Literal lint.** `secret import` classifies each `.env` entry and applies a hard stop on values that look like pasted secret literals where a reference belongs.
-- **`git add mooring.yaml` only.** Mooring owns and generates the compose; you never write or commit a `docker-compose.yml` or a `Dockerfile`. Commit `mooring.yaml` and nothing generated.
+`serve` logs one `ERROR` line with `detail` and `hint` and exits in these cases. The systemd unit
+does not restart on `78`. On `1` it starts the service again every 2 seconds.
 
----
+| Cause | Exit status | `msg` |
+|---|---|---|
+| `config.yaml` does not exist | `1` | `config.yaml not found; not starting` |
+| `config.yaml` cannot be reached for another reason than its permissions | `1` | `config.yaml can't be read; not starting` |
+| The service may not read `config.yaml` (permission denied) | `78` | `config.yaml can't be read; not starting` |
+| `config.yaml` is group-readable and its group is neither `root` nor the service's | `78` | `config.yaml belongs to another group than the service's; not starting` |
+| `config.yaml` is refused | `78` | `config.yaml is not valid; not starting` (with `file`, `line` and `problems`) |
+| `data_dir`, `<data_dir>-apps` or, with `edge.mode: managed`, `/var/lib/caddy` is missing or not writable | `1` | `a required directory is missing or not writable; not starting` |
+| `encryption_key` does not open the database | `78` | `encryption_key does not match the database; not starting` |
+| `setup.enabled: true` without a working sandbox | `78` | `setup.enabled is set but this host has no working sandbox; not starting` |
 
-## Command reference
+Every other start failure exits `1`. Do what the `hint` says; after status `78` run
+`sudo systemctl start mooring`. The hints:
+[a refused file at start, reload and upgrade](./config-editing.md#start).
 
-For each command: **purpose**, **usage**, **flags**, and an **example**.
+### Reload
 
----
+`sudo systemctl reload mooring` runs `mooring config check --errors-only` and sends `SIGHUP` only
+when the file is valid. A reload reads `config.yaml` once and applies `ip_allowlist`,
+`trust_proxy`, `trusted_proxies`, `auth`, `users` and `retention`. Every other key needs a
+restart. A `SIGHUP` sent during start-up is handled once start-up finishes.
 
-### `mooring serve`
+| Level | Log message | Meaning |
+|---|---|---|
+| `INFO` | `config reloaded (allowlist + auth)` | The configuration was applied. |
+| `ERROR` | `config reload rejected; keeping previous` | The file did not load. Nothing was applied. |
+| `ERROR` | `config reload: the dashboard refused the config; nothing was applied …` | The file loaded and the dashboard refused it. Nothing was applied. |
 
-- **Purpose:** load the config, open the database, and run the loopback admin server (the dashboard + the managed edge supervisor + the read/write planes). This is what systemd runs.
-- **Usage:** `mooring serve [--config PATH]`
-- **Flags:** `--config PATH` (default `/etc/mooring/config.yaml`).
-- **Notes:** fail-closed on boot — a bad config, a key/DB mismatch, or (when `setup.enabled`) a missing sandbox refuses to start. `SIGHUP` hot-reloads the IP allowlist + auth + retention policy, but **not** keys or the bind address (those require a restart).
-- **Exit status at start:** `serve` logs one `ERROR` line with `detail` and `hint` and exits in these cases. The systemd unit does not restart on `78`. On `1` it starts the service again every 2 seconds, so a file or directory on a volume that attaches late is picked up. Every other start failure exits `1`.
+The lines about `ip_allowlist` at the edge:
+[`ip_allowlist` at the edge](./config-editing.md#ip_allowlist-at-the-edge). All of it:
+[Apply a change: reload or restart](./config-editing.md#apply-a-change-reload-or-restart).
 
-  | Cause | Exit status | `msg` |
-  |---|---|---|
-  | `config.yaml` does not exist | `1` | `config.yaml not found; not starting` |
-  | `config.yaml` cannot be reached for another reason than its permissions | `1` | `config.yaml can't be read; not starting` |
-  | The service may not read `config.yaml` (permission denied) | `78` | `config.yaml can't be read; not starting` |
-  | `config.yaml` is group-readable and its group is neither `root` nor the service's | `78` | `config.yaml belongs to another group than the service's; not starting` |
-  | `config.yaml` is refused | `78` | `config.yaml is not valid; not starting` (with `file`, `line` and `problems`) |
-  | `data_dir`, `<data_dir>-apps` or, with `edge.mode: managed`, `/var/lib/caddy` is missing or not writable | `1` | `a required directory is missing or not writable; not starting` |
-  | `encryption_key` does not open the database | `78` | `encryption_key does not match the database; not starting` |
-  | `setup.enabled: true` without a working sandbox | `78` | `setup.enabled is set but this host has no working sandbox; not starting` |
+### The S3 check at start
 
-  Do what the `hint` says. After status `78`, run `sudo systemctl start mooring`. The hints: [a refused file at start, reload and upgrade](./config-editing.md#start).
-- **Reload:** `systemctl reload mooring` runs `mooring config check --errors-only` first and sends `SIGHUP` only when the file is valid. A reload applies `ip_allowlist` to the dashboard and to the edge route of the dashboard hostname; the log says whether the edge took the list: `config reload: the edge serves the reloaded ip_allowlist for the dashboard hostname`, or a warning that the list is pending until the next reconcile Caddy accepts, or that the edge refused it and keeps the previous list ([`ip_allowlist` at the edge](./config-editing.md#ip_allowlist-at-the-edge)). A reload reads `config.yaml` once and applies that configuration to the dashboard, the edge's `ip_allowlist` and the retention policy; it logs `config reloaded (allowlist + auth)`. When the file does not load it logs the `ERROR` line `config reload rejected; keeping previous`, and when the dashboard refuses the configuration an `ERROR` line that starts with `config reload: the dashboard refused the config; nothing was applied`; in both cases nothing is applied. A `SIGHUP` sent during start-up is handled once start-up finishes. See [reload or restart](./config-editing.md#apply-a-change-reload-or-restart).
+For each S3 block that is set (`backups.s3`, and `security_logs.archive.s3` with security logs on),
+`serve` checks the bucket about 15 seconds after it starts. The check does not delay the start.
+
+| Step | Request |
+|---|---|
+| List | One list request for one key. |
+| Write | A zero-byte object written as `<prefix>mooring-check/write-test`. |
+| Read | That object read back. |
+| Delete | That object deleted, also when the read failed. |
+
+| Level | Log message | Meaning |
+|---|---|---|
+| `INFO` | `s3 check: the bucket is usable` | Every step worked. |
+| `WARN` | `s3 check: the bucket is usable, but the test object could not be deleted` | Uploads work. Old copies cannot be removed. No alert. |
+| `WARN` | `s3 check: the bucket takes uploads, but the test object could not be read back` | `backups.s3` only. Uploads work; a restore from S3 would not. No alert. |
+| `WARN` | `s3 check: the bucket takes uploads, but the key can't list it` | The list was denied and the write test worked. Uploads work; old copies are not removed and the bucket can't be listed for a restore. No alert. |
+| `WARN` | `s3 check: the bucket can't be used` | The list or the write failed, or for the archive the read. `problem` says what is wrong, `hint` what to do. The bucket's alert is raised. |
+| `WARN` | `s3: uploads to the bucket are failing` | The provider refused an upload (`refused=true`), or 3 uploads in a row failed (`failed_in_a_row`). The bucket's alert is raised. |
+| `WARN` | `s3: an upload worked, but the key can't list the bucket` | An upload worked after a check whose list was denied. The bucket's alert ends; the warning stays on the page. |
+| `INFO` | `s3: an upload worked; the bucket is usable again` | An upload worked after a failure. The alert ends. |
+| `WARN` | `s3 check: the alert could not be recorded; it is tried again at the next check or upload result` | The alert store returned an error. |
+
+Each `s3 check` line has `block` (the config key), `bucket` and `endpoint`; a line about a problem
+also has `stage`, `problem`, `hint` and `err`. A check that fails is repeated every 10 minutes
+until a check or an upload works; a repeat of the same problem is logged at `DEBUG`. A bucket that
+works is not checked again. When re-checks run and when they write:
+[The bucket check at start](./backup-and-recovery.md#the-bucket-check-at-start).
+
+Each failed upload has its own `WARN` line with `problem` and `err`: `backup: s3 upload
+<app>/<volume>`, `mooring-state backup: upload to S3 failed; retrying hourly`, or `security-log
+archive: upload failed`.
+
+### Caddy notices that are not logged
+
+`serve` passes Caddy's log lines to the journal. It drops these three, which Caddy writes at level
+`warn` on every start and every config load. A line with any other field, such as `error`, is kept.
+| Logger | Message | Dropped when |
+|---|---|---|
+| `admin` | `admin endpoint on open interface; host checking disabled` | `address` is a unix socket. |
+| `http` | `HTTP/2 skipped because it requires TLS` | `network` is `tcp` and `addr` is `:80`. The same line for `:443` is logged. |
+| `http` | `HTTP/3 skipped because it requires TLS` | `network` is `tcp` and `addr` is `:80`. The same line for `:443` is logged. |
+
+### Example
 
 ```console
-$ mooring serve --config /etc/mooring/config.yaml
-mooring serving bind=127.0.0.1:9000 edge_mode=managed db=/var/lib/mooring/mooring.db
+$ sudo journalctl -u mooring -n 20 --no-pager
+… level=INFO msg="mooring serving" bind=127.0.0.1:9000 edge_mode=managed db=/var/lib/mooring/mooring.db
 ```
 
 ---
 
-### `mooring doctor` / `setup`
+## `mooring doctor`
 
-- **Purpose:** check and install the host **prerequisites** the managed planes need. The running service is deliberately unprivileged (it can't install packages, edit host DNS, or grant capabilities — a compromised dashboard mustn't either), so these are run by *you* over SSH, as root, once. Linux-only.
-- **Usage:**
-  - `mooring doctor [--l4] [--config PATH]` — **read-only.** Reports each prerequisite (Caddy and its DNS plugins per the Caddy checks below, Docker and the Docker installation checks below, DNS, the state dirs + run dir, that `CAP_NET_BIND_SERVICE` is active, egress reachability, socket-proxy liveness, Docker log rotation, the security-log checks below; `--l4` adds nginx + the stream module + a `systemd-resolved :53` conflict, or with `edge.mode: external` one skipped `l4` line, since the L4 load balancer runs only with `edge.mode: managed`) and prints the exact fix for anything off. Changes nothing. `--config` (default `/etc/mooring/config.yaml`) is the config the checks read.
-  - `mooring setup [--l4] [--restart] [--yes] [--config PATH]` — prints a **fix plan** (a dry run); `--yes` applies it (needs root, uses apt). `--l4` includes the L4 prerequisites; `--restart` restarts the mooring service at the end. `--config` (default `/etc/mooring/config.yaml`) is the config setup reads for `edge.mode`, `data_dir`, the `dns01` providers and the settings that need Caddy 2.11.
-- **Caddy checks:** `doctor` checks the Caddy the edge will run: the Mooring-owned build `<data_dir>/bin/caddy` when it exists, otherwise the system `caddy`.
-  - `caddy` — missing fails (with `edge.mode: external` it is skipped: Mooring runs no Caddy). Older than 2.11 fails when `edge.trusted_proxies`, any `dns01` namespace or `catch_all` is configured, and is a warning otherwise; for the system `caddy` the fix is `sudo mooring setup --yes`, which upgrades it to Caddy's official release (with `edge.mode: external` no fix is shown: setup doesn't upgrade it). A Mooring-owned build more than 180 days old is a warning with the refresh command: `sudo rm /var/lib/mooring/bin/caddy && sudo mooring setup --yes`.
-  - `caddy (system)` — only when the edge runs the Mooring-owned build and `edge.mode` isn't `external`: a warning when the system `caddy` (the fallback) is older than 2.11. Fix: `sudo mooring setup --yes`.
-  - `dns plugin <provider>` — one line per configured `dns01` provider. Ok when the provider's module is present; an unknown provider fails. A missing module is a warning when `caddyserver.com` is reachable (Mooring installs it at startup, or run `sudo mooring setup --yes` now), and fails when `caddyserver.com:443` is unreachable (allow outbound HTTPS to `caddyserver.com`). See [DNS-01 and the Caddy DNS plugin](./edge-and-tls.md#dns-01-and-the-caddy-dns-plugin).
-- **Docker installation checks:** the socket-proxy (read plane) and the `docker` CLI (write plane) must reach the same Docker daemon. `doctor` runs all three checks; `setup` runs `docker daemons` and `docker installs`.
-  - `docker daemons` — lists the running `dockerd` processes (pid, binary, systemd unit). A daemon inside a container or a rootless daemon is not counted. More than one fails; none running is a warning.
-  - `docker installs` — looks for the `docker` CLI in `/usr/bin`, `/usr/local/bin` and `/snap/bin` (symlinks to the same binary count once) and for the Docker snap (`/snap/docker`). Two installations fail, including the snap next to an apt or `/usr/local` install.
-  - `daemon match` — compares the daemon ID from the socket-proxy's `GET /info` with `docker info --format '{{.ID}}'`. Different IDs fail: deploys go to one daemon while the dashboard and edge read another. A warning means one side could not be read; run `doctor` as root with the service running. With `docker.external_proxy: true`, a proxy that does not answer `/info` skips the check.
-  - Neither command removes a Docker installation. A failure prints the removal commands for the snap and apt installs.
-- **Security-log checks:** only while `security_logs` is on (the default); see [Security logs](./security-logs.md#host-log-access). With `host_logs.enabled: false` only `security archive` and `memory max` run. Without a loadable config the defaults apply and there is no `security archive` line.
-  - `adm group` — the `mooring` user must be in `adm`: a warning otherwise, fix `sudo usermod -aG adm mooring && sudo systemctl restart mooring` (or `sudo mooring setup --yes`). `doctor` also reads the running service's groups (its `MainPID` in `/proc`): a membership added since the service started is a warning, fix `sudo systemctl restart mooring`. Skipped on a host without an `adm` group or a `mooring` user.
-  - `auth log`, `fail2ban log`, `journal` — one line per host log security logs follow: whether the service can read it, from the file's owner, group and mode against the `mooring` user's groups and the unit's `SupplementaryGroups=`. A file readable only through an ACL shows as unreadable. The journal is readable through the `systemd-journal`, `adm` or `wheel` group. A missing auth log is a warning, a missing Fail2Ban log is skipped. An unreadable file's fix is the `adm` membership, or `chgrp adm` + `chmod g+r` on the file; for the auth log also `security_logs.host_logs.journal: true`.
-  - `security archive` — a warning when `security_logs.archive.s3` isn't set (security logs stay on this server only); otherwise the bucket, prefix and retention. The config warning for the same case isn't repeated as a `config` line.
-  - `memory max` — a warning when the loaded unit's `MemoryMax` is below the shipped unit's `1G` (the upgrade's unit isn't loaded, or a drop-in lowers it). Fix: `sudo systemctl daemon-reload && sudo systemctl restart mooring`; `systemctl cat mooring` shows an override.
-- **What `setup --yes` does:**
-  - **Edge mode:** the Caddy, Mooring-owned build and nginx steps below, and disabling the `caddy` and `nginx` services, are planned only for the managed edge. With `edge.mode: external` setup installs, upgrades and disables none of them, `--l4` included, and the report has a skipped `edge` line. When there is no file at `--config` (setup runs before the config is written), setup plans for `edge.mode: managed` (the default). When the file exists but doesn't load, setup also leaves them alone and the report has an `edge` warning: fix the file (`sudo mooring doctor` shows the error) and run setup again. The Docker log cap and enabling the mooring service are planned in every mode.
-  - **System `caddy`:** when there is none on `PATH` (even when a Mooring-owned build exists: the package is the fallback), adds the Caddy apt repo (key fetched over HTTPS) + installs `caddy`; a failed install stops setup. When it is older than 2.11 (Ubuntu and Debian ship 2.6.2), adds the same repo and upgrades it in place to Caddy's official release, keeping a changed `/etc/caddy/Caddyfile`. If a step of the upgrade fails (apt's lock is held, the repo is unreachable, the package is held) or apt keeps the old version, setup prints a warning, keeps the current `caddy` and goes on with the other steps; run it again once apt is free, or check `apt-cache policy caddy`. When its version can't be read, an existing system `caddy` is left alone.
-  - **apt:** every `apt-get` command runs with `DEBIAN_FRONTEND=noninteractive` and `NEEDRESTART_MODE=l` (needrestart lists the services that need a restart; it doesn't prompt or restart them).
-  - **Mooring-owned build:** installs a Caddy build from `caddyserver.com` as `<data_dir>/bin/caddy` when a configured `dns01` provider's plugin is missing from the Caddy the edge runs, or when that Caddy is older than 2.11 and a setting needs 2.11 (`edge.trusted_proxies`, a `dns01` namespace, `catch_all`). When the same run upgrades the system `caddy`, the build for 2.11 is installed only if the system `caddy` is still older than 2.11 after the upgrade. Before it is installed, the build must run, be 2.11 or later, have each `dns01` provider's module, and accept the edge's startup config and the edge config rendered from the edge settings in `config.yaml` (`caddy validate`, run as the `mooring` user; without app routes or DNS-01 wildcards). That config includes the issuer of each `edge.cas` CA, so a `trusted_root` the `mooring` user can't read, or that isn't a PEM certificate, fails the check. No certificate is requested and no CA is contacted. If the build fails, setup prints a warning and carries on. Mooring retries a build for a `dns01` plugin at startup; the build for 2.11 alone is retried only by running `sudo mooring setup --yes` again. A build that fails the config check is not installed and the warning carries Caddy's error, with the `dns01` tokens removed: fix that setting in `config.yaml` and run `sudo mooring setup --yes` again.
-  - **The running service:** at the end, setup prints what the running mooring service needs. It was running without an edge because no Caddy was installed: restart it (`sudo systemctl restart mooring`) so the edge starts. A Mooring-owned build was installed: restart it so the edge switches to the build. The running edge used the upgraded system `caddy`: Mooring restarts the edge on it within a few minutes (`sudo systemctl restart mooring` switches at once). It added the `mooring` user to `adm` while the service runs: restart it so the service gets the group. `--restart` restarts the service instead.
-  - **Other steps:** with `--l4` installs `nginx` + `libnginx-mod-stream`; disables the **distro** caddy/nginx units (Mooring supervises its own children), including the unit a package installed in the same run brings; **caps Docker's container logs** — it merges `log-opts.max-size` into `/etc/docker/daemon.json` (preserving your other keys, backing up the original) and restarts Docker; adds the `mooring` user to `adm` (`usermod -aG adm mooring`) when the host has that group, the user isn't in it, and neither `security_logs.enabled` nor `security_logs.host_logs.enabled` is `false`; and enables the mooring service when it is disabled. (The bind capability + runtime/state dirs are already provided by the unit + postinstall — no drop-in step.)
-- **`config.yaml` in `doctor`:** a file that is refused is a `fail` on the `config` line, with the problems (file, line, column, the line and a hint) below it; the other checks then use the defaults. Run as root on a host with a `mooring` group, a file that loads for root and that the service cannot use is also a `fail`, judged as in [`config check`](#mooring-config-check): `<path> is readable by root only (mode 0600): the service (user mooring) can't read it; the service will not start with it (what is in the file is valid)`, with the fix `sudo chown root:mooring <path> && sudo chmod 0640 <path>`, or `<path> can't be used by the service (user mooring): <reason>; the service will not start with it (what is in the file is valid)`, with the fix `the service must be able to enter <dir>: sudo chown root:mooring <dir> && sudo chmod 0750 <dir>`. A warning, not a `fail`: a file that is missing, a file the user running `doctor` cannot read, and a group-readable file whose group is not that user's primary group when `doctor` is not run as root (`can't judge <path> as this user (the file belongs to another group): run sudo mooring config check`). The other checks use the defaults in these cases too.
-- **Exit status of `doctor`:** `0` when no check failed, `1` when at least one check is a `fail`. Warnings do not change it.
-- **What it will NOT do automatically:** rewrite host DNS / free `:53` (it prints the steps — too easy to lock yourself out). The Docker restart **bounces running containers**, so it's a labelled step in the dry-run plan you review first — run `setup` *before* deploying apps and it disrupts nothing.
+```text
+sudo mooring doctor [--l4] [--config PATH]
+```
+
+Checks what the service needs and whether it is working, and prints a fix for each problem. It
+changes nothing. Linux only.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--l4` | off | Also check what the L4 load balancer needs. |
+| `--config PATH` | `/etc/mooring/config.yaml` | The config file the checks read. |
+
+| Exit status | Meaning |
+|---|---|
+| `0` | No check is a `fail`. Warnings do not change it. |
+| `1` | At least one check is a `fail`. |
+
+### Output
+
+One line per check: a mark, the check's name and what was found. A line that is not `ok` is
+followed by `→` and the fix.
+
+| Mark | State |
+|---|---|
+| `✓` | `ok` |
+| `!` | `warn` |
+| `✗` | `fail` |
+| `-` | `skip`: the check does not apply or could not run. |
 
 ```console
-$ sudo mooring doctor --l4
-  ✗ caddy            MISSING — managed HTTPS edge (:80/:443 + ACME)
-      → sudo mooring setup --yes
+$ sudo mooring doctor
   ✓ docker           found at /usr/bin/docker — container read/write plane
-  ✓ docker daemons   one Docker daemon: pid 812 /usr/bin/dockerd (docker.service)
-  ✓ docker installs  one Docker installation: /usr/bin/docker
-  ! docker logs      json-file driver has no size cap — container logs can fill the disk
-      → sudo mooring setup --yes (caps it), or set log-opts.max-size by hand (snippet below)
   ✓ dns              host name resolution works
-  ✓ net-bind cap     CAP_NET_BIND_SERVICE is active in the unit
-  ✗ state dirs       writable-dir problem: /var/lib/caddy (missing)
-      → sudo install -d -o mooring -g mooring -m0700 <dir> (and add it to ReadWritePaths)
+  ✓ service          mooring.service is running
+  ! dns record       admin.example.com does not resolve
+      → create a DNS record at your DNS provider: admin.example.com  A  <this server's public IPv4 address> (AAAA for IPv6); a new record can take a few minutes to appear
+  ✓ edge ports       127.0.0.1:80 and 127.0.0.1:443 accept connections (the edge's ports)
+  ✓ memory           3912 MiB of RAM and 0 MiB of swap
 
-$ sudo mooring setup --yes          # applies the plan above
+Required prerequisites are present.
+```
+
+The example shows some of the lines.
+
+### What doctor does on the network
+
+| What | Where to |
+|---|---|
+| DNS lookups | The dashboard hostname (A and AAAA) and `github.com` (the `dns` check), through the server's resolver. |
+| Loopback connections | `127.0.0.1:80`, `127.0.0.1:443`, `admin.edge_listen` and the Docker socket proxy. |
+| S3 requests | The endpoint of each configured S3 block: one list, then a zero-byte write, a read and a delete of `<prefix>mooring-check/write-test`. |
+| A TCP connection | `caddyserver.com:443`, only when a `dns01` provider's plugin is missing. |
+
+It asks no other service for the server's public address.
+
+### The config line
+
+| `config.yaml` | State | Detail |
+|---|---|---|
+| Loads | no line | Warnings of the file are `warn` lines named `config`. |
+| Refused | `fail` | The problems, as `config check` prints them. The other checks use the defaults. |
+| Loads for root, and the service cannot use it | `fail` | `… the service will not start with it (what is in the file is valid)`, with the `chown` and `chmod` command. |
+| Missing | `warn` | `there is no <path> yet (runtime checks use the defaults)`. Fix: `sudo mooring config init`. |
+| Not readable by this user, or of another group | `warn` | Run `doctor` with `sudo`. |
+
+### Readiness checks
+
+Whether the service is up and reachable. Without a loaded `config.yaml` the checks that read it
+are replaced by one `skip` line named `readiness`.
+
+| Name | Checks | `ok` | `warn` | `fail` | `skip` |
+|---|---|---|---|---|---|
+| `service` | The state of `mooring.service`. | Running. | Stopped, not started, or starting. | Stopped on exit `78`; restarting in a loop. | No systemd, or the unit is not installed. |
+| `hostnames` | The hostnames `config.yaml` requests certificates for. | The list. | `admin.subdomain` repeats the first label of `edge.base_domain`. | — | — |
+| `dns record` | The DNS record of the dashboard hostname against this server's addresses. | Resolves to this server. | Does not resolve, resolves elsewhere, or is proxied through a CDN. | — | The network interfaces cannot be read. |
+| `edge ports` | Connections to `127.0.0.1:80` and `127.0.0.1:443`. | Both accept. | One accepts; or neither accepts and the state of `mooring.service` can't be read or the unit is not installed. | The service runs and neither accepts. | `edge.mode: external`, or `mooring.service` is installed and not running. |
+| `dashboard` | `GET /healthz` for the dashboard hostname through the edge, and its certificate. | Answers, with a valid certificate. | The certificate is from a CA this server does not trust, or the running service uses another `ip_allowlist` than the file. | No answer, no route, or a wrong or expired certificate. | `mooring.service` is installed and not running (`not checked: mooring.service is not running`), or port 443 does not accept. Probed when the unit is not installed or its state can't be read. |
+| `memory` | RAM and swap against the limit for deploys. | Enough. | Deploys are disabled, or under 2 GiB without swap or serial builds. | — | Cannot be read. |
+| `fail2ban` | Whether Fail2Ban is installed. | — | Installed. | — | — |
+| `backups` | `backups.enabled` and `backups.s3`. | On, with a complete `backups.s3`. | Off, or without a complete `backups.s3`. | — | — |
+| `backups bucket` | The `backups.s3` bucket: list, write, read, delete. | Usable. | No answer from the provider; the read or the delete failed; the list is denied and the write test works; or the block can't be used. | The provider answered the list or the write with an error: missing bucket, wrong key or region, or a `5xx`. | — |
+| `archive bucket` | The `security_logs.archive.s3` bucket, with security logs on: the same steps. | Usable. | No answer from the provider; the delete failed; the list is denied and the write test works; or the block can't be used. | As `backups bucket`, and when the provider answered the read with an error. | — |
+
+`dns record` and `dashboard` have no line without a dashboard hostname or with
+`edge.mode: external`. `fail2ban` has no line when Fail2Ban is not installed.
+
+Details an operator searches for:
+
+| Line | Text | What to do |
+|---|---|---|
+| `service` | `stopped: config.yaml was refused (exit 78)` | `sudo mooring config check`, fix the file, `sudo systemctl start mooring`. |
+| `service` | `restarting every 2 seconds: the service exits … and systemd starts it again` | `sudo journalctl -u mooring -n 50 --no-pager` shows the `ERROR` line. Usual causes: no `config.yaml`, or a missing directory. |
+| `dns record` | `<host> does not resolve` | Create the A (and AAAA) record. |
+| `dns record` | `… which is not an address of this server; fine if … is this server's public IP behind NAT` | Compare with the public address your provider shows. |
+| `dns record` | `… proxied through a CDN (Cloudflare)` | Set the dashboard's record to DNS only. See [Behind a CDN or another proxy](./edge-proxies-and-load-balancing.md#behind-a-cdn-or-another-proxy). |
+| `edge ports` | `mooring.service is running, but nothing accepts connections on 127.0.0.1:80 or 127.0.0.1:443: the edge is not running` | Read the `caddy`, `caddy conflict` and `net-bind cap` lines. |
+| `dashboard` | `the edge answered 404 to this server, which is outside ip_allowlist, as expected` | Nothing. `127.0.0.1` is not in `ip_allowlist`, so the request is refused as it should be. |
+| `memory` | `deploys and builds are disabled below 900 MiB of RAM+swap` | Add swap, then restart the service. |
+
+A `service` that restarted since it was started is read twice, 3 seconds apart, so `doctor` takes
+3 seconds longer there.
+
+The `caddy build` line appears only when a file exists at `<data_dir>/bin/caddy` and `config.yaml`
+is loaded:
+
+| State | Text | What to do |
+|---|---|---|
+| ok | `the Caddy build Mooring installed is a recorded build` | Nothing. |
+| fail | `refused: <path>: <reason> (sha256 <digest>) — the edge runs <what> instead` | `sudo mooring setup --yes` installs a fresh build. If you did not replace the file, treat the server as compromised. After an upgrade without a restart: `sudo systemctl restart mooring`; the first start records the installed build. |
+| skip | `can't read <path> as this user` | Run `sudo mooring doctor`. |
+
+### Prerequisite checks
+
+| Name | Checks | Can `fail` |
+|---|---|---|
+| `caddy` | The Caddy the edge runs: the Mooring-installed build `<data_dir>/bin/caddy` when it is a recorded build, else the system `caddy`. Missing fails. Older than 2.11 fails with `edge.trusted_proxies`, a `dns01` block or `catch_all`. Skipped with `edge.mode: external`. | yes |
+| `caddy (system)` | The system `caddy` older than 2.11 while the edge runs the Mooring-installed build. | no |
+| `caddy conflict` | An enabled or running distribution `caddy.service`. | yes |
+| `dns plugin <provider>` | The Caddy DNS plugin of each `dns01` provider. An unknown provider fails; a missing plugin fails when `caddyserver.com:443` is unreachable. | yes |
+| `docker` | The `docker` command. | yes |
+| `docker daemons` | Running `dockerd` processes. More than one fails. | yes |
+| `docker installs` | Docker installations in `/usr/bin`, `/usr/local/bin` and `/snap/bin`. Two fail. | yes |
+| `docker logs` | A size limit on Docker's container logs. | no |
+| `dns` | Name resolution on the server. | yes |
+| `net-bind cap` | `CAP_NET_BIND_SERVICE` in the unit. | no |
+| `state dirs` | The directories the service writes exist, belong to `mooring` and are in `ReadWritePaths`. | yes |
+| `2fa (totp)` | `auth.totp_secret` is set. | no |
+| `boot-enabled` | The unit is enabled. | yes |
+| `run dir` | The directory of Caddy's admin socket. Managed edge only. | yes |
+| `egress` | The unit's outbound filter leaves more than loopback open. Managed edge only. | yes |
+| `deploy env` | The unit sets `HOME`. | yes |
+| `socket-proxy` | The Docker socket proxy answers on `docker.proxy_addr`. | no |
+| `daemon match` | The socket proxy and the `docker` command reach the same Docker daemon. | yes |
+
+With `--l4`: `nginx` (can fail), `nginx conflict` (can fail), `nginx stream` and `port 53`. With
+`edge.mode: external` there is one skipped `l4` line.
+
+### The app rules lines
+
+One `app rules` line for each app Mooring can't start or deploy again, read from
+`<data_dir>/compose/<slug>/problems.json`. The service writes that file when it starts and after
+each deploy. See [apps Mooring can't start or deploy again](./installation.md#apps-mooring-cant-start-or-deploy-again).
+
+| State | Text | `→` fix |
+|---|---|---|
+| ok | `every app has its compose file and no app's deployed mooring.yaml breaks a rule this version of Mooring enforces (checked when the service last started or deployed an app)` | — |
+| warn | `app <slug> can't be started or restarted: <rule> (mooring.yaml line <n> (<key>))` | `change mooring.yaml line <n> (<key>) and push it, then deploy <slug>; until then only stop works (the containers keep running)` |
+| warn | `app <slug>'s deployed version can't be deployed again: <rule> (mooring.yaml line <n> (<key>))` | `change mooring.yaml line <n> (<key>) and push it, then deploy <slug>; the app keeps running meanwhile` |
+| warn | `app <slug> can't be started or restarted: <reason>` | `deploy <slug> again (a deploy writes its compose file); until then only stop works (the containers keep running)` |
+| warn | `app <slug> can't be started or restarted: its .env is refused: <message>` | `for <slug>, fix the app's .env as the reason says, or add the app's variables on its Environment page; the next start or deploy checks it again; until then only stop works (the containers keep running)` |
+| warn | `app <slug> can't be started or restarted: its stored environment can't be read: <message>` | `for <slug>, roll the app's environment back to an earlier, smaller version on its Environment page; the next start or deploy checks it again; until then only stop works (the containers keep running)` |
+| warn | `app <slug> can't be started or restarted: its stored environment can't be read: a database or decryption error (the reason is in Mooring's log)` | `for <slug>, roll the app's environment back on its Environment page, or check the database and the master key (encryption_key); the reason is in Mooring's log; the next start or deploy checks it again; until then only stop works (the containers keep running)` |
+| warn | `app <slug> can't be started or restarted: its env file can't be written: <message>` | `for <slug>, fix what the reason names, in the app's .env or in its variables on its Environment page; the next start or deploy checks it again; until then only stop works (the containers keep running)` |
+| warn | `can't read <path>: it is a symbolic link (not followed)`, or `<dir> is a symbolic link (not followed): the service writes neither the app's compose file nor its record through it` | `remove the link: sudo rm <path> (the service does not follow or replace a link there; it writes the record again when it next starts or deploys the app)` |
+| warn | `can't read <path>: …` | `the service writes it again when it starts: sudo systemctl restart mooring (apps keep running)` |
+| skip | `can't read <path> as this user` | `sudo mooring doctor` |
+
+- Every `app rules` line is a warning. None makes doctor exit with status `1`.
+- An app with more than one problem has `and N more (the app's page lists them)` after the first.
+- `<reason>` is one of the [reasons an app has no usable compose file](./installation.md#apps-mooring-cant-start-or-deploy-again).
+  After a change of `encryption_key` the fix adds
+  `; after a change of encryption_key, see docs/backup-and-recovery.md (The master key and key rotation)`.
+- With a rule on `spec.setup.produces`, the second fix ends
+  `; the app keeps running meanwhile, but a setup run fails when it captures the file a setup.produces entry names`.
+- The file is read without the database or the master key.
+
+### Security log checks
+
+Run while `security_logs` is on ([Host log access](./security-logs.md#host-log-access)). None can
+`fail`.
+
+| Name | Checks |
+|---|---|
+| `adm group` | The `mooring` user is in `adm`, and the running service has the group. |
+| `auth log`, `fail2ban log`, `journal` | The service can read each host log security logs follow. |
+| `security archive` | `security_logs.archive.s3` is set. |
+| `memory max` | The loaded unit's `MemoryMax` is not below the shipped unit's `1G`. |
+
+---
+
+## `mooring setup`
+
+```text
+sudo mooring setup [--l4] [--restart] [--yes] [--config PATH]
+```
+
+Prints the steps that install what `doctor` found missing. With `--yes` it runs them. Linux with
+`apt` only.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--yes` | off | Apply the plan. Needs root. Without it nothing changes. |
+| `--l4` | off | Also install `nginx` and `libnginx-mod-stream`. |
+| `--restart` | off | Restart the mooring service at the end. |
+| `--config PATH` | `/etc/mooring/config.yaml` | The config file setup reads `edge.mode`, `data_dir`, the `dns01` providers and the settings that need Caddy 2.11 from. |
+
+| Exit status | Meaning |
+|---|---|
+| `0` | The plan was printed or applied. |
+| `1` | Not Linux, `--yes` without root, or a step failed. |
+
+What `--yes` does:
+
+| Step | When | Detail |
+|---|---|---|
+| Install `caddy` | No `caddy` on `PATH`. Managed edge only. | Adds Caddy's apt repository and installs the package. A failed install stops setup. |
+| Upgrade `caddy` | The system `caddy` is older than 2.11. Managed edge only. | Upgrades from the same repository. On failure setup warns, keeps the current `caddy` and goes on. |
+| Install a Caddy build | A `dns01` plugin is missing, or Caddy is older than 2.11 and a setting needs 2.11, or the file at `<data_dir>/bin/caddy` is not a recorded build. | Downloads a build from `caddyserver.com` to `<data_dir>/bin/caddy` after checking it ([The Caddy build with the DNS plugin](./edge-certificates.md#the-caddy-build-with-the-dns-plugin)). |
+| Install `nginx` | `--l4`. Managed edge only. | Installs `nginx` and `libnginx-mod-stream`. |
+| Disable units | Managed edge only. | Disables the distribution's `caddy` and `nginx` services. |
+| Limit Docker logs | Docker's logs have no size limit. | Merges `log-opts.max-size` into `/etc/docker/daemon.json`, keeps a backup, restarts Docker. |
+| Add `mooring` to `adm` | The group exists, the user is not in it, and host logs are on. | `usermod -aG adm mooring`. |
+| Enable the service | The unit is disabled. | `systemctl enable mooring`. |
+
+Notes:
+
+- The Docker restart restarts running containers. It is a step of the printed plan.
+- With `edge.mode: external` setup installs, upgrades and disables no Caddy or nginx. The report
+  has a skipped `edge` line.
+- Without a file at `--config`, setup plans for `edge.mode: managed`. With a file that does not
+  load, it leaves Caddy and nginx alone and prints an `edge` warning.
+- Every `apt-get` command runs with `DEBIAN_FRONTEND=noninteractive` and `NEEDRESTART_MODE=l`.
+- Setup does not change host DNS or free port 53. It prints those steps.
+- At the end it prints whether the running service needs a restart. `--restart` does it.
+
+```console
+$ sudo mooring setup            # prints the plan
+$ sudo mooring setup --yes      # applies it
 ```
 
 ---
 
-### `mooring config check`
+## `mooring config init`
 
-- **Purpose:** run the checks `mooring serve` runs on `config.yaml` at start, without starting anything. Read-only. No value from the file is printed.
-- **Usage:** `mooring config check [--config PATH] [--quiet] [--errors-only] [--json]`
-- **Flags:**
-  - `--config PATH` — the file (default `/etc/mooring/config.yaml`).
-  - `--quiet` — print nothing; the exit status is the answer. Cannot be combined with `--errors-only` or `--json` (exit `2`).
-  - `--errors-only` — print nothing for a valid file; for any other file the output is the same as without the flag.
-  - `--json` — print the result as one line of JSON on stdout.
-- **Exit status:** `0` valid; `78` refused (an empty file, a YAML mistake, an unknown key, a wrong type, a value the validation refuses, a wrong owner, group or mode); `2` the file is missing or unreadable, the file cannot be judged as this user, or wrong arguments. `--errors-only` does not change the exit status.
-- **Output:** for a valid file `OK: <file> is valid`, the warnings, the hostnames a certificate is requested for, when `config.yaml.last-good` exists and is readable (root) the settings changed since it with the command that applies each, and a note when `config.yaml.rejected-edit` exists (an edit `config edit` kept instead of installing; `rejected_edit` in the JSON). For a refused file, every problem on stderr with its line and a caret. Every value is masked and no message quotes one; a key is shown only when it is a key of `config.yaml`. With `--json`, a file that is missing, unreadable or cannot be judged as this user prints `{"ok":false,"file":…,"error":…}` on stdout (exit `2`). Formats and the JSON fields: [Checking and editing `config.yaml`](./config-editing.md#check-the-file).
-- **Notes:** run it with `sudo`. Run as a user who is neither root nor has the file's group as primary group, it does not judge a group-readable file: it prints `can't judge <path> as this user (the file belongs to another group): run sudo mooring config check` and exits `2`. Run as root on a host with a `mooring` group, it refuses (exit `78`) a file that loads for root and that the service cannot use. On a host with a `mooring` user it reads the file again as that user, with the unit's group and supplementary groups, in a child process, and that read decides: a file the user reads through an ACL is not refused; a file in a directory the user cannot enter is. Without a `mooring` user, or when the child process gives no answer within 5 seconds, the file's owner, group and mode decide. The messages: `<path> is readable by root only (mode 0600): the service (user mooring) can't read it`, or `<path> belongs to group id N, not to the service's group mooring (id M): …`, followed by the fix `sudo chown root:mooring <path> && sudo chmod 0640 <path>`; for any other reason `<path> can't be used by the service (user mooring): <reason>` (for example `stat <path>: permission denied`), followed by `The service must be able to enter <dir>:` and `sudo chown root:mooring <dir> && sudo chmod 0750 <dir>` when a directory above the file is closed to the user. With `--json` the message is `problems[0].msg` and the fix is `problems[0].hint`. `systemctl reload mooring` (as the `mooring` user, with `--errors-only`) and the package upgrade (as the `mooring` user and group when it can, otherwise as root) run it before they touch the service.
+```text
+sudo mooring config init [--config PATH]
+```
+
+Asks a few questions on the terminal and writes a first `config.yaml`. It generates the master
+key, the password hash and the TOTP secret. It never replaces a file.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--config PATH` | `/etc/mooring/config.yaml` | The file to write. |
+
+The questions, in order:
+
+| Question | Default | Notes |
+|---|---|---|
+| `Owner username [operator]:` | `operator` | At most 64 bytes, printable characters. |
+| `Password (at least 12 characters; it is not shown):` and `Confirm password:` | — | Not echoed. Asked again when too short or different. |
+| `Two-factor sign-in with an authenticator app? (Y/n):` | yes | Shows a QR code and the secret once, then asks for a code from the app. After a wrong code, `skip` goes on without two-factor sign-in. |
+| `Email address for the certificate authority's account (Let's Encrypt):` | — | Becomes `edge.acme_email`. |
+| `How the dashboard is opened:` `Choice [1]:` | `1` | `1`: through an SSH tunnel. `2`: at its own hostname. |
+| `Dashboard hostname, for example mooring.example.com …` | blank: tunnel only | Only after choice `2`. Becomes `admin.hostname`. |
+| `IP addresses or CIDRs allowed to open the dashboard, separated by commas:` | The address of your SSH session, when it is known. | Only with a hostname. Added to `ip_allowlist`. |
+| `Base domain for the apps' subdomains, for example apps.example.com (blank: none):` | none | Becomes `edge.base_domain`. |
+
+An answer `config.yaml` would be refused for is asked again, with the reason.
+
+What the file holds:
+
+| Key | Value |
+|---|---|
+| First line | The schema comment ([Editor support](./host-file.md#editor-support)). |
+| `encryption_key` | A new key. It is not printed. |
+| `ip_allowlist` | `127.0.0.1/32`, `::1/128`, then your entries. |
+| `auth` | The username, the password hash and, with two-factor sign-in, `totp_secret`. |
+| `edge` | `acme_email`, `acme_ca` (Let's Encrypt) and, when given, `base_domain`. |
+| `admin.hostname` | When given. |
+| `server.build_concurrency: serial` | Only on a server with less than 2 GiB of RAM and swap together. |
+
+The file is created as `root:mooring`, mode `0640`. Every other key uses its default.
+
+On a server with less than 2 GiB of RAM and swap, the file also lists `image_scan_enabled: false`
+and `host_scan_enabled: false` as comments; no scan is turned off. The command prints the commands
+that add a 2 GiB swap file and does not run them. Below 900 MiB it prints
+`Below 900 MiB of RAM and swap deploys are disabled: add swap before starting the service.`
+
+| Exit status | Meaning |
+|---|---|
+| `0` | The file was written. |
+| `1` | Nothing was written: the input ended, the run was interrupted, another `config edit` or `config init` holds the lock, the directory is missing or unsafe, or a file appeared at the path meanwhile. |
+| `2` | Not root, not on a terminal, the file exists, or wrong arguments. |
+
+| Refusal | Message contains |
+|---|---|
+| Not root, or stdin is not a terminal | `config init needs root and a terminal` |
+| The file exists (a symlink counts) | `already exists: edit it with sudo mooring config edit` |
+| An argument besides `--config` | `config init takes no arguments` |
+| The directory does not exist | `does not exist (the packages create it)` |
+| `Ctrl-C`, `SIGTERM`, `SIGHUP`, `SIGQUIT` | `interrupted; <file> was not created` |
+| The end of input at a question | `stopped; <file> was not created` |
+| A file appeared while the questions were answered | `appeared while the questions were being answered; it was not overwritten` |
+
+Nothing is created before the last answer. Answers are not taken from arguments, the environment
+or a pipe.
+
+```console
+$ sudo mooring config init
+This writes /etc/mooring/config.yaml: a new encryption key, the owner's sign-in and the edge's settings.
+Nothing is written before the last answer. Ctrl-C stops without writing.
+
+Owner username [operator]:
+…
+/etc/mooring/config.yaml created (uid 0, gid 998, mode 0640)
+
+Back up the encryption key now: the encryption_key line of /etc/mooring/config.yaml (readable by root).
+Keep a copy off this server. Without it the secrets Mooring stores and its backups cannot be read.
+It is not printed here.
+
+Next:
+  sudo mooring doctor
+  sudo systemctl enable --now mooring
+```
+
+---
+
+## `mooring config check`
+
+```text
+sudo mooring config check [--config PATH] [--quiet] [--errors-only] [--json]
+```
+
+Runs the checks `mooring serve` runs on `config.yaml` at start, without starting anything. It
+changes nothing and prints no value from the file.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--config PATH` | `/etc/mooring/config.yaml` | The file to check. |
+| `--quiet` | off | Print nothing; the exit status is the answer. Not with `--errors-only` or `--json`. |
+| `--errors-only` | off | Print nothing when the file is valid; print what is wrong when it is not. |
+| `--json` | off | Print the result as one line of JSON on stdout. |
+
+| Exit status | Meaning |
+|---|---|
+| `0` | The file is valid. |
+| `78` | The file is refused: its content, or its owner, group or mode. Run as root: also a file the service cannot use. |
+| `2` | The file is missing or cannot be read, cannot be judged as this user, or wrong arguments. |
+
+For a valid file it prints `OK: <file> is valid`, the warnings, the hostnames a certificate is
+requested for and, when `config.yaml.last-good` exists, the settings changed since it with the
+command that applies each. For a refused file it prints every problem on stderr with its line and
+a caret. Formats, the JSON fields and the judgement as the `mooring` user:
+[Check the file](./config-editing.md#check-the-file).
+
+`systemctl reload mooring` and the package upgrade run this command before they touch the service.
 
 ```console
 $ sudo mooring config check
@@ -175,18 +531,36 @@ $ echo $?
 
 ---
 
-### `mooring config edit`
+## `mooring config edit`
 
-- **Purpose:** edit `config.yaml` in an editor and install the result only when it passes the checks of `config check`. Root, on a terminal.
-- **Usage:** `sudo mooring config edit [--config PATH]`
-- **Flags:** `--config PATH` (default `/etc/mooring/config.yaml`).
-- **Exit status:** `0` installed or unchanged; `1` nothing installed (discarded, editor failed, locked, changed underneath, interrupted, or the offer to start from the example declined); `2` not root, no terminal, or wrong arguments.
-- **Editor:** the first installed of `$SUDO_EDITOR`, `$VISUAL`, `$EDITOR`, `sensible-editor`, `nano`, `vi`. It runs in its own process group. Under a shell with job control, `Ctrl-Z` in the editor suspends `mooring config edit` with it and `fg` continues both; where nothing can continue the command (for example `ssh -t host 'sudo mooring config edit'`), `Ctrl-Z` does not suspend it.
-- **What it does:** locks `/etc/mooring/.config.lock`, opens a private copy (`0600`) in the editor, checks it, and on a refused copy asks `(e)dit again / (x) discard`. A valid copy replaces the file with the same owner, group and mode; the previous file is kept as `config.yaml.last-good`. It then prints which changed settings need `sudo systemctl reload mooring` and which need `sudo systemctl restart mooring`. It runs neither. When `mooring serve` will not start with the installed file for its owner, group or mode, it prints a warning (`warning: mooring serve will not start with <path> as it is now, whatever is in it: …`) with the `chown` and `chmod` command; it does not change them. The editor's backup and swap files of the copy are removed with it.
-- **Refusals:** a symlink, a file with several hard links, a directory not owned by root or writable by others, a second `config edit` on the same file, and a file whose content, owner, group or mode changed while it was being edited. In the last case the edit is kept as `config.yaml.rejected-edit` (`root`, `0600`); later runs do not remove it.
-- **A missing file:** it offers to start from the example, looked for at `/usr/share/mooring/config.example.yaml`, then `/etc/mooring/config.example.yaml`.
-- **Signals:** `SIGINT`, `SIGTERM`, `SIGHUP` and `SIGQUIT` stop the editor's process group with `SIGTERM` (killed after 3 seconds), restore the terminal, remove the copy and exit `1` without installing. When an edit was kept as `config.yaml.rejected-edit`, the message names it.
-- **Details:** [Checking and editing `config.yaml`](./config-editing.md#edit-the-file).
+```text
+sudo mooring config edit [--config PATH]
+```
+
+Opens `config.yaml` in an editor and installs the result only when it passes the checks of
+`config check`. Root, on a terminal. It reloads and restarts nothing.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--config PATH` | `/etc/mooring/config.yaml` | The file to edit. |
+
+| Exit status | Meaning |
+|---|---|
+| `0` | The new file was installed, or nothing was changed. |
+| `1` | Nothing was installed: discarded, the editor failed, locked, changed underneath, interrupted, or the offer to start from the example declined. |
+| `2` | Not root, no terminal, or wrong arguments. |
+
+| Topic | Behaviour |
+|---|---|
+| Editor | The first installed of `$SUDO_EDITOR`, `$VISUAL`, `$EDITOR`, `sensible-editor`, `nano`, `vi`. |
+| Copy | The editor works on a private copy (`0600`) in the same directory, under the lock `/etc/mooring/.config.lock`. |
+| A refused copy | Asks `(e)dit again / (x) discard`. A refused file is never installed. |
+| Install | The new file gets the owner, group and mode of the old one. The old one is kept as `config.yaml.last-good`. |
+| After the install | Prints which changed settings need a reload and which a restart. |
+| A missing file | Offers to start from `/usr/share/mooring/config.example.yaml`, then `/etc/mooring/config.example.yaml`. |
+| Signals | `SIGINT`, `SIGTERM`, `SIGHUP` and `SIGQUIT` stop the editor, remove the copy and exit `1`. |
+
+Steps, refusals and job control: [Edit the file](./config-editing.md#edit-the-file).
 
 ```console
 $ sudo mooring config edit
@@ -197,17 +571,68 @@ To apply (nothing was reloaded or restarted):
 
 ---
 
-### `mooring validate`
+## `mooring config schema`
 
-- **Purpose:** parse and validate a `mooring.yaml` through the **same §5.6/§6.2 chokepoints** a deploy runs — with **no database** and **no write plane**. Read-only and safe to run in CI.
-- **Usage:** `mooring validate [--from mooring.yaml] [--run-dir DIR] [--json]`
-- **Flags:**
-  - `--from <path>` — the definition file (default `mooring.yaml`).
-  - `--run-dir <dir>` — the app run directory bind mounts must stay under (optional; lets the binds-confinement check run as it would on the host).
-  - `--json` — print the result as one line of JSON on stdout: `{"ok":true,"file":…,"kind":…,"slug":…}` for a valid `kind: App` file (`"apps": N` instead of `slug` for `kind: Host`), `{"file":…,"problems":[…]}` for a refused one. The problem fields are those of [`config check --json`](./config-editing.md#a-refused-file).
-- **Exit status:** `0` valid; `1` refused; `2` the file is missing or cannot be read, or a flag is wrong. With `--json` a missing or unreadable file prints `{"ok":false,"file":…,"error":…}` on stdout; without it the message is on stderr.
-- **Errors:** a refused file is printed on stderr with the file, line and column, the line itself with a caret, and a hint. The messages for a value of the wrong type quote the value (`(found "3")`). Every YAML, unknown-key and type problem is listed; of the values the validation refuses, the first. See [reading the errors](./config-editing.md#reading-the-errors).
-- **Notes:** this is the CLI/deploy **parity** guarantee — a `mooring.yaml` that validates here is one Mooring would accept on deploy, because both run the one reconciler. Run it in CI so a bad commit fails before you ever click **Deploy**. A sibling `.env` next to the file is used to resolve `${VAR}` references during validation. Both `kind: App` and `kind: Host` files are accepted.
+```text
+mooring config schema [config|mooring|host]
+```
+
+Prints a JSON Schema (draft-07) on stdout. It reads no file.
+
+| Argument | Schema of | Published at |
+|---|---|---|
+| `config` (the default) | `config.yaml` | `https://daboss2003.github.io/mooring/schema/config.schema.json` |
+| `mooring` | `mooring.yaml` | `https://daboss2003.github.io/mooring/schema/mooring.schema.json` |
+| `host` | A `kind: Host` file | `https://daboss2003.github.io/mooring/schema/host.schema.json` |
+
+The packages install the same files in `/usr/share/mooring/schema/`. The schemas are editor aids:
+`config check` and `validate` decide what is valid ([Editor support](./host-file.md#editor-support)).
+
+| Exit status | Meaning |
+|---|---|
+| `0` | The schema was printed. |
+| `2` | An unknown name, or more than one argument. |
+
+```console
+$ mooring config schema mooring > mooring.schema.json
+$ mooring config schema bogus
+mooring config: unknown schema "bogus"
+usage: mooring config schema [config|mooring|host]
+```
+
+---
+
+## `mooring validate`
+
+```text
+mooring validate [--from mooring.yaml] [--run-dir DIR] [--json]
+```
+
+Checks a `mooring.yaml` with the checks a deploy runs. It needs no database and no `config.yaml`,
+and changes nothing.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--from PATH` | `mooring.yaml` | The definition file. |
+| `--run-dir DIR` | none | The app run directory bind mounts must stay under. |
+| `--json` | off | Print the result as one line of JSON on stdout. |
+
+| Exit status | Meaning |
+|---|---|
+| `0` | The file is valid. |
+| `1` | The file is refused. |
+| `2` | The file is missing or cannot be read, the `.env` beside it cannot be read, or a flag is wrong. |
+
+| Topic | Behaviour |
+|---|---|
+| Errors | On stderr: file, line and column, the line with a caret, and a hint ([Reading the errors](./config-editing.md#reading-the-errors)). |
+| How many | Every YAML, unknown-key and type problem; of the values the validation refuses, the first. |
+| `--json`, valid | `{"ok":true,"file":…,"kind":"App","slug":…}`. For `kind: Host`, `"apps": N` in place of `slug`. |
+| `--json`, refused | `{"file":…,"problems":[…]}` with the fields of [`config check --json`](./config-editing.md#a-refused-file). |
+| `--json`, unreadable | `{"ok":false,"file":…,"error":…}` on stdout. |
+| `.env` | A `.env` file beside the definition is read to resolve `${VAR}` references. It must be a regular file of at most 1 MiB; otherwise `validate` exits with status `2`: `mooring validate: read .env: not a regular file`, or `… larger than 1 MiB, the most Mooring reads of an app's .env`. |
+| Cert bindings with `subdomain` | Checked with the hostname `<subdomain>.subdomain.invalid`. The base domain is in `config.yaml`, which `validate` does not read. Also with `--run-dir`. |
+| `kind: Host` | Accepted and checked. Mooring does not read such a file when it runs ([The Host kind](./definition-file.md#the-host-kind)). |
 
 ```console
 $ mooring validate --from mooring.yaml
@@ -223,274 +648,441 @@ mooring.yaml:17:9: unknown key "servce" in spec.edge.routes[0]
 
 ---
 
-### `mooring init`
+## `mooring init`
 
-- **Purpose:** scaffold a starter `mooring.yaml` with one seed service (`web`). Mooring owns the compose, so there is no compose file or Dockerfile to point at — you edit the scaffold and run `validate`.
-- **Usage:** `mooring init --slug <slug> [--image nginx:1.27] [--port N] [--out mooring.yaml]`
-- **Flags:**
-  - `--slug <slug>` — **required**; the immutable app slug (`^[a-z][a-z0-9-]{1,30}$`).
-  - `--image <image>` — image for the seed service (default `nginx:1.27`; replace it, or switch the service to a `build:` block).
-  - `--port <n>` — internal container port for the seed service (optional; `0` omits it).
-  - `--out <path>` — output path (default `mooring.yaml`; must be repo-relative, refuses to overwrite an existing file).
-- **Notes:** the scaffold is round-tripped through the parser before it is written, so what you get always parses. Then edit `spec.compose.services` — each service's `image:`/`build:`, its `env:` (a map) and `ports:` — plus top-level `spec.secrets` and `spec.edge.routes`. (Note: `env` is per-service, under `spec.compose.services.<name>.env` — there is no top-level `spec.env`.)
+```text
+mooring init --slug SLUG [--image IMAGE] [--port N] [--out PATH]
+```
+
+Writes a starter `mooring.yaml` with one service named `web`. The first line is the schema
+comment for editors.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--slug SLUG` | required | The app slug. |
+| `--image IMAGE` | `nginx:1.27` | Image of the `web` service. |
+| `--port N` | `0` | Container port of the `web` service. `0` writes no port. |
+| `--out PATH` | `mooring.yaml` | Where to write. A relative path inside the current directory. |
+
+| Exit status | Meaning |
+|---|---|
+| `0` | The file was written. |
+| `1` | `--slug` is missing, `--out` is absolute or leaves the directory, or the file exists. |
+
+An existing file is not overwritten: `mooring.yaml already exists (refusing to overwrite)`.
 
 ```console
 $ mooring init --slug billing-api --image nginx:1.27 --port 8080
 wrote mooring.yaml — edit spec.compose.services (each service's image:/build:, env, ports), spec.secrets, and spec.edge.routes, then `mooring validate`
+$ head -5 mooring.yaml
+# yaml-language-server: $schema=https://daboss2003.github.io/mooring/schema/mooring.schema.json
+apiVersion: mooring/v1
+kind: App
+metadata:
+  slug: billing-api
 ```
+
+Next: [App guide](./app-guide.md).
 
 ---
 
-### `mooring secret import`
+## `mooring secret import`
 
-- **Purpose:** import a `.env` file's **values** into an app's encrypted store. Each entry is parsed, classified (biased toward secret), and run through the override-proof literal-secret hard stop before it is ingested by reference. The imported file is **not** the live file — the live `.env` re-renders from the encrypted store on the next deploy.
-- **Usage:** `mooring secret import --slug <slug> --from <.env> [--confirm-rotations] [--config PATH]`
-- **Flags:**
-  - `--slug <slug>` — the app to import into.
-  - `--from <.env>` — the `.env` to read (values come from the file, never from `argv`).
-  - `--confirm-rotations` — also apply changes that would **rotate an existing live secret** or **downgrade a secret to plain** (held back behind this higher-friction confirm by default; all other adds/changes still apply).
-  - `--config PATH` — config file (default `/etc/mooring/config.yaml`).
-- **Notes:** the value never appears on the command line. The diff is reported as added / changed / unchanged; rotations are listed but not applied unless `--confirm-rotations` is given.
+```text
+sudo mooring secret import --slug SLUG --from FILE [--confirm-rotations] [--config PATH]
+```
+
+Imports the entries of a `.env` file into an app's encrypted store. The next deploy writes the
+app's environment from the store ([Importing a `.env` file](./env-import.md)).
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--slug SLUG` | required | The app. |
+| `--from FILE` | required | The `.env` file to read. |
+| `--confirm-rotations` | off | Also apply entries that change a stored secret or turn a secret into a plain value. |
+| `--config PATH` | `/etc/mooring/config.yaml` | The config file. |
+
+| Exit status | Meaning |
+|---|---|
+| `0` | The entries were stored. |
+| `1` | A flag is missing, the file cannot be read or parsed, an entry is refused, or `encryption_key` does not match the database. |
+
+Without `--confirm-rotations`, entries that would change a stored secret are listed and left as
+they are; the other entries are applied. The entries are applied to the values stored at that
+moment: a change saved meanwhile on the Environment page or by a deploy is kept. The import adds
+a version to the app's [History](./config-files-and-secrets.md#history-and-rollback), which keeps
+the last 20 versions (3 for a PR preview). It is recorded in the audit log, with counts only.
 
 ```console
-$ mooring secret import --slug billing-api --from ./.env.production
+$ sudo mooring secret import --slug billing-api --from ./.env.production
 imported into "billing-api": 2 added, 0 changed, 3 unchanged (2 applied)
 the live .env re-renders from the encrypted store on the next deploy; the imported file is not the live file
 ```
 
 ---
 
-### `mooring token mint` / `list` / `revoke`
+## `mooring restore`
 
-Scoped machine-API tokens for the read-mostly `/api/v1` JSON API. Tokens are **minted only here** — the web plane never mints one. The plaintext is printed **once**; only its hash is stored.
-
-#### `mooring token mint`
-
-- **Purpose:** mint a scoped, CIDR-bound, expiring bearer token.
-- **Usage:** `mooring token mint --scopes <csv> --cidrs <csv> --ttl <dur> [--label S] [--config PATH]`
-- **Flags:**
-  - `--scopes <csv>` — comma-separated scopes. Valid scopes: `status:read`, `metrics:read`, `events:read`, `audit:read`, `deploy:write:<slug>`.
-  - `--cidrs <csv>` — comma-separated CIDR set the token is valid from (non-empty; a catch-all is refused).
-  - `--ttl <dur>` — mandatory lifetime (e.g. `720h`); a token always expires.
-  - `--label <s>` — operator note (informational).
-  - `--config PATH` — config file (default `/etc/mooring/config.yaml`).
-- **Notes:** after minting, the IP gate admits the new CIDRs only after a reload (`systemctl reload mooring`, or `kill -HUP <pid>`).
-
-```console
-$ mooring token mint --scopes status:read,metrics:read --cidrs 203.0.113.0/24 --ttl 720h --label ci-readonly
-token minted — copy the value below, it is shown ONCE and cannot be recovered:
-
-  hmt_9c1e4b7a2d5f8e0b3a6c9d1e_...
-
-id:      9c1e4b7a2d5f8e0b3a6c9d1e
-scopes:  status:read metrics:read
-cidrs:   203.0.113.0/24
-expires: 2026-07-16T00:00:00Z
+```text
+sudo mooring restore --from ARCHIVE --force [--config PATH]
+sudo mooring restore --from-s3 latest|list|NAME --force [--config PATH]
 ```
 
-#### `mooring token list`
+Replaces Mooring's database with the one in an encrypted backup (`.mbk`). Stop the service first.
+The backup must have been made with the same `encryption_key`.
 
-- **Purpose:** list tokens (id, state, expiry, scopes — never the secret).
-- **Usage:** `mooring token list [--config PATH]`
+| Flag | Default | Meaning |
+|---|---|---|
+| `--from ARCHIVE` | none | A backup file on this server. |
+| `--from-s3 WHICH` | none | A daily backup in the `backups.s3` bucket: `latest`, `list`, or a name from the list (its start is enough when it matches one backup). |
+| `--force` | off | Confirm the replacement. Without it the backup is checked and nothing is replaced. |
+| `--config PATH` | `/etc/mooring/config.yaml` | The config file. |
+
+Give `--from` or `--from-s3`, not both.
+
+| Exit status | Meaning |
+|---|---|
+| `0` | The database was restored, or `--from-s3 list` printed the list. |
+| `1` | Wrong flags, no `--force`, a backup that does not decrypt or is no Mooring database, not enough free space, or an S3 request failed. |
+
+| Step | Detail |
+|---|---|
+| Download (`--from-s3`) | Into `data_dir`, which needs about twice the backup's size free. The download is removed afterwards. |
+| Decrypt | With `encryption_key`. A wrong key or a damaged file fails here; nothing is replaced. |
+| Check | The file must be a Mooring database this version can open. A database of a newer version is refused. |
+| Replace | The current database is kept as `mooring.db.pre-restore-<unix time>`. |
+
+A failed S3 request is printed as one sentence and what to do, not as the provider's answer:
 
 ```console
-$ mooring token list
-ID                        STATE    EXPIRES               SCOPES
-9c1e4b7a2d5f8e0b3a6c9d1e  active   2026-07-16T00:00:00Z  status:read metrics:read
+$ sudo mooring restore --from-s3 list
+mooring restore: listing s3://example-backups/mooring/mooring-state/: can't resolve s3.example.invalid. What to do: check endpoint in config.yaml, and this server's DNS.
 ```
 
-#### `mooring token revoke`
+| Sentence | What to do |
+|---|---|
+| `bucket <name> doesn't exist in <region>` | `create the bucket, or fix the name in config.yaml` |
+| `the access key can't use bucket <name>, or the bucket doesn't exist` | `check the key's policy and the bucket name in config.yaml` |
+| `the provider doesn't know this access_key_id` | `check access_key_id and endpoint in config.yaml` |
+| `secret_access_key doesn't match the access key` | `check secret_access_key in config.yaml; if it is right, switch path_style (true or false)` |
+| `bucket <name> is in region <region>, but config.yaml says <region>` | `set region to <region> in config.yaml, and endpoint to the one for <region>` |
+| `this server's clock is off` | `fix time sync on this server (NTP)` |
+| `can't resolve <endpoint>` | `check endpoint in config.yaml, and this server's DNS` |
+| `can't connect to <endpoint>` | `check endpoint (and its port) in config.yaml, and that this server can reach it` |
+| `can't verify <endpoint>'s certificate` | `check endpoint in config.yaml; insecure: true is only for a private store on a trusted network` |
+| `the storage provider is failing or throttling requests` | `usually temporary; the request is retried` |
 
-- **Purpose:** revoke a token by id; it is rejected at auth immediately.
-- **Usage:** `mooring token revoke --id <id> [--config PATH]`
-
-```console
-$ mooring token revoke --id 9c1e4b7a2d5f8e0b3a6c9d1e
-token 9c1e4b7a2d5f8e0b3a6c9d1e revoked — it is rejected at auth immediately; reload to drop it from the IP gate union
-```
-
----
-
-### `mooring restore`
-
-- **Purpose:** restore Mooring's database from an encrypted `.mbk` backup archive. This **replaces** the live database, so it is a deliberate CLI step rather than a dashboard button.
-- **Usage:** `mooring restore --from <archive.mbk> --force [--config PATH]`, or `mooring restore --from-s3 latest|list|<name> --force [--config PATH]`
-- **Flags:**
-  - `--from <archive.mbk>` — the encrypted backup to restore.
-  - `--from-s3 <which>` — restore a daily Mooring-state backup from the `backups.s3` bucket (see [Daily copies in S3](./backup-and-recovery.md#daily-copies-in-s3)). `latest` is the newest; `list` prints the backups in the bucket, newest first, and changes nothing; any other value is a name from that list, or the start of one (`20261124`) that matches exactly one backup. The archive is downloaded into the data dir, restored like `--from`, and removed afterwards; the data dir needs about twice its size free, which is checked before the download. Use either `--from` or `--from-s3`.
-  - `--force` — confirm the replacement (without it the command refuses and tells you to stop the service first).
-  - `--config PATH` — config file (default `/etc/mooring/config.yaml`).
-- **How it works:** the archive is decrypted with the configured master key (the **same** key the backup was made under — back up config and DB separately so they stay in sync), inspected to confirm it is a real Mooring database, opened (which also runs migrations and refuses a downgrade from a newer binary), and only then swapped in. The previous database is kept aside as `mooring.db.pre-restore-<ts>`.
-- **Notes:** **run with the service stopped.** A wrong master key, or a corrupt/tampered archive, fails the decrypt step before anything is replaced.
+The same sentences are used by `security-logs fetch`, `doctor`, the S3 check at start and the
+alerts.
 
 ```console
-$ systemctl stop mooring
-$ mooring restore --from /var/lib/mooring/backups/2026-06-15.mbk --force
+$ sudo systemctl stop mooring
+$ sudo mooring restore --from /var/lib/mooring/backups/2026-06-15.mbk --force
 previous database kept at /var/lib/mooring/mooring.db.pre-restore-1718409600
 restored /var/lib/mooring/mooring.db from /var/lib/mooring/backups/2026-06-15.mbk
 start Mooring again: systemctl start mooring
 ```
 
-```console
-$ mooring restore --from-s3 list
-20261124T030012Z-4f1c9a0e7b2d6c8a1e3f5b70.mbk  2026-11-24 03:00:12 UTC  46.0 MiB
-20261123T030009Z-a81d2e6f0c4b9a7e3d5c1f28.mbk  2026-11-23 03:00:09 UTC  45.9 MiB
-$ systemctl stop mooring
-$ mooring restore --from-s3 latest --force
-downloaded s3://my-bucket/mooring/mooring-state/20261124T030012Z-4f1c9a0e7b2d6c8a1e3f5b70.mbk (48230912 bytes)
-previous database kept at /var/lib/mooring/mooring.db.pre-restore-1795489200
-restored /var/lib/mooring/mooring.db from s3://my-bucket/mooring/mooring-state/20261124T030012Z-4f1c9a0e7b2d6c8a1e3f5b70.mbk
-start Mooring again: systemctl start mooring
-```
+Procedure: [Restoring Mooring onto a fresh server](./backup-and-recovery.md#restore-mooring-on-a-new-server),
+[Daily copies in S3](./backup-and-recovery.md#daily-copies-in-s3).
 
 ---
 
-### `mooring security-logs fetch` / `verify` / `decrypt`
+## `mooring restore-volume`
 
-Commands for the security-log archive in S3 (`security_logs.archive.s3`, see [Security logs](./security-logs.md)). Each sealed segment (one capture hour of a host's security events, gzip NDJSON) is stored as two objects:
-
-```
-<prefix>v1/YYYY/MM/DD/HH/<box>-<seq>.ndjson.gz.enc   the segment, encrypted with encryption_key
-<prefix>v1/YYYY/MM/DD/HH/<box>-<seq>.seal.json       its seal (JSON)
+```text
+sudo mooring restore-volume --backup ID --force [--volume NAME] [--config PATH]
 ```
 
-`YYYY/MM/DD/HH` is the UTC capture hour, `<box>` the name of the host that wrote the segment and `<seq>` the segment's number within that hour (at least 4 digits). Each host writing to the same bucket and prefix needs its own box name: Mooring doesn't overwrite a seal that belongs to another segment, so a segment whose key is already taken is not uploaded (it raises an alert). A seal holds `v`, `name`, `box`, `hour`, `seq`, `n` (the segment's position in its host's seal order: 1, 2, ...), `events`, `first`, `last`, `sha256` (of the decrypted segment), `prev_sha256` (the `sha256` of the segment sealed before it on the same host, `""` for the first), `enc_sha256` and `enc_bytes` (of the `.enc` object), `archived_at` and `mac`. `mac` is an HMAC-SHA256 of all the other fields, keyed from `encryption_key`, so a seal can't be edited without the key. A seal with `"sha256_mismatch": true` belongs to a segment that changed on the host after it was sealed; it is uploaded anyway, and `actual_sha256` is the hash of what was uploaded.
+Replaces the contents of one Docker volume with a volume backup. Stop the app's containers first.
+The backup must have been made with the same `encryption_key`.
 
-The three commands read the config file (`--config PATH`, default `/etc/mooring/config.yaml`). Run them as root or as the `mooring` user. Flags may come before or after the positional argument. `mooring security-logs help` prints the usage.
+| Flag | Default | Meaning |
+|---|---|---|
+| `--backup ID` | required | The backup's ID, from the dashboard's Backups page. |
+| `--volume NAME` | The volume recorded in the backup. | Restore into another Docker volume. |
+| `--force` | off | Confirm. Without it the command names the volume and the app and changes nothing. |
+| `--config PATH` | `/etc/mooring/config.yaml` | The config file. |
 
-#### `mooring security-logs fetch`
+| Exit status | Meaning |
+|---|---|
+| `0` | The volume was restored. |
+| `1` | `--backup` is missing, the ID is unknown or is not a volume backup, no `--force`, or the restore failed. |
 
-- **Purpose:** download the archive objects of a time range, still encrypted.
-- **Usage:** `mooring security-logs fetch --from <time> --to <time> -o <dir> [--config PATH]`
-- **Flags:**
-  - `--from <time>`, `--to <time>` — the range, as RFC 3339 (`2026-11-22T14:00:00Z`) or a UTC date (`2026-11-22`). A date as `--to` includes that whole day. Every segment whose hour overlaps the range is fetched, for every host under the prefix.
-  - `-o <dir>` — where to write (created `0700` when missing). Each object is written as a `0600` file under its key without the prefix: `<dir>/v1/YYYY/MM/DD/HH/<box>-<seq>.…`.
-- **Notes:** keys that don't match the layout are skipped. When any of the files to write already exists, nothing is downloaded. Fails when `security_logs.archive.s3` is not set.
+The backup is decrypted and checked before anything is written; a wrong key or a damaged file
+changes nothing. The files are written by a container of `backups.helper_image` that mounts only
+that volume.
+
+```console
+$ sudo mooring restore-volume --backup 4f1c9a0e7b2d --force
+restoring volume "billing-api_pgdata" (app "billing-api") from backup 4f1c9a0e7b2d …
+restored volume "billing-api_pgdata". Start the app again from the dashboard.
+```
+
+Procedure: [Restoring an app's data volume](./backup-and-recovery.md#restore-a-data-volume).
+
+---
+
+## `mooring security-logs fetch`
+
+```text
+sudo mooring security-logs fetch --from TIME --to TIME -o DIR [--config PATH]
+```
+
+Downloads the objects of a time range from the security-log archive
+(`security_logs.archive.s3`), still encrypted.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--from TIME` | required | Start: RFC 3339 (`2026-11-22T14:00:00Z`) or a UTC date (`2026-11-22`). |
+| `--to TIME` | required | End, in the same forms. A date includes that whole day. |
+| `-o DIR` | required | Directory to write into. Created with mode `0700` when missing. |
+| `--config PATH` | `/etc/mooring/config.yaml` | The config file. |
+
+Every segment whose hour overlaps the range is fetched, for every server under the prefix. Each
+object is written as a `0600` file under its key without the prefix
+(`<dir>/v1/YYYY/MM/DD/HH/<box>-<seq>.…`). When one of the files exists already, nothing is
+downloaded. A failed S3 request is printed as a sentence and what to do
+([the list under `restore`](#mooring-restore)).
+
+| Exit status | Meaning |
+|---|---|
+| `0` | The objects were downloaded. |
+| `1` | `security_logs.archive.s3` is not set, a file exists already, or an S3 request failed. |
 
 ```console
 $ sudo mooring security-logs fetch --from 2026-11-20 --to 2026-11-22 -o ./audit
 fetched 144 object(s) (72 segment(s), 10485760 bytes) to ./audit
 ```
 
-#### `mooring security-logs verify`
+The objects in the bucket and their seals: [Objects in the bucket](./security-logs.md#objects-in-the-bucket),
+[Archive seals](./security-logs.md#archive-seals).
 
-- **Purpose:** check a directory of downloaded objects (for example one written by `fetch`).
-- **Usage:** `mooring security-logs verify <dir> [--config PATH]`
-- **Checks:**
-  - every `.ndjson.gz.enc` object has its `.seal.json`, and every seal its object;
-  - each seal's `mac` verifies with `encryption_key` or `encryption_key_previous` (a seal without a `mac` is reported as unauthenticated);
-  - each object decrypts with `encryption_key` or `encryption_key_previous`;
-  - the decrypted segment's SHA-256 is the seal's `sha256`, and the object's size and SHA-256 are the seal's `enc_bytes` and `enc_sha256`;
-  - no seal has `sha256_mismatch` set;
-  - each file name and its `YYYY/MM/DD/HH` directories match the seal's `box`, `seq` and `hour`;
-  - per host, the `prev_sha256` links form one chain, with `n` increasing along it: no missing segment, fork, restart or duplicate. Only seals whose `mac` verifies are part of the chain.
-- **Notes:** the directory is read recursively; symlinks are not followed and other files are ignored. When the oldest segment's predecessor is not in the directory (the range starts after the host's first segment), verify prints a `note:` line, not a problem. Missing segments after the newest one in the directory can't be detected. Each problem is printed as a `problem:` line. Exits `1` on any problem, or when the directory holds no seals.
+## `mooring security-logs verify`
+
+```text
+sudo mooring security-logs verify DIR [--config PATH]
+```
+
+Checks a directory of downloaded objects, for example one written by `fetch`.
+
+| Check | Detail |
+|---|---|
+| Pairs | Every `.ndjson.gz.enc` object has its `.seal.json`, and every seal its object. |
+| Seal | Each seal's `mac` verifies with `encryption_key` or `encryption_key_previous`. |
+| Object | Each object decrypts, and its size and hashes are the seal's. |
+| Names | Each file name and its directories match the seal's `box`, `seq` and `hour`. |
+| Chain | Per server, the seals form one chain: no missing segment, fork, restart or duplicate. |
+
+| Exit status | Meaning |
+|---|---|
+| `0` | No problem was found. |
+| `1` | At least one `problem:` line, or the directory holds no seals. |
+
+The directory is read recursively; symlinks are not followed. Segments missing after the newest
+one in the directory cannot be detected. When the range starts after a server's first segment,
+verify prints a `note:` line, not a problem.
 
 ```console
 $ sudo mooring security-logs verify ./audit
 note: box web-1: the chain starts at v1/2026/11/20/00/web-1-0001; the segments before it are not in this directory
 checked 72 segment(s) from 1 host(s) (web-1), 2026-11-20T00:00Z to 2026-11-22T23:00Z: 72 verified
 OK
-
-$ sudo mooring security-logs verify ./audit
-note: box web-1: the chain starts at v1/2026/11/20/00/web-1-0001; the segments before it are not in this directory
-problem: box web-1: segment(s) missing before v1/2026/11/21/10/web-1-0001 (its prev_sha256 3f9a0c1d2e4b is not in this directory)
-checked 71 segment(s) from 1 host(s) (web-1), 2026-11-20T00:00Z to 2026-11-22T23:00Z: 71 verified
-mooring security-logs: 1 problem(s) found
 ```
 
-#### `mooring security-logs decrypt`
+## `mooring security-logs decrypt`
 
-- **Purpose:** decrypt one archive object to its gzip NDJSON (one event per line).
-- **Usage:** `mooring security-logs decrypt <file.ndjson.gz.enc> [-o out.ndjson.gz] [--config PATH]`
-- **Flags:**
-  - `-o <file>` — the output file (`0600`). Default: the input path without `.enc`. `-` writes to stdout. An existing file is not overwritten.
-- **Notes:** tries `encryption_key`, then `encryption_key_previous` (and prints `decrypted with encryption_key_previous` when that one worked). The whole object is authenticated before anything is written: with a wrong key, or a corrupt or tampered object, the command fails and writes nothing.
+```text
+sudo mooring security-logs decrypt FILE [-o OUT] [--config PATH]
+```
+
+Decrypts one archive object (`.ndjson.gz.enc`) to gzip NDJSON, one event per line.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-o OUT` | The input path without `.enc`. | The output file (`0600`). `-` writes to stdout. An existing file is not overwritten. |
+| `--config PATH` | `/etc/mooring/config.yaml` | The config file. |
+
+It tries `encryption_key`, then `encryption_key_previous`. With a wrong key or a damaged object
+the command fails (exit `1`) and writes nothing.
 
 ```console
 $ sudo mooring security-logs decrypt ./audit/v1/2026/11/21/09/web-1-0001.ndjson.gz.enc
 wrote ./audit/v1/2026/11/21/09/web-1-0001.ndjson.gz (48213 bytes, gzip NDJSON)
+```
 
-$ sudo mooring security-logs decrypt ./audit/v1/2026/11/21/09/web-1-0001.ndjson.gz.enc -o - | gunzip | wc -l
-1342
+`mooring security-logs help` prints the usage of the three commands. Flags may come before or
+after the file or directory.
+
+---
+
+## `mooring token mint`
+
+```text
+sudo mooring token mint --scopes LIST --cidrs LIST --ttl DURATION [--label TEXT] [--config PATH]
+```
+
+Creates a token for [the HTTP API](./api.md). The token is printed once; Mooring stores its hash.
+Tokens are created only with this command.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--scopes LIST` | required | Comma-separated: `status:read`, `metrics:read`, `events:read`, `audit:read`, `deploy:write:<slug>`. |
+| `--cidrs LIST` | required | Comma-separated CIDRs the token may be used from. An entry that covers every address is refused. |
+| `--ttl DURATION` | required | Lifetime, such as `720h`. |
+| `--label TEXT` | none | A note. |
+| `--config PATH` | `/etc/mooring/config.yaml` | The config file. |
+
+Exit status `0` when the token was created, `1` otherwise. The allowlist admits the token's
+CIDRs within 2 minutes, or at once after `sudo systemctl reload mooring`.
+
+```console
+$ sudo mooring token mint --scopes status:read,metrics:read --cidrs 203.0.113.0/24 --ttl 720h --label ci-readonly
+token minted — copy the value below, it is shown ONCE and cannot be recovered:
+
+  <token>
+
+id:      <token id>
+scopes:  status:read metrics:read
+cidrs:   203.0.113.0/24
+expires: 2026-12-25T00:00:00Z
+
+the allowlist admits the token's CIDRs within 2 minutes; to admit them at once:
+  sudo systemctl reload mooring
+```
+
+## `mooring token list`
+
+```text
+sudo mooring token list [--config PATH]
+```
+
+Lists the tokens: ID, state (`active`, `expired` or `revoked`), expiry and scopes. It never prints
+a token. Without tokens it prints `no API tokens`.
+
+```console
+$ sudo mooring token list
+ID          STATE   EXPIRES               SCOPES
+<token id>  active  2026-12-25T00:00:00Z  status:read metrics:read
+```
+
+## `mooring token revoke`
+
+```text
+sudo mooring token revoke --id ID [--config PATH]
+```
+
+Revokes a token. Requests with it are refused at once.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--id ID` | required | The token's ID, from `token list`. |
+| `--config PATH` | `/etc/mooring/config.yaml` | The config file. |
+
+Exit status `0` when the token was revoked, `1` for an unknown ID or another failure. `mint` and
+`revoke` are recorded in the audit log.
+
+```console
+$ sudo mooring token revoke --id <token id>
+token <token id> revoked: it is refused at once; its CIDRs leave the allowlist within 2 minutes, or at once with: sudo systemctl reload mooring
 ```
 
 ---
 
-### Root of trust: `gen-key` / `hash-password` / `gen-totp` / `verify-key`
+## `mooring gen-key`
 
-These bootstrap and verify the credentials and keys in `/etc/mooring/config.yaml`. They print material you paste into the root-owned config (`root:mooring`, mode `0640`; edit it with `sudo mooring config edit`) — they do **not** edit the file for you. No web route reads or writes auth, the IP allowlist, the master key, or the bind address. Passwords are read from `/dev/tty`, never `argv`.
+```text
+mooring gen-key
+```
 
-After pasting, apply the change: **`hash-password` and `gen-totp`** (login/two-factor) take effect with `sudo systemctl reload mooring`, but **`gen-key`** (the master key) is read only at startup and needs `sudo systemctl restart mooring`. See [editing the config file](./installation.md#editing-the-config-file-reload-vs-restart).
-
-#### `mooring gen-key`
-
-- **Purpose:** generate the AES-256-GCM master key (base64). Everything at rest — env blobs, git creds, ops secrets, channel secrets — is encrypted under it.
-- **Usage:** `mooring gen-key`
-- **Flags:** none.
-- **Critical:** the key lives **only** in the config file. **Back up config (the key) and the DB separately and offsite** — losing the key bricks all ciphertext irrecoverably.
+Prints a new master key as an `encryption_key:` line. It has no flags and writes no file.
+`mooring config init` generates the key itself.
 
 ```console
 $ mooring gen-key
-encryption_key: "9f3c1d...=="
+encryption_key: "<base64 key>"
 Paste this into /etc/mooring/config.yaml (root:mooring, mode 0640). Back it up offsite, separately from the DB.
 ```
 
-#### `mooring hash-password`
+Keep a copy of the key off the server. Without it the stored secrets and the backups cannot be
+read. `encryption_key` is read at start: a changed key needs a restart.
 
-- **Purpose:** produce an **argon2id** hash for `auth.password_hash`. There is no public registration and no web password reset — this is how the admin credential is set.
-- **Usage:** `mooring hash-password [--memory-mib N]`
-- **Flags:** `--memory-mib <N>` — argon2id memory cost in MiB (default `8`; raise it on a larger host for more resistance). The password is read from `/dev/tty`, prompted twice; it must be at least 12 characters.
+## `mooring hash-password`
+
+```text
+mooring hash-password [--memory-mib N]
+```
+
+Asks for a password twice on the terminal and prints its argon2id hash as a `password_hash:` line
+for `auth.password_hash` or a `users` entry. The password must be at least 12 characters.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--memory-mib N` | `8` | Memory cost of the hash in MiB. Every account's hash must use the same value. |
 
 ```console
 $ mooring hash-password
-New password: ********
-Confirm password: ********
-password_hash: "$argon2id$v=19$m=8192,t=2,p=1$..."
+New password:
+Confirm password:
+password_hash: "$argon2id$v=19$m=8192,t=2,p=1$<salt>$<hash>"
 ```
 
-#### `mooring gen-totp`
+A changed hash is applied by `sudo systemctl reload mooring`.
 
-- **Purpose:** generate a TOTP secret for `auth.totp_secret` (the admin's second factor on login). It prints a **scannable QR code** to the terminal — point your authenticator app at it — plus the `otpauth://` URL and raw secret as a manual fallback.
-- **Usage:** `mooring gen-totp [--account operator] [--issuer Mooring]`
-- **Flags:** `--account <label>` (default `operator`) and `--issuer <label>` (default `Mooring`) — labels for the `otpauth://` URL.
+## `mooring gen-totp`
+
+```text
+mooring gen-totp [--account NAME] [--issuer NAME]
+```
+
+Prints a new TOTP secret as a `totp_secret:` line, then a QR code and the `otpauth://` URL for an
+authenticator app.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--account NAME` | `operator` | Account name shown in the app. |
+| `--issuer NAME` | `Mooring` | Issuer name shown in the app. |
 
 ```console
 $ mooring gen-totp
-totp_secret: "JBSWY3DPEHPK3PXP"
+totp_secret: "<base32 secret>"
 Scan this with your authenticator app:
-  <a QR code is drawn here>
+  <QR code>
 
 Or add it manually:
-otpauth://totp/Mooring:operator?secret=JBSWY3DPEHPK3PXP&issuer=Mooring&algorithm=SHA1&digits=6&period=30
+otpauth://totp/Mooring:operator?secret=<base32 secret>&issuer=Mooring&algorithm=SHA1&digits=6&period=30
 ```
 
-#### `mooring verify-key`
+A changed secret is applied by `sudo systemctl reload mooring`.
 
-- **Purpose:** confirm the configured `encryption_key` matches the database before a mismatch can corrupt data. It checks (or, on a fresh DB, initializes) a key-check sentinel.
-- **Usage:** `mooring verify-key [--config PATH]`
-- **Flags:** `--config PATH` (default `/etc/mooring/config.yaml`).
-- **When to run it:** after `gen-key`/rotation, after restoring a DB or config from backup, or any time you suspect config and DB drifted apart.
+## `mooring verify-key`
+
+```text
+sudo mooring verify-key [--config PATH]
+```
+
+Checks that `encryption_key` in `config.yaml` opens the database in `data_dir`. On a database
+without a key check it writes one. Run it after restoring a database or a `config.yaml`.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--config PATH` | `/etc/mooring/config.yaml` | The config file. |
+
+Exit status `0` when the key matches, `1` when it does not or the file or database cannot be
+opened.
 
 ```console
-$ mooring verify-key
+$ sudo mooring verify-key
 verify-key: OK — key matches the DB
 ```
 
 ---
 
-### `mooring version` / `help`
+## `mooring version`
 
-- `mooring version` — print version information (`mooring <version>`).
-- `mooring help` (also `-h`, `--help`) — print the usage summary.
+Prints the version: `mooring <version>`.
 
----
+## `mooring help`
 
-## Exit codes
-
-| Code | Meaning |
-|---|---|
-| `0` | Success. |
-| `1` | The command returned an error — a validation rejection (`validate`, `secret import`), a key/DB mismatch (`verify-key`), a wrong/corrupt archive (`restore`), a missing required flag, an unparseable flag, or any other runtime failure. The message is printed to stderr as `mooring <command>: <error>`. `doctor`: at least one check is a `fail`. `config edit`: nothing was installed. `serve`: `config.yaml` is missing or cannot be reached, a required directory is missing or not writable, or another start failure; the systemd unit starts the service again every 2 seconds. |
-| `2` | No command given, or an unknown command (the usage summary is printed to stderr). `config check`: the file is missing or unreadable, cannot be judged as this user, or wrong arguments. `config edit`: not root, no terminal, or wrong arguments. `validate`: the file is missing or unreadable, or a flag is wrong. |
-| `78` | `config check`: `config.yaml` is refused, or, run as root, the service cannot reach or read it or it belongs to another group than the service's. `serve`: `config.yaml` is refused, the service may not read it, it belongs to another group than the service's, `encryption_key` does not match the database, or `setup.enabled` is set without a working sandbox. The systemd unit does not restart on this status. |
+Prints the command list. `mooring -h` and `mooring --help` do the same. `mooring` without a
+command prints it on stderr and exits `2`.

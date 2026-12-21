@@ -1,0 +1,4 @@
+name: shop-staging
+services:
+    web:
+        image: ghcr.io/example/shop-web:1.5.0-rc1

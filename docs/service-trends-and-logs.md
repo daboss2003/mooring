@@ -1,9 +1,9 @@
-# Service trends & logs
+# Service trends and logs
 
 Each service has its own page (open an app, then a service). Alongside its status and controls, the
 page shows trend charts and a searchable log history.
 
-See also: [Errors](./errors.md) · [Scaling & self-healing](./scaling-and-self-healing.md) · [Server tab](./server-tab.md)
+See also: [Errors](./errors.md) · [Scaling and self-healing](./scaling-and-self-healing.md) · [Server tab](./server-tab.md)
 
 ---
 
@@ -27,7 +27,7 @@ Data sources:
 
 No configuration is required; the charts appear on every service page.
 
-## Log history & search
+## Log history and search
 
 **View logs** live-tails a service's output and retains nothing. **Log history** searches captured
 output.

@@ -95,7 +95,6 @@ func (s *Server) provisionManagedNtfy(w http.ResponseWriter, r *http.Request, na
 		Hostname:        hostname,
 		Upstream:        ntfy.Service + ":" + strconv.Itoa(ntfy.ContainerPort),
 		UpstreamScheme:  "http",
-		RedirectHTTP:    true,
 		SecurityHeaders: true,
 		Enabled:         true,
 	}

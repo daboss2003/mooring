@@ -1,28 +1,35 @@
 # The HTTP API
 
-Mooring serves a scoped, token-authenticated JSON API at **`/api/v1`** for automation: CI pipelines, status dashboards, scripts. It has four read endpoints and one write endpoint (deploy an app). It can't reveal secrets, mint tokens or change configuration.
+Mooring serves a JSON API at `/api/v1` for CI pipelines, status pages and scripts. It has four
+read endpoints and one write endpoint (deploy an app). Requests are authenticated with a token. The
+API does not return secrets, create tokens or change settings.
 
-See also: [`mooring token`](./cli.md#mooring-token-mint--list--revoke) · [Git deploys](./gitops.md) · [Security](./security.md)
+See also: [Command line](./cli.md) · [Deploy from Git](./gitops.md) · [Security](./security.md)
 
 ---
 
 ## Authentication
 
-- **Bearer token only.** Send `Authorization: Bearer hmt_<id>_<secret>` with each request. A request that carries a dashboard session cookie is rejected with `401`, even with a valid token. The API needs no CSRF token.
-- **Tokens are minted on the server** with [`mooring token mint`](./cli.md#mooring-token-mint--list--revoke). Every token has scopes, a CIDR set it is valid from, and an expiry. The plaintext is printed once. The dashboard can't mint tokens.
-- **Each endpoint requires one scope** (below). A request outside the token's scopes gets `403`.
-- The token's `<id>` is what `mooring token list` shows, and the API records it as the actor `api:<id>` in the audit trail.
+- Send `Authorization: Bearer hmt_<id>_<secret>` with each request. A request that carries a
+  dashboard session cookie is rejected with `401`, even with a valid token. The API needs no CSRF
+  token.
+- Create a token on the server with `sudo mooring token mint` (see [Example](#example) and the
+  [command line reference](./cli.md)). Every token has scopes, a set of CIDR ranges it is valid
+  from, and an expiry. The token is printed once. The dashboard cannot create tokens.
+- Each endpoint requires one scope (below). A request outside the token's scopes gets `403`.
+- The token's `<id>` is what `sudo mooring token list` shows. The API records it as the actor
+  `api:<id>` in the audit log.
 
 Responses are `application/json; charset=utf-8` with `Cache-Control: no-store`. Errors are `{"error": "<message>"}`.
 
 ## Endpoints
 
-| Method & path | Scope required | Returns |
+| Method and path | Scope required | Returns |
 |---|---|---|
 | `GET /api/v1/status` | `status:read` | Per-app health: `{ ok, docker_ok, apps: [{ project, services: [{ service, state, health }] }] }`. |
 | `GET /api/v1/metrics` | `metrics:read` | The host resource sample (CPU, memory, disk). |
 | `GET /api/v1/events` | `events:read` | The 100 most recent info-level events. |
-| `GET /api/v1/audit` | `audit:read` | The 100 most recent security-level events (the audit trail). |
+| `GET /api/v1/audit` | `audit:read` | The 100 most recent security-level events (the audit log). |
 | `POST /api/v1/apps/{project}/deploy` | `deploy:write:<project>` | Fetches the app's tracked branch and deploys its head. See [Deploying from CI](#deploying-from-ci). |
 
 The deploy scope names one app: a token with `deploy:write:shop` can deploy `shop` and nothing else. There is no wildcard deploy scope.
@@ -31,7 +38,9 @@ The deploy scope names one app: a token with `deploy:write:shop` can deploy `sho
 
 `POST /api/v1/apps/{project}/deploy` fetches the branch the app tracks and deploys the commit at its head, through the same pipeline as the **Deploy** button: validation, build, paced start (one service at a time), edge check. The request body is ignored (capped at 1 MiB); the commit is always the branch head at the time of the fetch.
 
-The request waits for the fetch (up to 90 seconds), then answers. The deploy itself runs in the background: the response does not wait for it to finish. Follow it on the app's **Repository** page and its **Deploy history**, on the **Activity** tab (failures), or in the audit trail.
+The request waits for the fetch (up to 90 seconds), then answers. The deploy runs in the
+background: the response does not wait for it to finish. Follow it on the app's **Repository**
+page and its **Deploy history**, on the **Activity** page (failures), or in the audit log.
 
 ### Responses
 
@@ -47,9 +56,11 @@ The request waits for the fetch (up to 90 seconds), then answers. The deploy its
 | `409` | `{"error":"deploys are paused after a rollback — resume auto-deploy or deploy from the dashboard"}` | See [After a rollback](#after-a-rollback). |
 | `409` | `{"error":"previews deploy from pull requests"}` | The app is a pull-request preview. |
 | `409` | `{"error":"this app is not deployed from a git repository — deploy it from the dashboard"}` | The app is a legacy provisioned app. |
-| `429` | `error` | More than 6 deploy requests in a minute from this token. The `Retry-After` header gives the wait in seconds. |
+| `429` | `error` | More than 6 deploy requests in a minute from this token. The response has the header `Retry-After: 60`. |
+| `500` | `{"error":"internal error"}` | Mooring could not read the app's repository settings, or the request failed for another reason. See the log. |
 | `502` | `{"error":"git fetch failed: <reason>"}` | The fetch failed. `<reason>` is the same message the Repository page shows, for example `git: authentication failed`. |
 | `503` | `error` | The write plane is disabled on this host (the message says why). |
+| `503` | `{"error":"the API is busy; retry shortly"}` | Too many tokens are being verified at once. The response has the header `Retry-After: 2`. Nothing ran; send the request again. Every endpoint can answer this. |
 
 ### Queued requests
 
@@ -57,29 +68,41 @@ The request waits for the fetch (up to 90 seconds), then answers. The deploy its
 - The waiting request runs with the token and client address of the most recent request for the app. That token is the one checked when it runs and the one recorded as the actor.
 - A waiting API request is separate from a waiting webhook for the same app. Both run, in arrival order.
 - When it runs, the request is decided by the same rules as above (up to date, history rewritten, paused after a rollback). The token must still be valid and hold the scope at that point.
-- The result of a queued request is recorded only in the audit trail, the logs and the deploy history; the caller has already had its `202`.
+- The result of a queued request is recorded only in the audit log, the logs and the deploy history; the caller has already had its `202`.
 - The queue is kept in memory. A waiting request is dropped if Mooring restarts; send it again.
 
 ### After a rollback
 
 A rollback turns auto-deploy off for the app. From then on, API deploys of the app answer `409` until either:
 
-- auto-deploy is turned on again (the **Auto-deploy** checkbox in the app's repository configuration), or
+- auto-deploy is turned on again (**Auto-deploy on webhook** on the app's **Repository** page, under **Connection**), or
 - a deploy of the app is run from the dashboard and finishes starting the new version (a deploy that only fails the final edge check counts).
 
-This also applies to a rollback made while auto-deploy was already off. A rollback that failed before it started the older version does not pause API deploys; one that failed only the final edge check does. A deploy that failed before it started the new version does not end a pause. A rollback that was interrupted (Mooring stopped while it ran) pauses API deploys until one of the two above.
+- This also applies to a rollback made while auto-deploy was already off.
+- A rollback that failed before it started the older version does not pause API deploys. One that
+  failed only the final edge check does.
+- A deploy that failed before it started the new version does not end a pause.
+- A rollback that was interrupted (Mooring stopped while it ran) pauses API deploys until one of
+  the two above.
 
-### Audit trail
+### Audit log entries
 
-Each deploy request is recorded with the action `api_deploy` and the actor `api:<token id>`: the client IP, the app (and commit, once fetched), the outcome and the reason for a refusal. Each deploy the API starts is recorded with the action `git_deploy` and the same actor when it finishes, with the outcome the dashboard records for a deploy (`ok`, or `error` with the failure). A request accepted with a token is recorded with the action `api_token_use` and the actor `api:<token id>`, at most once per token and client address every 5 minutes. Read them with `GET /api/v1/audit`.
+| Action | Actor | Written |
+|---|---|---|
+| `api_deploy` | `api:<token id>` | For each deploy request: the client IP, the app, the commit once fetched, the outcome and the reason for a refusal. |
+| `git_deploy` | `api:<token id>` | When a deploy the API started finishes: `ok`, or `error` with the failure. |
+| `api_token_use` | `api:<token id>` | For a request accepted with a token, at most once per token and client address every 5 minutes. |
+| `api_request` | `api:<token id>` | For a request refused for the token's scopes or CIDR ranges, at most once per token and kind (scope, CIDR) every 5 minutes. |
+
+Read them with `GET /api/v1/audit`.
 
 ### Example
 
-Mint a token for one app, valid from the CI runners' address range, then reload so the IP gate admits that range:
+Mint a token for one app, valid from the CI runners' address range, then reload so the allowlist admits that range at once:
 
 ```bash
-mooring token mint --scopes deploy:write:shop --cidrs 203.0.113.0/24 --ttl 2160h --label ci-shop
-systemctl reload mooring
+sudo mooring token mint --scopes deploy:write:shop --cidrs 203.0.113.0/24 --ttl 2160h --label ci-shop
+sudo systemctl reload mooring
 ```
 
 In the CI job, after pushing to the branch the app tracks:
@@ -100,6 +123,21 @@ curl -sS "https://admin.example.com/api/v1/status" \
 
 ## Notes
 
-- **The CIDR set is checked on every call.** A token presented from outside its ranges gets `403`. After minting a token, the IP gate admits its ranges only after a reload (`systemctl reload mooring`).
-- **Revoke** with `mooring token revoke --id <id>`. A revoked token is rejected on its next request.
-- **Deleting an app** removes `deploy:write:<app>` from every token. A token left with no scopes is revoked; a token with other scopes keeps them. An app connected later under the same name can't be deployed with a token minted before the delete.
+- The CIDR ranges are checked on every call. A token used from outside its ranges gets `403`.
+- The allowlist admits a new token's ranges within 2 minutes of `mooring token mint`. Run
+  `sudo systemctl reload mooring` to apply them at once.
+- Token verification runs 2 at a time. A request that waits more than 2 seconds for its turn gets
+  `503` with `Retry-After: 2`; retry it.
+- An address admitted only by a token's ranges reaches only paths under `/api/v1/`. No session is
+  used.
+- At the dashboard hostname the edge admits only addresses in `ip_allowlist` for `/api/v1`: a
+  caller there must be in `ip_allowlist` and in the token's ranges. A token's ranges alone admit a
+  caller only where the dashboard is reached without the edge.
+- Revoke a token with `sudo mooring token revoke --id <id>`. A revoked token is rejected on its
+  next request. Its ranges leave the allowlist within 2 minutes, or at once after a reload; a
+  token revoked in the dashboard leaves it at once.
+- Deleting an app removes `deploy:write:<app>` from every token. A token left with no scopes is
+  revoked; a token with other scopes keeps them. An app connected later under the same name cannot
+  be deployed with a token created before the delete.
+- `mooring token mint` flags: `--scopes` (comma-separated), `--cidrs` (comma-separated, required; a
+  range that admits every address is refused), `--ttl` (required), `--label` (a note).

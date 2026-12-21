@@ -66,12 +66,16 @@ type rolloutOpts struct {
 	// the rollout with errRolloutLocked. nil = none.
 	Lock   func() bool
 	Unlock func()
+	// SlotCheck is asked with the docker slot held, right before each docker call, so after every wait for the
+	// slot (a wait with no bound of its own): false stops the rollout with errRolloutLocked, the slot given up.
+	// nil = none.
+	SlotCheck func() bool
 	// Declared are the services of the definition being rolled out, for the name-conflict cleanup of an
 	// `up` step (nil: the app's stored definition — during a deploy that is still the previous one).
 	Declared map[string]bool
 }
 
-// errRolloutLocked: rolloutOpts.Lock refused, so the rollout stopped before its next step.
+// errRolloutLocked: rolloutOpts.Lock or SlotCheck refused, so the rollout stopped before its next step.
 var errRolloutLocked = errors.New("rollout stopped: another git operation is running")
 
 // Rollout timing (variables so tests can shrink them).
@@ -183,6 +187,18 @@ func (r *rolloutRun) run(ctx context.Context, u rolloutUnit) (bool, error) {
 	if err := r.acquire(ctx, u, sem); err != nil {
 		return false, err
 	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			sem.Release()
+			r.unlock()
+		}
+	}
+	// Intentional: deferred as well as called below. A panic in the docker call (or in recording it) would
+	// otherwise keep the only docker slot, and o.Lock, until Mooring restarts; released guards against a second
+	// Release, which would take another holder's slot.
+	defer release()
 	start := time.Now()
 	cctx, ccancel := context.WithTimeout(ctx, rolloutCallTimeout(u.st, u.copy != ""))
 	callErr := r.call(cctx, u)
@@ -193,8 +209,7 @@ func (r *rolloutRun) run(ctx context.Context, u rolloutUnit) (bool, error) {
 	// container — a compose `up` that found the service unchanged starts nothing, and a record that
 	// waits for a new container would hold every other start until it expired.
 	r.s.recordStart(r.o.App, u.st.Service, start, callErr == nil && u.copy != "")
-	sem.Release()
-	r.unlock()
+	release()
 	r.renew()
 	if callErr == nil && u.copy == "" && r.o.Started != nil {
 		r.o.Started(u.st.Service)
@@ -209,9 +224,10 @@ func (r *rolloutRun) run(ctx context.Context, u rolloutUnit) (bool, error) {
 	return true, r.settle(ctx, u, start, end)
 }
 
-// acquire returns holding o.Lock (if set) and the docker slot. While the rollout paces, it first
-// waits until the start gate admits u, then asks again under the slot: a background starter may have
-// started a container in between. All of a rollout's waiting here draws on one budget, DeployWait.
+// acquire returns holding o.Lock (if set) and the docker slot, once o.SlotCheck (if set) allowed u with the
+// slot held. While the rollout paces, it first waits until the start gate admits u, then asks again under the
+// slot: a background starter may have started a container in between. All of a rollout's waiting here draws
+// on one budget, DeployWait.
 func (r *rolloutRun) acquire(ctx context.Context, u rolloutUnit, sem *dockerexec.Semaphore) error {
 	var since, said time.Time // the current wait began; the last "waiting" line
 	stop := func() {
@@ -256,6 +272,11 @@ func (r *rolloutRun) acquire(ctx context.Context, u rolloutUnit, sem *dockerexec
 		if err := r.acquireSlot(ctx, sem); err != nil {
 			r.unlock()
 			return err
+		}
+		if r.o.SlotCheck != nil && !r.o.SlotCheck() {
+			sem.Release()
+			r.unlock()
+			return errRolloutLocked
 		}
 		if !r.waits() {
 			return nil

@@ -45,10 +45,22 @@ type Event struct {
 
 // maxUserAgent and maxActor are the most of a User-Agent and of an actor an event stores, in bytes.
 // The actor can come from a request (the username a login attempt sends).
+//
+// The other text columns are bounded too, because a request can put text in any of them: the
+// target of an allowlist denial is the request path, and a detail can quote a value a client
+// sent. An address is at most 45 bytes and an action is a short fixed name; their limits only
+// stop a caller's mistake from storing a large row.
 const (
 	maxUserAgent = 256
 	maxActor     = 256
+	maxTarget    = 256
+	maxDetail    = 1024
+	maxIP        = 64
+	maxAction    = 64
 )
+
+// cutMark ends a target or a detail that was cut.
+const cutMark = "…[cut]"
 
 // Logger writes audit events.
 type Logger struct {
@@ -103,6 +115,10 @@ func (l *Logger) Log(ctx context.Context, e Event) error {
 	}
 	e.UA = cleanField(e.UA, maxUserAgent)
 	e.Actor = cleanField(e.Actor, maxActor)
+	e.Target = cutField(e.Target, maxTarget)
+	e.Detail = cutField(e.Detail, maxDetail)
+	e.IP = cutField(e.IP, maxIP)
+	e.Action = cutField(e.Action, maxAction)
 	now := time.Now()
 	if l.now != nil {
 		now = l.now()
@@ -146,4 +162,18 @@ func cleanField(s string, max int) string {
 		b.WriteRune(r)
 	}
 	return b.String()
+}
+
+// cutField returns s when it is at most max bytes; else its longest prefix of whole characters
+// that, with cutMark appended, fits in max bytes. Unlike cleanField it keeps every character of a
+// value that fits: details carry text written by this program.
+func cutField(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	n := max - len(cutMark)
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + cutMark
 }

@@ -30,7 +30,8 @@ type Repo struct {
 	binary string // "git"; overridable in tests
 }
 
-// Open opens (creating a bare repo if needed) the per-app object store at dir.
+// Open opens (creating a bare repo if needed) the per-app object store at dir, and makes sure its
+// info/attributes neutralises the attributes that change what `git archive` writes (archiveAttributes).
 func Open(dir string) (*Repo, error) {
 	r := &Repo{dir: dir, binary: "git"}
 	if _, err := os.Stat(filepath.Join(dir, "HEAD")); err != nil {
@@ -41,7 +42,48 @@ func Open(dir string) (*Repo, error) {
 			return nil, fmt.Errorf("git: init bare: %w", e)
 		}
 	}
+	if err := writeArchiveAttributes(dir); err != nil {
+		return nil, fmt.Errorf("git: info/attributes: %w", err)
+	}
 	return r, nil
+}
+
+// archiveAttributes is the object store's info/attributes. `git archive` reads the archived commit's own
+// .gitattributes: `export-subst` makes it expand `$Format:…$` in a file (a 14-byte .env becomes the commit
+// message), `export-ignore` leaves a file out (the run dir keeps the previous release's copy). Mooring reads
+// files such as .env from the commit (CatFile) and checks them before the checkout writes the run dir from the
+// archive, so both are unset for every path: info/attributes takes precedence over every .gitattributes in a
+// commit. The other attributes a checkout applies too (text/eol, ident, working-tree-encoding, filter) are left
+// as git applies them.
+const archiveAttributes = "# Written by Mooring: the run dir gets each file of a commit as the commit holds it.\n* -export-subst -export-ignore\n"
+
+// writeArchiveAttributes makes dir/info/attributes hold archiveAttributes: unchanged when it does, else replaced
+// whole through a temporary file and a rename, so an archive running meanwhile never reads it half written.
+func writeArchiveAttributes(dir string) error {
+	info := filepath.Join(dir, "info")
+	path := filepath.Join(info, "attributes")
+	if b, err := os.ReadFile(path); err == nil && string(b) == archiveAttributes {
+		return nil
+	}
+	if err := os.MkdirAll(info, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(info, ".attributes-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, werr := f.WriteString(archiveAttributes)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Rename(tmp, path)
+	}
+	if werr != nil {
+		_ = os.Remove(tmp)
+	}
+	return werr
 }
 
 // hardenedFlags are applied to EVERY invocation (plan §7.6 red-team): no hooks,

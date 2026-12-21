@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"regexp"
 	"strings"
@@ -388,18 +389,22 @@ func (s *Store) SetState(ctx context.Context, project, state string) {
 	}
 }
 
-// RotateWebhook generates a new webhook token (returned once) + HMAC secret,
-// storing only the token hash + the encrypted secret.
-func (s *Store) RotateWebhook(ctx context.Context, project string) (token string, err error) {
+// RotateWebhook generates a new webhook URL token and a new HMAC signing secret and
+// returns both, once: only the token's hash and the sealed secret are stored, so
+// neither can be read back afterwards. The caller shows them to the operator a
+// single time; they must not reach a URL, a log line or the audit trail.
+func (s *Store) RotateWebhook(ctx context.Context, project string) (token, signingSecret string, err error) {
 	token = randToken()
-	secretKey := randToken()
-	enc, err := s.cipher.Seal([]byte(secretKey))
+	signingSecret = randToken()
+	enc, err := s.cipher.Seal([]byte(signingSecret))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	h := sha256.Sum256([]byte(token))
-	_, err = s.db.ExecContext(ctx, `UPDATE app_git SET webhook_token_hash=?, webhook_secret_enc=? WHERE project=?`, h[:], enc, project)
-	return token, err
+	if _, err = s.db.ExecContext(ctx, `UPDATE app_git SET webhook_token_hash=?, webhook_secret_enc=? WHERE project=?`, h[:], enc, project); err != nil {
+		return "", "", err
+	}
+	return token, signingSecret, nil
 }
 
 // WebhookLookup resolves a token to its project + decrypted HMAC secret.
@@ -424,4 +429,23 @@ func b2i(b bool) int {
 	return 0
 }
 
-func randToken() string { return crypto.RandomToken(32) }
+// tokenBytes is the random size of a webhook URL token and of a signing secret.
+const tokenBytes = 32
+
+func randToken() string { return crypto.RandomToken(tokenBytes) }
+
+// WebhookTokenShaped reports whether s has the form of a URL token RotateWebhook issues: unpadded
+// URL-safe base64 of tokenBytes bytes. A value of any other form is no app's token, so a caller
+// can refuse it without a lookup.
+func WebhookTokenShaped(s string) bool {
+	if len(s) != base64.RawURLEncoding.EncodedLen(tokenBytes) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}

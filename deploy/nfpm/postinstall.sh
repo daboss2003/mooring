@@ -1,8 +1,8 @@
 #!/bin/sh
 # Runs after `apt install mooring` / `dnf install mooring`. It creates the service
 # account and directories Mooring needs, but does NOT start the service — the operator
-# must first write /etc/mooring/config.yaml (the master key, login, and IP allowlist
-# are generated over SSH; see /usr/share/mooring/config.example.yaml).
+# must first write /etc/mooring/config.yaml (`sudo mooring config init` generates the
+# master key and the login over SSH; see /usr/share/mooring/config.example.yaml).
 set -e
 
 # Dedicated low-privilege service user, in the docker group so it can talk to Docker.
@@ -128,11 +128,13 @@ Mooring installed. Next steps (over SSH):
                           Caddy's official release, or upgrades an older Caddy to
                           it. The unit already grants the bind capability + creates
                           its runtime dirs, so nothing else is needed.)
-  2. Generate secrets:   mooring gen-key ; mooring hash-password
-  3. Write the config:   /etc/mooring/config.yaml
-                         (template at /usr/share/mooring/config.example.yaml)
-  4. Start it:           systemctl enable --now mooring
-  5. Verify:             mooring doctor
+  2. Write the config:   sudo mooring config init
+                         (asks a few questions and writes /etc/mooring/config.yaml
+                          with a new encryption key and your login. To write it by
+                          hand instead: sudo mooring config edit, which starts from
+                          /usr/share/mooring/config.example.yaml.)
+  3. Check the host:     sudo mooring doctor
+  4. Start it:           sudo systemctl enable --now mooring
 
 Docs: https://github.com/daboss2003/mooring/tree/main/docs
 EOF

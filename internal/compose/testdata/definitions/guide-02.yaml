@@ -1,0 +1,23 @@
+apiVersion: mooring/v1
+kind: App
+metadata:
+  slug: shop-api
+spec:
+  compose:
+    services:
+      api:
+        build:
+          language: node
+          version: "22"
+          build: npm run build
+          start: [node, dist/main.js]
+        ports:
+          - internal: 3000
+        env:
+          NODE_ENV: production
+        restart: unless-stopped
+  edge:
+    routes:
+      - hostname: api.example.com
+        service: api
+        port: 3000

@@ -1,10 +1,12 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daboss2003/mooring/internal/apitoken"
@@ -74,13 +76,13 @@ func (s *Server) requireToken(scopeFn func(*http.Request) string, h http.Handler
 		// A machine client never carries the admin session cookie; its presence means
 		// a browser is being used as a confused deputy → refuse outright.
 		if c, err := r.Cookie(s.cookieName()); err == nil && c.Value != "" {
-			s.auditAPI(r, "", audit.Deny, "session cookie presented to the API")
+			s.auditAPIUnauth(r, "", "session cookie presented to the API")
 			apiErr(w, http.StatusUnauthorized, "the API does not accept session cookies")
 			return
 		}
 		id, secret, ok := apitoken.SplitBearer(bearerToken(r.Header.Get("Authorization")))
 		if !ok {
-			s.auditAPI(r, "", audit.Deny, "missing or malformed bearer")
+			s.auditAPIUnauth(r, "", "missing or malformed bearer")
 			apiErr(w, http.StatusUnauthorized, "a valid bearer token is required")
 			return
 		}
@@ -92,10 +94,13 @@ func (s *Server) requireToken(scopeFn func(*http.Request) string, h http.Handler
 			// unknown/expired/revoked one by timing (mirrors the login dummy-hash
 			// parity; M19 review). VerifySecret itself always runs argon2 before the
 			// active check, so expired/revoked existing ids cost the same too.
-			s.apiVerifySem <- struct{}{}
+			if !s.apiVerifySlot(r.Context()) {
+				apiVerifyBusy(w)
+				return
+			}
 			_, _ = crypto.VerifyPassword(s.apiDummyHash, []byte(secret))
 			<-s.apiVerifySem
-			s.auditAPI(r, id, audit.Deny, "unknown token")
+			s.auditAPIUnauth(r, id, "unknown token")
 			apiErr(w, http.StatusUnauthorized, "invalid token")
 			return
 		}
@@ -103,24 +108,27 @@ func (s *Server) requireToken(scopeFn func(*http.Request) string, h http.Handler
 		// Bound concurrent argon2id verifications (its OWN pool, never starves login) so
 		// a flood of known-id/wrong-secret attempts from an admitted IP can't exhaust
 		// memory.
-		s.apiVerifySem <- struct{}{}
+		if !s.apiVerifySlot(r.Context()) {
+			apiVerifyBusy(w)
+			return
+		}
 		valid := rec.VerifySecret(secret, now.Unix())
 		<-s.apiVerifySem
 		if !valid {
-			s.auditAPI(r, id, audit.Deny, "invalid or expired token")
+			s.auditAPIUnauth(r, id, "invalid or expired token")
 			apiErr(w, http.StatusUnauthorized, "invalid token")
 			return
 		}
 		// The IP union admitted SOME active token's network at the gate; the presented
 		// token must itself be valid from this client's network.
 		if !prefixesContain(rec.CIDRs, ClientIP(r.Context())) {
-			s.auditAPI(r, id, audit.Deny, "token used outside its CIDR set")
+			s.auditAPIDenied(r, id, "cidr", "token used outside its CIDR set", now)
 			apiErr(w, http.StatusForbidden, "token is not valid from this network")
 			return
 		}
 		scope := scopeFn(r)
 		if !apitoken.ValidScope(scope) || !rec.Allows(scope) {
-			s.auditAPI(r, id, audit.Deny, "token lacks scope "+scope)
+			s.auditAPIDenied(r, id, "scope", "token lacks scope "+scope, now)
 			apiErr(w, http.StatusForbidden, "token lacks the required scope")
 			return
 		}
@@ -149,6 +157,79 @@ func (s *Server) auditAPI(r *http.Request, tokenID string, outcome audit.Outcome
 		Outcome: outcome, Level: audit.Security, Target: r.Method + " " + r.URL.Path, Detail: detail,
 		UA: r.UserAgent(),
 	})
+}
+
+// The API's argon2 pool admits apiVerifyConcurrency verifications at a time. A request that finds
+// it full waits at most apiVerifyWait (or until its own context ends) and at most
+// apiVerifyMaxWaiters requests wait at once; past either bound the answer is 503 with
+// Retry-After, so the queue in front of the pool is bounded in both time and size.
+var (
+	apiVerifyWait       = 2 * time.Second
+	apiVerifyMaxWaiters = int32(64)
+	apiVerifyWaiting    atomic.Int32 // process-wide, like apiTokenUseSeen (one Server per process)
+)
+
+// apiVerifySlot takes a slot in the API's argon2 pool; the caller releases it (<-s.apiVerifySem).
+// It reports false when no slot came free within the bounds above.
+func (s *Server) apiVerifySlot(ctx context.Context) bool {
+	select {
+	case s.apiVerifySem <- struct{}{}:
+		return true
+	default:
+	}
+	if apiVerifyWaiting.Add(1) > apiVerifyMaxWaiters {
+		apiVerifyWaiting.Add(-1)
+		return false
+	}
+	defer apiVerifyWaiting.Add(-1)
+	t := time.NewTimer(apiVerifyWait)
+	defer t.Stop()
+	select {
+	case s.apiVerifySem <- struct{}{}:
+		return true
+	case <-t.C:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// apiVerifyBusy answers a request the verify pool had no room for. Nothing about the token has
+// been decided, so the answer is the same for a valid, a wrong and an unknown one.
+func apiVerifyBusy(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "2")
+	apiErr(w, http.StatusServiceUnavailable, "the API is busy; retry shortly")
+}
+
+// apiTokenDenySeen de-duplicates the audit rows of a VALID token's denials (wrong scope, or used
+// from outside its own CIDR set), as apiTokenUseSeen does for its successes.
+var apiTokenDenySeen = newSeenWindow(tokenUseWindow, tokenUseMaxKeys)
+
+// auditAPIDenied records a valid token's denial at most once per token and reason per
+// tokenUseWindow; the first one is always written.
+// Intentional: the key is the token and the KIND of denial (reason: "scope" or "cidr"), not the
+// detail. The scope in the detail comes from the request path, so a key that included it would
+// let the holder of one token write a row per request by varying the path.
+func (s *Server) auditAPIDenied(r *http.Request, tokenID, reason, detail string, now time.Time) {
+	if !apiTokenDenySeen.first(tokenID+"|"+reason, now) {
+		return
+	}
+	s.auditAPI(r, tokenID, audit.Deny, detail+" (further denials of this kind for this token are not recorded for "+tokenUseWindow.String()+")")
+}
+
+// auditAPIUnauth records an API request refused before a bearer verified (a session cookie, no
+// bearer, an unknown or wrong one). A caller outside ip_allowlist (admitted by a token's CIDR set)
+// can cause these without any credential, so its rows are written within the address's
+// outside-audit budget; a caller inside ip_allowlist gets a row for every refusal.
+func (s *Server) auditAPIUnauth(r *http.Request, tokenID, detail string) {
+	if fromOutside(r.Context()) {
+		ok, note := s.outsideAudit.admit(ClientIP(r.Context()))
+		if !ok {
+			return
+		}
+		detail += note
+	}
+	s.auditAPI(r, tokenID, audit.Deny, detail)
 }
 
 // A successful bearer request is audited (api_token_use) at most once per token and client

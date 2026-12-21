@@ -181,6 +181,7 @@ func TestRenderCatchAll(t *testing.T) {
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
+	out = serveOnly(t, out) // the http:// redirects are pinned in render_redirect_test.go
 	var doc struct {
 		Apps struct {
 			HTTP struct {
@@ -580,6 +581,7 @@ func TestRenderPathRoutesMostSpecificFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	out = serveOnly(t, out) // each route's redirect sits right before it (render_redirect_test.go)
 	var doc struct {
 		Apps struct {
 			HTTP struct {

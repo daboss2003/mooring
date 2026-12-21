@@ -18,7 +18,7 @@ func TestRenderDNS01Wildcard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := string(out)
+	s := string(serveOnly(t, out)) // a route's redirect names its host too; counted below is the serving route
 	// The wildcard subject is issued via DNS-01 with the provider + token.
 	for _, want := range []string{`"*.mooring.example.com"`, `"challenges"`, `"dns"`, `"cloudflare"`, `"tok-secret"`} {
 		if !strings.Contains(s, want) {
@@ -102,7 +102,7 @@ func TestRenderMultipleWildcards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := string(out)
+	s := string(serveOnly(t, out)) // a route's redirect names its host too; counted below is the serving route
 	// Both wildcards present, each with its own provider + token.
 	for _, want := range []string{`"*.prod.example.com"`, `"*.staging.example.com"`, `"cloudflare"`, `"tok-prod"`, `"route53"`, `"tok-stg"`} {
 		if !strings.Contains(s, want) {

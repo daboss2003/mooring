@@ -37,14 +37,17 @@ var (
 
 // Route is one operator-desired edge vhost (Layer 1, from app_routes).
 type Route struct {
-	id              int64 // row id (RouteStore-managed)
-	AppID           string
-	Hostname        string
-	Upstream        string   // host:port of the app endpoint (single-replica)
-	Pool            []string // host:port of each live replica (M14 auto-scaling); overrides Upstream when set
-	UpstreamScheme  string   // http | https
-	PathPrefix      string
-	RedirectHTTP    bool
+	id             int64 // row id (RouteStore-managed)
+	AppID          string
+	Hostname       string
+	Upstream       string   // host:port of the app endpoint (single-replica)
+	Pool           []string // host:port of each live replica (M14 auto-scaling); overrides Upstream when set
+	UpstreamScheme string   // http | https
+	PathPrefix     string
+	// PlainHTTP is the opt-out from the http:// → https:// redirect: true only when the app's
+	// mooring.yaml says redirect_http: false on this route (app_routes.http_plain). The zero value
+	// redirects, so a route stored before the redirect existed redirects too.
+	PlainHTTP       bool
 	HSTS            bool
 	SecurityHeaders bool
 	Enabled         bool
@@ -661,6 +664,7 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 	trusted := len(trustedRanges) > 0
 
 	var httpRoutes []caddyRoute
+	var webhookRoutes []caddyRoute // the dashboard hostname's /webhook/ routes, placed after the block route
 	var subjects []string
 	seen := map[string]bool{}
 	subjectCA := map[string]string{} // hostname -> CA name ("" / absent = default issuer)
@@ -695,6 +699,12 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 			}
 			adminRanges = append(adminRanges, p.String())
 		}
+		// The dashboard is never served over plain HTTP: an allowlisted peer's http:// request is
+		// redirected before the proxy route below. No X-Forwarded-Proto exemption here, with trusted
+		// proxies or without: the dashboard's gate is the TCP peer and a proxied dashboard is not
+		// supported. Any other peer falls through as before (the block route, a claimed-host 404,
+		// Caddy's own redirect) and reaches no dashboard content either.
+		httpRoutes = append(httpRoutes, httpsRedirectRoute(caddyMatch{Host: []string{ah}, RemoteIP: &caddyRemoteIP{Ranges: adminRanges}}, nil))
 		httpRoutes = append(httpRoutes, caddyRoute{
 			// Intentional: remote_ip and the remote.host X-Forwarded-For are the TCP peer even with
 			// edge.trusted_proxies — never client_ip / {http.vars.client_ip}, which a trusted proxy
@@ -708,13 +718,39 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 			}},
 			Terminal: true,
 		})
+		// Webhooks: a POST for /webhook/<token> or /webhook/pr/<token> on the dashboard hostname
+		// reaches the dashboard from ANY address (CI runners and GitHub have no fixed addresses to
+		// allowlist). The dashboard exempts those two endpoints from ip_allowlist itself and checks
+		// each call's signature; every other request on this hostname still needs the allowlisted
+		// route above. Same pinned upstream and the same X-Forwarded-For (the TCP peer, overwritten)
+		// as the allowlisted route: the dashboard's per-address limits and audit see the real peer.
+		// No ranges here, so an ip_allowlist reload leaves these routes as they are. Over http:// the
+		// call is redirected like the rest of the hostname. Emitted after the block route: a blocked
+		// address gets its 403, not the webhook.
+		hook := webhookTarget()
+		hook.Host = []string{ah}
+		post := hook
+		post.Method = []string{"POST"}
+		webhookRoutes = []caddyRoute{
+			httpsRedirectRoute(hook, nil),
+			{
+				Match: []caddyMatch{post},
+				Handle: []caddyHandler{{
+					Handler:   "reverse_proxy",
+					Upstreams: []caddyUpstream{{Dial: base.AdminUpstream}},
+					Headers:   xffOverwrite(),
+				}},
+				Terminal: true,
+			},
+		}
 		subjects = append(subjects, ah)
 		seen[ah] = true
 	}
 
 	// The block list: one deny route right after the admin vhost, so a block never reaches the
-	// dashboard (the allowlisted peer matches the admin route first) and covers every app route,
-	// cert-only shadow and catch-all after it. ACME HTTP-01 is answered before any route.
+	// dashboard (the allowlisted peer matches the admin routes first) and covers the dashboard's
+	// webhook routes, every app route, its http:// redirect, cert-only shadow and catch-all after it. ACME HTTP-01 is answered before
+	// any route.
 	if blocked, _ := filterBlocked(base); len(blocked) > 0 {
 		ranges := make([]string, len(blocked))
 		for i, p := range blocked {
@@ -731,6 +767,7 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 		}
 		httpRoutes = append(httpRoutes, caddyRoute{Match: []caddyMatch{m}, Handle: []caddyHandler{blockedHandler()}, Terminal: true})
 	}
+	httpRoutes = append(httpRoutes, webhookRoutes...)
 
 	// A host's certificate issuer comes from its first enabled route in the caller's order,
 	// independent of the specificity ordering below.
@@ -765,21 +802,31 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 		} else if r.PathPrefix != "" {
 			match.Path = []string{"/*"}
 		}
+		// The route's http:// → https:// redirect, tried before the route itself: same host and path
+		// set, so a path this route does not serve keeps its own route's choice. Left out only when
+		// mooring.yaml says redirect_http: false.
+		var own []caddyRoute
+		if !r.PlainHTTP {
+			own = append(own, httpsRedirectRoute(match, trustedRanges))
+		}
 		var handlers []caddyHandler
 		if r.SecurityHeaders || r.HSTS {
-			handlers = append(handlers, caddyHandler{Handler: "headers", Response: &caddyHeaderOps{Set: securityHeaderBundle(r)}})
+			handlers = append(handlers, caddyHandler{Handler: "headers", Response: &caddyHeaderOps{Set: securityHeaderBundle()}})
+		}
+		if r.HSTS {
+			handlers = append(handlers, hstsHandler(trustedRanges))
 		}
 		dials := r.dials()
 		if r.Unroutable || len(dials) == 0 {
 			// No container to dial: answer 503 for this host (and keep its certificate renewing).
 			handlers = append(handlers, unavailableHandler())
-			rt := caddyRoute{Match: []caddyMatch{match}, Handle: handlers, Terminal: true}
+			own = append(own, caddyRoute{Match: []caddyMatch{match}, Handle: handlers, Terminal: true})
 			if r.CatchAll {
-				catchAllRoutes = append(catchAllRoutes, rt)
+				catchAllRoutes = append(catchAllRoutes, own...)
 				catchAllApexes = append(catchAllApexes, strings.TrimPrefix(h, "*."))
 				continue
 			}
-			httpRoutes = append(httpRoutes, rt)
+			httpRoutes = append(httpRoutes, own...)
 			if !seen[h] {
 				subjects = append(subjects, h)
 				seen[h] = true
@@ -812,15 +859,15 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 			rp.Transport = map[string]any{"protocol": "http", "tls": tls}
 		}
 		handlers = append(handlers, rp)
-		rt := caddyRoute{Match: []caddyMatch{match}, Handle: handlers, Terminal: true}
+		own = append(own, caddyRoute{Match: []caddyMatch{match}, Handle: handlers, Terminal: true})
 		if r.CatchAll {
 			// No ACME subject: `*.apex` is served by the namespace's DNS-01 wildcard (base.Wildcards),
 			// not a per-name cert. Held back so cert-only shadow 404s render before it.
-			catchAllRoutes = append(catchAllRoutes, rt)
+			catchAllRoutes = append(catchAllRoutes, own...)
 			catchAllApexes = append(catchAllApexes, strings.TrimPrefix(h, "*."))
 			continue
 		}
-		httpRoutes = append(httpRoutes, rt)
+		httpRoutes = append(httpRoutes, own...)
 		if !seen[h] {
 			subjects = append(subjects, h)
 			seen[h] = true
@@ -1063,14 +1110,108 @@ func appProxyHeaders(trusted bool) *caddyProxyHeaders {
 	}}}
 }
 
-func securityHeaderBundle(r Route) map[string][]string {
-	set := map[string][]string{
+func securityHeaderBundle() map[string][]string {
+	return map[string][]string{
 		"X-Content-Type-Options": {"nosniff"},
 		"Referrer-Policy":        {"no-referrer"},
 	}
-	if r.HSTS {
-		// HSTS is only ever sent on the HTTPS vhost Caddy serves for a managed host.
-		set["Strict-Transport-Security"] = []string{"max-age=31536000; includeSubDomains"}
+}
+
+const (
+	// webhookURI is the only request target on the dashboard hostname the edge passes on from an
+	// address outside ip_allowlist: the dashboard's two signed webhook endpoints (POST
+	// /webhook/{token} and POST /webhook/pr/{token}) and nothing after the token — no further
+	// segment, trailing slash, query string, ";" or "%". A token is unpadded URL-safe base64
+	// (gitstore: 32 random bytes, 43 characters). The length is a range around that, not the exact
+	// figure, so a change of the generator's size within it needs no change here: 16 keeps short
+	// guesses and words such as "pr" out, 128 bounds what is passed on.
+	webhookURI = `^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$`
+	// requestURIPlaceholder is the request target as Caddy holds it: the path as the client sent it
+	// (percent-encoding kept; a byte that may not stand unencoded in a path is shown encoded) and the
+	// query string. Nothing is decoded or cleaned.
+	requestURIPlaceholder = "{http.request.uri}"
+	// acmeChallengeURI is the only request target an ACME CA fetches for an HTTP-01 challenge (RFC 8555
+	// §8.3), always over plain HTTP: the challenge directory and one token. A token is base64url, so
+	// no "/", ".", ";", "\", "%" and no query string.
+	acmeChallengeURI = `^/\.well-known/acme-challenge/[A-Za-z0-9_-]+$`
+	// httpsRedirectLocation is the only Location the edge redirects to: Caddy's own placeholders for
+	// the request's host (without its port) and URI. The host is one the route's host matcher
+	// accepted, so the redirect can't be pointed at a name the route does not serve.
+	httpsRedirectLocation = "https://{http.request.host}{http.request.uri}"
+	// forwardedProtoHeader is the header a CDN or proxy reports the visitor's scheme in.
+	forwardedProtoHeader = "X-Forwarded-Proto"
+)
+
+// forwardedHTTPS matches a request a trusted proxy says the visitor made over HTTPS: the TCP peer
+// (remote_ip, never client_ip) is in edge.trusted_proxies AND it sent X-Forwarded-Proto: https. From
+// any other peer the header is client-written and matches nothing.
+func forwardedHTTPS(trustedRanges []string) caddyMatch {
+	return caddyMatch{
+		RemoteIP: &caddyRemoteIP{Ranges: trustedRanges},
+		Header:   map[string][]string{forwardedProtoHeader: {"https"}},
 	}
-	return set
+}
+
+// acmeChallenge matches a request whose target is exactly /.well-known/acme-challenge/<token>.
+//
+// Intentional: a regular expression on the request target as sent, not a path matcher on
+// /.well-known/acme-challenge/*. Caddy's path matcher compares the decoded, cleaned path, so
+// "..;/..;/admin", "..\..\admin" and "..%5c..%5cadmin" under the challenge directory matched it and
+// reached the app over plain HTTP with the target as sent; an app that reads ";" or "\" as a path
+// separator then served another path without TLS. Everything but a single token is redirected.
+func acmeChallenge() caddyMatch {
+	return caddyMatch{VarsRegexp: map[string]caddyRegexp{requestURIPlaceholder: {Pattern: acmeChallengeURI}}}
+}
+
+// webhookTarget matches a request whose target is exactly /webhook/<token> or /webhook/pr/<token>.
+//
+// Intentional: a regular expression on the request target as sent, not a path matcher on
+// /webhook/*. Caddy's path matcher compares the decoded, cleaned path, so
+// /apps/..%2Fwebhook%2Fx/deploy and /webhook%2Fx matched it; the proxy then sent the target as it
+// came, and the dashboard routes on the escaped path, where those are /apps/{id}/deploy and a
+// one-segment path: ordinary dashboard routes, reached from an address outside ip_allowlist. With the
+// target as sent there is one reading of it, and it is the one the dashboard routes.
+func webhookTarget() caddyMatch {
+	return caddyMatch{VarsRegexp: map[string]caddyRegexp{requestURIPlaceholder: {Pattern: webhookURI}}}
+}
+
+// httpsRedirectRoute answers a request that arrived without TLS and matches match with a permanent
+// redirect to https:// on the same host and URI. Two kinds of request are left to the routes after
+// it, exactly as if this route did not exist:
+//   - an ACME HTTP-01 fetch (acmeChallenge), so certificate issuance over port 80 never depends on
+//     it (Caddy answers a challenge it is solving before any route; another token goes on);
+//   - with trusted proxies, a request forwardedHTTPS matches: the visitor is already on HTTPS and
+//     the proxy connects to the edge over HTTP, so a redirect would loop.
+func httpsRedirectRoute(match caddyMatch, trustedRanges []string) caddyRoute {
+	m := match
+	m.Protocol = "http"
+	m.Not = []caddyMatch{acmeChallenge()}
+	if len(trustedRanges) > 0 {
+		m.Not = append(m.Not, forwardedHTTPS(trustedRanges))
+	}
+	return caddyRoute{
+		Match: []caddyMatch{m},
+		Handle: []caddyHandler{{
+			Handler:       "static_response",
+			StatusCode:    308,
+			StaticHeaders: map[string][]string{"Location": {httpsRedirectLocation}},
+		}},
+		Terminal: true,
+	}
+}
+
+// hstsHandler sets Strict-Transport-Security only on a response the visitor receives over HTTPS: the
+// request arrived with TLS, or a trusted proxy forwarded it as HTTPS (forwardedHTTPS). A plain-HTTP
+// response never carries it (browsers ignore it there).
+func hstsHandler(trustedRanges []string) caddyHandler {
+	when := []caddyMatch{{Protocol: "https"}}
+	if len(trustedRanges) > 0 {
+		when = append(when, forwardedHTTPS(trustedRanges))
+	}
+	return caddyHandler{Handler: "subroute", Routes: []caddyRoute{{
+		Match: when,
+		Handle: []caddyHandler{{Handler: "headers", Response: &caddyHeaderOps{Set: map[string][]string{
+			"Strict-Transport-Security": {"max-age=31536000; includeSubDomains"},
+		}}}},
+	}}}
 }

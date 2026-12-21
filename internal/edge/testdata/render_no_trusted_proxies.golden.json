@@ -57,6 +57,116 @@
                       "203.0.113.0/24",
                       "2001:db8::/32"
                     ]
+                  },
+                  "protocol": "http",
+                  "not": [
+                    {
+                      "vars_regexp": {
+                        "{http.request.uri}": {
+                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 308,
+                  "headers": {
+                    "Location": [
+                      "https://{http.request.host}{http.request.uri}"
+                    ]
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "admin.example.com"
+                  ],
+                  "remote_ip": {
+                    "ranges": [
+                      "203.0.113.0/24",
+                      "2001:db8::/32"
+                    ]
+                  }
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "127.0.0.1:9001"
+                    }
+                  ],
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "X-Forwarded-For": [
+                          "{http.request.remote.host}"
+                        ]
+                      }
+                    }
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "admin.example.com"
+                  ],
+                  "protocol": "http",
+                  "vars_regexp": {
+                    "{http.request.uri}": {
+                      "pattern": "^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$"
+                    }
+                  },
+                  "not": [
+                    {
+                      "vars_regexp": {
+                        "{http.request.uri}": {
+                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 308,
+                  "headers": {
+                    "Location": [
+                      "https://{http.request.host}{http.request.uri}"
+                    ]
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "admin.example.com"
+                  ],
+                  "method": [
+                    "POST"
+                  ],
+                  "vars_regexp": {
+                    "{http.request.uri}": {
+                      "pattern": "^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$"
+                    }
                   }
                 }
               ],
@@ -86,6 +196,37 @@
                 {
                   "host": [
                     "shop.example.com"
+                  ],
+                  "protocol": "http",
+                  "not": [
+                    {
+                      "vars_regexp": {
+                        "{http.request.uri}": {
+                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 308,
+                  "headers": {
+                    "Location": [
+                      "https://{http.request.host}{http.request.uri}"
+                    ]
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "shop.example.com"
                   ]
                 }
               ],
@@ -97,14 +238,35 @@
                       "Referrer-Policy": [
                         "no-referrer"
                       ],
-                      "Strict-Transport-Security": [
-                        "max-age=31536000; includeSubDomains"
-                      ],
                       "X-Content-Type-Options": [
                         "nosniff"
                       ]
                     }
                   }
+                },
+                {
+                  "handler": "subroute",
+                  "routes": [
+                    {
+                      "match": [
+                        {
+                          "protocol": "https"
+                        }
+                      ],
+                      "handle": [
+                        {
+                          "handler": "headers",
+                          "response": {
+                            "set": {
+                              "Strict-Transport-Security": [
+                                "max-age=31536000; includeSubDomains"
+                              ]
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  ]
                 },
                 {
                   "handler": "reverse_proxy",
@@ -121,6 +283,41 @@
                         ]
                       }
                     }
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "api.apps.example.com"
+                  ],
+                  "path": [
+                    "/socket.io",
+                    "/socket.io/*"
+                  ],
+                  "protocol": "http",
+                  "not": [
+                    {
+                      "vars_regexp": {
+                        "{http.request.uri}": {
+                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 308,
+                  "headers": {
+                    "Location": [
+                      "https://{http.request.host}{http.request.uri}"
+                    ]
                   }
                 }
               ],
@@ -178,6 +375,37 @@
                 {
                   "host": [
                     "api.apps.example.com"
+                  ],
+                  "protocol": "http",
+                  "not": [
+                    {
+                      "vars_regexp": {
+                        "{http.request.uri}": {
+                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 308,
+                  "headers": {
+                    "Location": [
+                      "https://{http.request.host}{http.request.uri}"
+                    ]
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "api.apps.example.com"
                   ]
                 }
               ],
@@ -223,6 +451,37 @@
                 {
                   "host": [
                     "vault.lan"
+                  ],
+                  "protocol": "http",
+                  "not": [
+                    {
+                      "vars_regexp": {
+                        "{http.request.uri}": {
+                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 308,
+                  "headers": {
+                    "Location": [
+                      "https://{http.request.host}{http.request.uri}"
+                    ]
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "vault.lan"
                   ]
                 }
               ],
@@ -248,6 +507,37 @@
                         ]
                       }
                     }
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "down.example.com"
+                  ],
+                  "protocol": "http",
+                  "not": [
+                    {
+                      "vars_regexp": {
+                        "{http.request.uri}": {
+                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 308,
+                  "headers": {
+                    "Location": [
+                      "https://{http.request.host}{http.request.uri}"
+                    ]
                   }
                 }
               ],
@@ -435,6 +725,116 @@
                       "203.0.113.0/24",
                       "2001:db8::/32"
                     ]
+                  },
+                  "protocol": "http",
+                  "not": [
+                    {
+                      "vars_regexp": {
+                        "{http.request.uri}": {
+                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 308,
+                  "headers": {
+                    "Location": [
+                      "https://{http.request.host}{http.request.uri}"
+                    ]
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "admin.example.com"
+                  ],
+                  "remote_ip": {
+                    "ranges": [
+                      "203.0.113.0/24",
+                      "2001:db8::/32"
+                    ]
+                  }
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "127.0.0.1:9001"
+                    }
+                  ],
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "X-Forwarded-For": [
+                          "{http.request.remote.host}"
+                        ]
+                      }
+                    }
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "admin.example.com"
+                  ],
+                  "protocol": "http",
+                  "vars_regexp": {
+                    "{http.request.uri}": {
+                      "pattern": "^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$"
+                    }
+                  },
+                  "not": [
+                    {
+                      "vars_regexp": {
+                        "{http.request.uri}": {
+                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 308,
+                  "headers": {
+                    "Location": [
+                      "https://{http.request.host}{http.request.uri}"
+                    ]
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "admin.example.com"
+                  ],
+                  "method": [
+                    "POST"
+                  ],
+                  "vars_regexp": {
+                    "{http.request.uri}": {
+                      "pattern": "^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$"
+                    }
                   }
                 }
               ],

@@ -1,0 +1,17 @@
+apiVersion: mooring/v1
+kind: App
+metadata:
+  slug: hello
+spec:
+  compose:
+    services:
+      web:
+        image: nginx:1.27
+        ports:
+          - internal: 80
+        restart: unless-stopped
+  edge:
+    routes:
+      - hostname: hello.example.com
+        service: web
+        port: 80

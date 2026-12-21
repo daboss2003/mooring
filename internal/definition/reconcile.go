@@ -181,6 +181,10 @@ func toProvisionHealthcheck(h *Healthcheck) *provision.Healthcheck {
 // already-stored canonical that breaks it unreadable; a rule added here only stops new input.
 // d must already have passed Parse.
 func ValidateForSubmit(d *Definition) error {
+	// ParseNamed has run these already for a file (with its line); here for every other new input.
+	if err := d.Spec.validateNewInput(); err != nil {
+		return err
+	}
 	if cycle := d.Spec.DependencyCycle(); cycle != nil {
 		return fmt.Errorf("depends_on has a cycle: %s", strings.Join(cycle, " → "))
 	}
@@ -205,12 +209,12 @@ func Validate(d *Definition, runDir string, env compose.Env, protectedPaths []st
 	if err := ValidateForSubmit(d); err != nil {
 		return err
 	}
-	raw, err := ComposeBytes(d)
+	raw, err := ComposeBytes(withPlaceholderCertHosts(d))
 	if err != nil {
 		return fmt.Errorf("compose: %w", err)
 	}
 	if res := compose.ValidateBytes(raw, env, runDir, compose.Options{ProtectedPaths: protectedPaths}); !res.OK() {
-		return fmt.Errorf("§5.6 compose validation failed: %s", res.Violations[0].String())
+		return fmt.Errorf("compose validation failed: %s", res.Violations[0].String())
 	}
 	// §6.2 edge gate: each route's upstream is a selector (service:port) resolved
 	// against THIS app's containers — validated like any Layer-1 route (no
@@ -251,9 +255,9 @@ func Validate(d *Definition, runDir string, env compose.Env, protectedPaths []st
 		catchAll := strings.HasPrefix(host, "*.")
 		if host == "" && r.Subdomain != "" {
 			if r.Subdomain == "*" {
-				host, catchAll = "*.subdomain.invalid", true
+				host, catchAll = "*"+placeholderApex, true
 			} else {
-				host = r.Subdomain + ".subdomain.invalid"
+				host = r.Subdomain + placeholderApex
 			}
 		}
 		er := edge.Route{
@@ -263,16 +267,43 @@ func Validate(d *Definition, runDir string, env compose.Env, protectedPaths []st
 			PathPrefix:      r.PathPrefix,
 			HSTS:            r.HSTS,
 			SecurityHeaders: r.SecurityHeaders,
-			RedirectHTTP:    r.RedirectHTTP,
+			PlainHTTP:       !r.RedirectsHTTP(),
 			LB:              r.LB,
 			Enabled:         true,
 			CatchAll:        catchAll,
 		}
 		if err := edge.ValidateRoute(er); err != nil {
-			return fmt.Errorf("§6.2 edge route %q: %w", host, err)
+			return fmt.Errorf("edge route %q: %w", host, err)
 		}
 	}
 	return nil
+}
+
+// placeholderApex stands in for the apex of the namespace a subdomain shorthand expands under: it
+// lives in config.yaml, which Validate does not read. A deploy forms <subdomain>.<apex> instead.
+const placeholderApex = ".subdomain.invalid"
+
+// withPlaceholderCertHosts returns d with each subdomain cert binding given the hostname
+// <subdomain>.subdomain.invalid, as a deploy expands it (with the real apex) before it generates the
+// compose: the certificate directory Mooring mounts is named after that hostname. d is not changed.
+func withPlaceholderCertHosts(d *Definition) *Definition {
+	cp := *d
+	cp.Spec.Compose.Services = make(map[string]Service, len(d.Spec.Compose.Services))
+	for name, svc := range d.Spec.Compose.Services {
+		cbs := make([]CertBinding, len(svc.CertBindings))
+		copy(cbs, svc.CertBindings)
+		for i := range cbs {
+			if cbs[i].Hostname == "" && cbs[i].Subdomain != "" {
+				cbs[i].Hostname = cbs[i].Subdomain + placeholderApex
+				cbs[i].Subdomain, cbs[i].BaseDomain = "", ""
+			}
+		}
+		if svc.CertBindings != nil {
+			svc.CertBindings = cbs
+		}
+		cp.Spec.Compose.Services[name] = svc
+	}
+	return &cp
 }
 
 // Plan is the diff between the live canonical (current) and a desired definition.

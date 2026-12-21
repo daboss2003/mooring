@@ -1,0 +1,22 @@
+apiVersion: mooring/v1
+kind: App
+metadata:
+  slug: shop-api
+spec:
+  compose:
+    services:
+      api:
+        image: ghcr.io/example/shop-api:1.4.0
+        ports:
+          - internal: 3000
+        healthcheck:
+          test: [wget, -qO-, http://localhost:3000/health]
+          interval: 10s
+          timeout: 5s
+          retries: 3
+          start_period: 60s
+        self_healing:
+          on_unhealthy: notify
+      cache:
+        image: redis:7.4
+        healthcheck: [redis-cli, ping]

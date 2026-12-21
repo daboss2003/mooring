@@ -155,7 +155,8 @@ func TestSemanticNeverShowsAValue(t *testing.T) {
 		{"block scalar", "bind_addr: |\n  " + marker + "\n", "bind_addr", "bind_addr: …"},
 		{"folded scalar", "bind_addr: >-\n  " + marker + "\n", "bind_addr", "bind_addr: …"},
 		{"quoted key", "\"bind_addr\": " + marker + "\n", "bind_addr", "…"},
-		{"merged from an anchor", "extra: &b\n  mode: " + marker + "\nedge:\n  <<: *b\n", "edge.mode", "  mode: …"},
+		{"merged from an anchor", "extra: &b\n  mode: " + marker + "\nedge:\n  <<: *b\n", "edge.mode", "  <<: …"},
+		{"through an alias", "extra: &b\n  mode: " + marker + "\nedge: *b\n", "edge.mode", "edge: …"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

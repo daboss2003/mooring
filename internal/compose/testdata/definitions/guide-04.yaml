@@ -1,0 +1,29 @@
+apiVersion: mooring/v1
+kind: App
+metadata:
+  slug: shop
+spec:
+  compose:
+    services:
+      web:
+        image: ghcr.io/example/shop-web:1.4.0
+        ports:
+          - internal: 8080
+      api:
+        image: ghcr.io/example/shop-api:1.4.0
+        ports:
+          - internal: 3000
+  edge:
+    routes:
+      - hostname: shop.example.com
+        service: web
+        port: 8080
+        hsts: true
+      - hostname: shop.example.com
+        path_prefix: /api
+        service: api
+        port: 3000
+      - subdomain: admin
+        service: web
+        port: 8080
+        security_headers: true

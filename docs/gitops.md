@@ -1,138 +1,44 @@
-# Deploy from a Git repo
+# Deploy from Git
 
-Connect a repository and Mooring watches it for new commits, shows you what changed, and deploys exactly the commit you reviewed when you click **Deploy**. A push never deploys itself unless you ask it to.
+How to connect a Git repository to Mooring, deploy a commit, turn on auto-deploy, roll back, run a
+preview per pull request and delete an app.
 
-See also: [Deploy your first app](./first-steps.md) · [Secrets & config files](./config-files-and-secrets.md)
+See also: [Write a `mooring.yaml`](./app-guide.md) · [`mooring.yaml` reference](./definition-file.md)
+· [The HTTP API](./api.md) · [Security](./security.md)
 
 ---
 
-## Connecting a repository
+## Before you start
 
-In the dashboard, click **Connect repo**. Two ways in:
+- The repository has a `mooring.yaml` at its root. See [the app guide](./app-guide.md).
+- Connecting a repository, changing its connection, the webhook, previews, deleting a deploy and
+  deleting an app need the `owner` role. Fetching, deploying and rolling back need `deployer` or
+  `owner`.
+- For a private repository you need a deploy key or an access token, or the GitHub connection
+  below.
 
-**Connect with GitHub (one click).** If GitHub is set up (see below), click **Connect with GitHub**, authorize, and pick a repo. If the repo has **more than one branch**, Mooring asks which branch to deploy (defaulting to the repo's default branch) so its first fetch reads `mooring.yaml` from the branch you mean — a single-branch repo skips the question. Mooring creates a read-only deploy key for the repo automatically — you copy nothing.
+Mooring only fetches from the repository. It never pushes to it.
 
-**Connect any repo.** Provide:
+## Set up Connect with GitHub
 
-- the **repository URL** and **branch**,
-- for a **private** repo, a deploy key or access token.
+Optional. With it, the dashboard lists your GitHub repositories and installs a read-only deploy key
+on the one you pick. Without it, connect a repository by URL.
 
-Credentials are stored encrypted and never appear in the UI or logs.
+1. In GitHub, open **Settings → Developer settings → OAuth Apps → New OAuth App** and fill in:
 
-Either way, **you don't type an app name** — Mooring reads the repo's mooring file(s) and takes the app's slug from `metadata.slug`. If the repo has [more than one mooring file](#several-apps-from-one-repo), you pick which one to deploy next. (Only the scaffold case — a repo with *no* `mooring.yaml` — asks you for a name.)
-
-Your repo carries a **`mooring.yaml`** (see [the definition file](./definition-file.md)) describing the app — its services, build, env, edge routes, config files, and cert bindings. **That file is the single source of truth for the app's structure.** Mooring reads it, **generates the `docker-compose.yml` and any Dockerfiles**, and deploys — you never commit a compose file or a Dockerfile. Only `mooring.yaml` and `mooring.<variant>.yaml` files at the repo root are read. If the repo has no mooring file at all, Mooring scaffolds a default from the stack it detects (e.g. a Node or Go project) so the first deploy still works; commit a real `mooring.yaml` when you want full control. A repo whose only mooring file is in a subfolder fails to deploy instead.
-
-A deploy checks out the commit's files into the app's directory. The files of one commit can add up to at most 1 GiB; a larger commit fails with `the commit's files are larger than 1 GiB`. Files marked `export-ignore` in the repo's `.gitattributes` are not checked out.
-
-### Several apps from one repo
-
-One repo can hold **several mooring files** — the plain `mooring.yaml` plus named variants like `mooring.staging.yaml` and `mooring.prod.yaml` — and **each one becomes its own deployed app**. When you connect a repo with more than one, Mooring shows a **chooser**: the plain `mooring.yaml` is the default, and variants are labelled by the text between `mooring.` and `.yaml` (`staging`, `prod`, …). Pick one to deploy now; connect the repo again to add another.
-
-Each app's **identity (its slug) comes from that file's `metadata.slug`** — so give each variant a distinct slug (e.g. `myapp-staging`, `myapp-prod`). If the slug you pick already names a connected app, Mooring just opens it instead of overwriting — connecting never silently repoints an existing app. (Editing a file's `metadata.slug` *after* connecting doesn't rename the app; the slug is fixed at connect.) If your repo only ever has one `mooring.yaml`, none of this changes anything — you connect and deploy as usual.
-
-To change the app's *shape* — services and edge/L4 routes — **edit `mooring.yaml` and deploy**; the dashboard then reflects it (read-only for those). The operational pieces are managed in the dashboard: **secret values** and **env** (the file declares secret *names* only), **config files** and **cert bindings** (editable in the dashboard; optionally seeded from the file), the per-service **auto-scaling policy**, and **lifecycle actions** (deploy / restart / scale-now).
-
-## How updates work
-
-Once connected, **Mooring checks the repo for new commits on its own** — no webhook to set up, no file to add to your repo. When a new commit lands, the app shows **"update available"** with a summary of what changed (the commits and files).
-
-Click **Deploy** to ship it. Mooring deploys **exactly the commit you reviewed**, in these steps, and stops at the first one that fails:
-
-1. **Checks the Docker daemon.** The container view (the socket-proxy) must be current, and it and the `docker` CLI must reach the same Docker daemon — otherwise the deploy is refused (see [`mooring doctor`](./cli.md)).
-2. **Builds** every service that has a `build:` block, [scheduled services](./scheduled-tasks.md) included, and prints one line per image: its id, when it was created, and whether this deploy built it or it was unchanged (build cache). On a host with 2 CPUs or fewer the images are built one at a time; set [`server.build_concurrency`](./host-file.md) to `serial` or `parallel` to override.
-3. **Runs the [release job](./definition-file.md#specrelease-a-job-before-each-deploy)**, if `spec.release` is set: one `docker compose run --rm` of the job's service with its command, after starting any of that service's dependencies that have no running container. The job's output is shown in the deploy log, each line prefixed `release: `; a long output shows its first 200 and last 300 lines.
-4. **Starts the services one at a time**, dependencies (`depends_on`) first — see [paced starts](#paced-starts) below. A service that is running and whose configuration and image didn't change is left running. The containers of services removed from `mooring.yaml` are removed first.
-5. **Applies the edge routes and verifies them:** every route must be served and must dial only this app's running containers of its service — one `✓`/`✗` line per route (see [the edge](./edge-and-tls.md#upstream-addresses-and-unavailable-routes)).
-
-A build failure leaves the running containers untouched. A release job that exits non-zero or reaches its timeout also stops the deploy before any running service is replaced or removed. With a release job set, a failed build or job puts the app's `docker-compose.yml` (generated again from the previous deployed release's definition) and each build service's image back to the previous release's; on a first deploy there is nothing to put back. Dependencies the job started keep running the new version. A failure at step 5 leaves the containers the deploy started running — there is no automatic rollback; use [Deploy history](#deploy-history--rolling-back) to return to an earlier commit. Until a deploy succeeds, the repository shows the update as blocked and auto-deploy waits.
-
-### Paced starts
-
-For each service it starts, a deploy:
-
-1. waits while the host CPU is busy or another app's container is still starting — at most `deploy_wait` (2 minutes) for the whole deploy, then it carries on. The service's own old containers never delay it;
-2. starts the service (`docker compose up -d --no-deps --no-build -- <service>`, with `--force-recreate` when its config files, secrets or certificates changed);
-3. waits until what it started is healthy: up to its healthcheck's own start-up window — `start_period + (interval + timeout) × (retries + 1) + 60s` — or, without a healthcheck, until its start-up CPU settles (at most about 3½ minutes); never longer than `service_settle` (15 minutes).
-
-The deploy log shows each step and a progress line every 15 seconds while it waits. A service that fails to start, exits, reports unhealthy, or is still starting when its time is up is listed as a problem, and the deploy **carries on with the other services**. It then ends with `[done — deployed with problems]`, raises a warning alert naming the services, and is recorded as deployed — so the next deploy, a fix for example, is never blocked. The routes of such a service are listed with `✗` in the edge check without failing the deploy. Only a deploy in which every service failed to start is a failed deploy. The next deploy without problems clears the alert.
-
-After 45 minutes of pacing (`rollout_budget`), any services still to start are started without waiting; their health isn't checked, so the deploy ends with problems. The limits are set in [`server.start_gate`](./scaling-and-self-healing.md#start-pacing).
-
-- **Stopped services start.** A deploy starts services you stopped by hand (held) with the new version and releases their holds.
-- **Auto-scaled services.** One that the deploy changes restarts as a single new copy; the auto-scaler then adds the other copies back one at a time. One the deploy doesn't change keeps all its copies.
-- **All at once.** Tick **all at once** next to Deploy or **Roll back to this** to start every service together in one `docker compose up`, without waiting — for when you need a fix out immediately. Webhook and auto-deploys are always paced.
-
-You'll find this on the app's page (a **Repository & updates** panel) and on the dedicated **Repository** page (with the full diff and history).
-
-> **Want instant deploys?** By default Mooring checks every couple of minutes. If you want a push to be picked up immediately, you can add an optional **webhook** — but it's not required. And if you want truly hands-off releases, turn on **auto-deploy** (off by default): Mooring then deploys a new commit for you, through the same checks, when it's a clean fast-forward. The background check on its own only ever *fetches* — it never deploys.
-
-> **A webhook during a deploy is queued.** When a verified webhook arrives while another git operation (a deploy, a fetch, a certificate renewal) is running, it waits and runs as soon as that one finishes (response `202 queued`). An app — and each preview PR — has at most one waiting entry, which picks up the newest commit when it runs. The queue is kept in memory: entries still waiting when Mooring restarts are dropped, and the background check picks up the commit instead.
-
-> **Self-healing a stuck container.** If a deploy is interrupted mid-recreate (most often the box runs out of memory and the OOM killer steps in), Docker can leave a half-renamed container occupying a service's name — and every later redeploy then fails with `the container name "…" is already in use`. Mooring now recovers automatically: it reclaims **that app's own** stuck container (verified by its compose project label — never another app's or a system container) and retries the deploy once, logging a line like *"reclaimed stuck container shop-worker-1 … — retrying the deploy."* If the culprit is a container Mooring can't prove is yours (a foreign or manually-run one), it leaves it and tells you to `docker rm -f` it. When a deploy was OOM-killed, the log points you at the real fix (add RAM or lower the service's `mem_limit`) so it doesn't keep recurring.
-
-## Deploy history & rolling back
-
-Every git deploy is recorded. On the Repository page, the **Deploy history** sub-page lists each past version — when it shipped, its commit, and what changed — newest first, 20 to a page.
-
-**Roll back to a previous deploy.** Each past deploy has a **Roll back to this** button. A rollback runs the *same* pipeline as a forward deploy — check out that commit, re-validate, bring the app up — just aimed at an earlier commit, so it's as safe as any deploy. Build services rebuild from that commit; pull-image services reuse their pinned image. Only past *git* deploys are rollback targets: a dashboard-only change (a scaling tweak, say — which also shows up in the list) has no commit and isn't one.
-
-**Trim the history.** Delete an old entry to keep the list tidy. The current live version can't be deleted, and deleting only removes the history row — it doesn't reclaim disk (superseded build images are reclaimed on the [Server tab](./server-tab.md)).
-
-## Starting and stopping services
-
-From an app's page you can **start, stop, restart, or redeploy** the whole app; from a service's own page you can **start, stop or restart** that one service — so you can take one service down without touching the rest.
-
-A manual **Stop is a hold.** The stopped service — or, for an app-level stop, *every* service — stays down: Mooring's [self-healing](./scaling-and-self-healing.md) and auto-scaler both leave a held service alone instead of restarting it. So a service you deliberately stop stays stopped rather than bouncing back up. **Start**, **Restart**, **Redeploy**, or a git deploy releases the hold and brings it back. (A service that *crashes* on its own is different — self-healing does try to recover that.)
-
-**Start, Restart and Redeploy are paced** like a deploy's starts: one service at a time in dependency order, and for a service with several copies one copy at a time, each waited for until healthy. Start starts only the stopped copies; Restart restarts every copy; Redeploy recreates each service (`docker compose up -d --no-deps --force-recreate -- <service>`). Tick **all at once** to run the action in one `docker compose` call instead. Stop is never paced.
-
-## Deleting an app
-
-The app's page has a **Danger zone** with a **Delete** button. Deleting is **permanent and cannot be undone** — it is gated behind re-entering your password (a live session isn't enough) and, because it stops containers, it needs the write plane to be available. When you confirm, Mooring:
-
-- stops and removes all of the app's **containers, networks, and data volumes** (`docker compose down --volumes`);
-- deletes its **run directory** and its **Git object store** (the local repo clone Mooring fetched);
-- erases **all of its state** — env & secrets, config files, cert bindings, edge/L4 routes, auto-scaling, self-healing, and ops — and revokes any API token whose only scope was deploying this app.
-
-What is **not** touched: your own Git repository on GitHub/elsewhere (Mooring only deletes its local clone), the global GitHub connection, and whole-system **backups** (a backup is a snapshot of all of Mooring, not one app — restore from one if you delete by mistake). Protected/managed projects (Mooring's own infrastructure) can't be deleted.
-
-## Why this is safe
-
-- **Nothing deploys until you click** (unless you explicitly turn on auto-deploy). A push to your repo can't trigger a surprise build on your server.
-- **Deploys are pinned to the reviewed commit** — what you saw in the diff is exactly what runs.
-- **Fetching can't run code.** Mooring only downloads commits in the background; building and running happen only on the deploy you trigger, and only when the server has the resources for it.
-- **Access is fetch-only.** Mooring reads your repo (with a read-only deploy key over the GitHub flow, or the deploy key / token you supply) and **never pushes to it.** The repo file stays the source of truth; the dashboard reflects what was deployed.
-- **Touching a repo is treated as untrusted.** Mooring generates the compose from your `mooring.yaml` and validates it before running anything, and a force-push / rewritten history is flagged for you to review rather than deployed silently.
-
-## Connect with GitHub — one-time setup
-
-To offer the one-click flow, whoever installs Mooring does this once:
-
-1. In GitHub, create an **OAuth App** (Settings → Developer settings → OAuth Apps → **New OAuth App**). You'll see these fields:
-
-   | Field on the GitHub form | What to enter | Does Mooring use it? |
-   |---|---|---|
-   | **Application name** | Anything, e.g. `Mooring`. Shown to you on the authorization screen. | No — cosmetic. |
-   | **Homepage URL** | The base URL you use to reach the dashboard — `http://localhost:9000` on the tunnel, or `https://<admin.hostname>` with a domain. GitHub requires *a* valid URL here. | No — cosmetic; never read by Mooring. |
-   | **Application description** | Optional. Leave blank or describe it. | No — cosmetic. |
-   | **Authorization callback URL** | **The one that matters** — must match exactly how your browser reaches the dashboard (see the table below). | **Yes** — must match exactly. |
-   | **Enable Device Flow** (checkbox) | **Leave it OFF.** | **No** — see note. |
-
-   > **Leave "Enable Device Flow" unchecked.** Mooring signs you in with the standard browser redirect flow (you click Connect → GitHub → back to the callback URL). Device Flow is a different mechanism for things with no browser (CLIs, TVs); Mooring never uses it. Turning it on won't break anything, but it adds an unused capability to your app — keep it off.
-
-   The **Authorization callback URL must match the URL your browser uses to reach the dashboard** — Mooring derives the callback from `admin.hostname` if set, otherwise from the address you're on:
-
-   | How you reach the dashboard | Set the OAuth App's callback URL to |
+   | Field | Value |
    |---|---|
-   | A public admin domain (`admin.hostname` set in config) | `https://<admin.hostname>/github/callback` |
-   | An **SSH tunnel** to loopback (no `admin.hostname`, the default before you have a domain) | `http://localhost:9000/github/callback` |
+   | **Application name** | Any name, for example `Mooring`. |
+   | **Homepage URL** | The URL you open the dashboard at. GitHub requires a URL; Mooring does not read it. |
+   | **Authorization callback URL** | See the next table. It must match exactly. |
+   | **Enable Device Flow** | Leave unchecked. Mooring does not use it. |
 
-   > **You do NOT need a public domain first.** GitHub allows a `localhost` callback, and it works over the SSH tunnel — so you can set GitHub up before pointing a domain at the box. **But the match is strict, and an OAuth App has only ONE callback URL:**
-   > - If `admin.hostname` **is set**, Mooring *always* uses `https://<admin.hostname>/github/callback` — so that domain must be live (its HTTPS working) when you click Connect; the `localhost` callback won't be used even if you're on the tunnel.
-   > - If you later add a domain (set `admin.hostname`), **update the OAuth App's callback URL** to the `https://…` form, or Connect will fail with a redirect-URI mismatch.
+   | How you reach the dashboard | Callback URL |
+   |---|---|
+   | A dashboard hostname (`admin.hostname` is set) | `https://<admin.hostname>/github/callback` |
+   | An SSH tunnel to the server (no `admin.hostname`) | `http://localhost:9000/github/callback` |
 
-2. Put the credentials in `config.yaml` and **restart** Mooring:
+2. Add the credentials to `config.yaml` with `sudo mooring config edit`:
 
    ```yaml
    github:
@@ -140,38 +46,565 @@ To offer the one-click flow, whoever installs Mooring does this once:
      client_secret: "<from the OAuth App>"
    ```
 
+3. Restart Mooring. A reload does not apply these keys.
+
    ```bash
    sudo systemctl restart mooring
    ```
 
-   > **Restart, not reload.** GitHub credentials are read once at startup, so `systemctl reload` will **not** pick them up — the **Connect with GitHub** button won't appear until you `systemctl restart mooring`. (See [editing the config file](./installation.md#editing-the-config-file-reload-vs-restart).)
+4. Open **New app (connect a repo)**. The page shows **Connect with GitHub**.
 
-3. Allow the server to reach `github.com` and `api.github.com` if you've locked down outbound network access (the egress filter is off by default).
+- An OAuth App has one callback URL. When `admin.hostname` is set, Mooring always uses
+  `https://<admin.hostname>/github/callback`, also when you reach the dashboard through the tunnel.
+  After setting `admin.hostname`, change the callback URL in the OAuth App.
+- A wrong callback URL makes GitHub answer with a redirect URI mismatch.
+- The server must reach `github.com` and `api.github.com`.
+- **Disconnect** on the repository list removes the GitHub sign-in. Connected repositories keep
+  working: each has its own deploy key.
 
-After that, **Connect with GitHub** appears on the Connect-a-repository page. Operators can disconnect at any time; already-connected repos keep working, because each uses its own deploy key rather than the GitHub login.
+## Connect a repository
 
-## Building images vs pulling them
+1. Open **New app (connect a repo)**.
+2. Choose one:
+   - **Connect with GitHub**: authorize, then pick a repository. When the repository has more than
+     one branch, pick the branch. Mooring installs a read-only deploy key on the repository.
+   - **By URL**: enter the **Repository URL** (`https://` or `ssh://`, without credentials in it)
+     and the **Ref**. For a private repository choose **HTTPS token (PAT)** or **SSH deploy key**
+     and paste it. For SSH also paste the host's **Known hosts** line.
+3. Click **Connect repository**. When the repository has more than one mooring file, pick one (see
+   [Several apps from one repo](#several-apps-from-one-repo)).
+4. Set the app's secret values on its **Environment** page. See
+   [secrets and config files](./config-files-and-secrets.md).
+5. Deploy it: see [Deploy a commit](#deploy-a-commit).
 
-A service with an `image:` is pulled; a service with a `build:` block is built on the server from a Dockerfile Mooring generates (see [the definition file](./definition-file.md)). Every deploy builds all build services — scheduled ones too — before starting the app, and a cached build that changed nothing keeps the same image, so unchanged services aren't recreated.
+Success: the app's **Repository** page shows the fetched commit under **Staged commit**.
 
-## Preview environments (a deploy per pull request)
+- The app's slug comes from `metadata.slug` in the file. It is fixed when the repository is
+  connected; changing `metadata.slug` later does not rename the app.
+- Only `mooring.yaml` and `mooring.<variant>.yaml` at the repository root are read. A repository
+  whose only mooring file is in a subfolder fails to deploy.
+- Credentials are stored encrypted and are not shown again.
+- When a fetch fails, the **Repository** page shows the reason under **Last fetch error**. For a
+  GitHub connection, **Reinstall deploy key** replaces the key when the fetch fails with
+  `repository or ref not found` although the repository and branch exist.
 
-Turn this on for a connected app and every pull request gets its **own running copy** of the app — at its own URL — so reviewers can click a link and try the change instead of reading a diff. When the PR closes, the copy is torn down automatically.
+### Several apps from one repo
 
-**How it works.** Open a PR → GitHub sends Mooring a signed `pull_request` webhook → Mooring spins up a throwaway app, `<app>-pr<n>`, from your repo but checking out the PR's code (`refs/pull/<n>/head`, which works for forks too). It gets its own subdomain, `<app>-pr<n>.<base_domain>`, already covered by your wildcard certificate — so **HTTPS is instant**, with no new certificate to issue. Push more commits and it redeploys; close or merge the PR and it's removed.
+A repository can hold several mooring files: `mooring.yaml` and variants such as
+`mooring.staging.yaml` and `mooring.prod.yaml`. Each file is its own app.
 
-**Turning it on.**
+1. Give each file a different `metadata.slug`.
+2. Connect the repository. The **Choose a configuration** page lists the files; pick one.
+3. Connect the repository again to add the next file.
 
-1. On the app's **Repository** page, click **Enable previews** (this is an owner-only action — it grants a webhook unattended authority to create and destroy preview apps).
-2. Create (or rotate) the app's webhook to get its token + secret.
-3. In your GitHub repo → **Settings → Webhooks → Add webhook**:
-   - **Payload URL:** `https://<your-admin-host>/webhook/pr/<your-webhook-token>`
-   - **Content type:** `application/json`
-   - **Secret:** the app's webhook secret
-   - **Events:** *Let me select individual events* → **Pull requests** only
+A file whose slug is already connected shows **Open** and opens that app; it is never overwritten.
+Files without a valid, distinct slug are listed under **Skipped**.
 
-**What a preview inherits.** The base app's **non-secret** environment (plain config values), plus fresh `generate:` secrets minted per preview — so a preview's own database gets its own random password and the app boots. It deliberately does **not** inherit the operator's pasted secrets (API keys, external DB passwords): a PR runs untrusted fork code, so leaking real credentials to it would be dangerous. An `env` `{secret: NAME}` the preview doesn't have is set to an empty value, and the deploy log shows a warning for it; a normal deploy fails instead. Each preview is a separate Compose project with its own volumes — it **cannot affect production**. A preview runs the PR's [release job](./definition-file.md#specrelease-a-job-before-each-deploy) only when the base app's deployed `mooring.yaml` sets `release.previews: true`; otherwise the deploy log says it was skipped.
+### A repository without a mooring file
 
-**Safety.** The webhook is authenticated by GitHub's `X-Hub-Signature-256` HMAC over the request body — nothing happens without a valid signature. Teardown is **scoped**: the webhook can only remove an app that is a preview *of its own base app*, so it can never delete a real app. Because a PR's `mooring.yaml` is untrusted, a preview's routes are rewritten to its own subdomain and any fork-supplied `cert_bindings` or `l4_routes` are stripped — so a PR can't grab a production TLS certificate or claim a host port. There's a cap on live previews per app, and a TTL reaper removes previews abandoned for two weeks in case a "closed" event is ever missed.
+When the repository has no mooring file, the connect form asks for an **App name**. Each deploy then
+uses a generated definition: one service named `app`, built from the repository with the language
+Mooring detects from the files at the repository root. The deploy log shows
+`no mooring file in the repo — using a generated default`.
 
-**Requirements & limits.** Previews need a subdomain namespace to live under — the base app's namespace: `edge.base_domain`, or the named [`edge.base_domains`](./definition-file.md#specedgebase_domain-namespaces) entry the app selects with `spec.edge.base_domain`. Give that namespace a wildcard cert (`dns01`) and HTTPS is automatic. Whatever the base app declares — the subdomain shorthand **or** a fixed `hostname:` — the preview's routes are rewritten to unique **slug subdomains** under that namespace, so it works either way and can never collide with production. A preview is always **pinned to the base app's namespace**, never one a fork PR names in its `mooring.yaml`. There's a cap of 10 live previews per app, and a TTL reaper removes previews abandoned for two weeks (a backstop for a missed "closed" event).
+The generated definition has no routes, secrets or volumes. Add a `mooring.yaml` to the repository
+to set them. A deploy fails when no language can be detected.
+
+## Fetch, deploy and auto-deploy
+
+| Action | What it does | Started by |
+|---|---|---|
+| Fetch | Downloads new commits and shows them as **Pending update**. Runs nothing from the repository. | The background check, **Fetch now**, a webhook call, an API deploy request. |
+| Deploy | Builds and starts one commit. | **Deploy**, **Roll back to this**, the API, a webhook call with auto-deploy on. |
+| Auto-deploy | Deploys a fetched commit without a click. | A webhook call, when **Auto-deploy on webhook** is on and the update is a fast-forward. |
+
+- The background check fetches every connected repository every 2 minutes. Set `git.poll_interval`
+  in `config.yaml` to change it; `0` turns it off. The background check never deploys.
+- A fetch that finds the deployed commit is no longer in the branch's history (a force-push) shows
+  **History was rewritten on the remote**. It can be deployed from the dashboard only.
+- Setup scripts (`spec.setup`) never run during a deploy. An owner runs one from the app's
+  **Setup script** page, after typing the app's slug to confirm.
+
+## Deploy a commit
+
+1. Open the app, then **Repository**.
+2. Click **Fetch now**, or wait for the background check.
+3. Read **Pending update**: the commits and the changed files.
+4. Click **Deploy**. Tick **all at once** to start every service together without waiting.
+5. Follow the log on the page.
+
+Success: the log ends with `deployed <commit>` and **Deployed commit** shows that commit. A deploy
+in which some services did not become healthy ends with `[done — deployed with problems]`.
+
+The deploy uses the commit shown as **Staged commit**. The log lines of each step are listed in
+[What happens on a deploy](./app-guide.md#what-happens-on-a-deploy).
+
+### What a deploy does
+
+A deploy stops at the first step that fails.
+
+1. Checks the Docker daemon: the container list must be current, and it and the `docker` CLI must
+   reach the same daemon. Otherwise the deploy is refused; run `sudo mooring doctor`.
+2. Stops each running container of the app whose bind mounts conflict with the new release: it
+   can write a parent folder of a volume `source` the new release mounts, or it mounts a folder
+   inside a `source` the new release can write. The log has one line for each:
+
+   ```text
+   stopped shop-web-1 before writing the new release: it can write data, which contains data/sub that this release mounts (started again if the deploy ends before the new release starts, else replaced or removed)
+   ```
+
+   A conflicting container that is stopped but has a restart policy other than `no` is not stopped
+   again. Docker can start it by itself, so it is removed once the new release has started:
+
+   ```text
+   shop-web-1 is stopped, but Docker starts it again by itself (restart policy always): it can write data, which contains data/sub that this release mounts (removed once the new release has started)
+   ```
+
+3. Checks out the commit's files into the app's directory. One commit's files can be at most 1 GiB
+   (`the commit's files are larger than 1 GiB`). `export-ignore` and `export-subst` in the
+   commit's `.gitattributes` have no effect: no file is left out and no `$Format:…$` is filled
+   in. `docker-compose.yml`, `.dockerignore` and `.mooring` at the root, and anything under them,
+   are left out. Mooring writes the root `.dockerignore` itself
+   ([files and modes](./config-files-and-secrets.md#files-and-modes)). A symbolic link in the app's
+   directory on the path of a file fails the deploy.
+4. Builds every service that has a `build` block, [scheduled services](./scheduled-tasks.md)
+   included. The log has one line per image: its id, when it was created, and whether this deploy
+   built it or it was unchanged. On a server with 2 CPUs or fewer, images are built one at a time;
+   `server.build_concurrency` (`serial` or `parallel`) overrides this.
+5. Runs the [release command](./app-guide.md#release-commands), if `spec.release` is set. Its
+   output is in the log, each line prefixed `release: `; a long output shows its first 200 and last
+   300 lines.
+6. Removes the containers of services no longer in `mooring.yaml`, then starts the services one at
+   a time, dependencies (`depends_on`) first. See [Paced starts](#paced-starts). A running service
+   whose configuration and image did not change is left running. When the deploy ends, each
+   container from step 2 that still exists and is not running is removed.
+7. Applies the routes and checks each one: it must be served, and by this app's running containers
+   only. The log has one `✓` or `✗` line per route. See
+   [Routes without a running container](./edge-and-tls.md#routes-without-a-running-container).
+
+Rollbacks, PR preview deploys, webhook and API deploys run the same steps. Every container start
+goes through [the start check](./security.md#the-start-check).
+
+Self-healing, the scaler and scheduled tasks leave the app alone from just before the deploy writes
+the app's new compose file (after step 3), or from step 2 when it stops a container, until the
+deploy ends, however long it takes. **Start**, **Restart** and **Redeploy** of the app are
+refused from step 2 until the deploy ends; **Stop** works
+([start, stop and restart services](#start-stop-and-restart-services)).
+
+### Paced starts
+
+For each service it starts, a deploy:
+
+1. Waits while the server's CPU is busy or another app's container is still starting. These waits
+   total at most `deploy_wait` (2 minutes) for the whole deploy. The service's own old containers
+   never delay it.
+2. Starts the service (`docker compose up -d --no-deps --no-build -- <service>`, with
+   `--force-recreate` when its config files, secrets or certificates changed).
+3. Waits until it is healthy: up to
+   `start_period + (interval + timeout) × (retries + 1) + 60s` of its healthcheck, never longer
+   than `service_settle` (15 minutes). Without a healthcheck it waits until the start-up CPU
+   settles, at most about 3½ minutes.
+
+The log shows each step and a progress line every 15 seconds while it waits.
+
+- After `rollout_budget` (45 minutes) of pacing, the remaining services are started without
+  waiting. Their health is not checked, so the deploy ends with problems.
+- A deploy starts services that were stopped from the dashboard and releases their holds.
+- An auto-scaled service that the deploy changes restarts as one new copy; the scaler adds the
+  other copies one at a time. An auto-scaled service the deploy does not change keeps its copies.
+- **all at once** starts every service in one `docker compose up`, without waiting. Webhook and
+  API deploys are always paced.
+
+The three limits are keys of `server.start_gate`; see
+[Start pacing](./scaling-and-self-healing.md#start-pacing).
+
+### When a deploy fails
+
+There is no automatic rollback of a whole app. To go back, see [Roll back](#roll-back).
+
+| Failure | Result |
+|---|---|
+| The `.env` is over a [value limit](./config-files-and-secrets.md#value-limits) or a [work limit](./config-files-and-secrets.md#work-limits), as Mooring or Docker Compose reads it | The deploy fails before step 2. No container is stopped, the commit is not checked out and nothing is written into the app's directory. The `.env` checked is the commit's, or, when the commit has none, the one in the app's directory. |
+| The commit's `.env` is a symbolic link or larger than 1 MiB | The deploy fails after step 3 with `could not render env file: …`. |
+| The file is refused, or a build fails | Nothing that is running is replaced. Containers stopped in step 2 are started again, or removed when they can't start next to what runs (below). |
+| The release command exits non-zero or reaches its timeout | No running service is replaced or removed. Dependencies the command started keep running the new version. |
+| A build or the release command fails, and `spec.release` is set | Each build service's image is put back to the one it had before the build. |
+| A service fails to start, exits, reports unhealthy or is still starting when its time is up | It is listed with `⚠`. The other services still start. The deploy is recorded as deployed. |
+| No service started | The deploy failed. A deploy whose time ran out before any service started fails with `the deploy stopped before any service was started: …`. |
+| A route check fails (step 7) | The deploy failed. The containers it started keep running. |
+
+The app's compose file:
+
+| The deploy | The compose file |
+|---|---|
+| Fails before step 6 starts the new release's services | Is put back exactly as it was before the deploy. A first deploy removes the file it wrote, so a failed first deploy leaves no compose file. When the previous file can't be put back, the deploy's file is removed and the app has none. |
+| Starts nothing in step 6: every service of a paced start fails, the start check refuses the `up`, or the deploy's time runs out before any service started | The same, except after a release command: then the new file stays. |
+| Fails after step 6 started a service | Stays. It is the file of what runs. |
+
+| Line | Meaning |
+|---|---|
+| `put back the app's compose file as it was before this deploy` | The previous file is back. |
+| `removed the compose file this deploy wrote: the app had none before it` | A failed first deploy. |
+| `warning: could not put back the app's compose file as it was before this deploy (…); removed the compose file this deploy wrote instead: every compose call for the app but a stop fails until a deploy writes it again`, or the same starting `warning: the app's compose file was not put back as it was before this deploy (…)` | The previous file could not be written (a full disk, or another Docker command of Mooring did not end in time), so the deploy's file was removed. The app has no compose file: only **Stop** works. Deploy again. |
+| `warning: …; the compose file this deploy wrote could not be removed either (…): it stays in place`, or `warning: could not remove the compose file this deploy wrote (the app had none before it): …` | Neither could be done. The app keeps this deploy's file. Deploy again. |
+| `write generated compose: the current compose file can't be kept for a failed deploy to put back: …` | The deploy fails before it writes the new file: the current file can't be read. |
+
+After a failed release command the same lines start with `release: `.
+
+Containers stopped in step 2:
+
+| The deploy | Those containers |
+|---|---|
+| Ends before step 6 starts the new release's services, a failed release command included, or starts nothing in step 6 (as above) | Each is started again, one at a time, through the start check. A stopped container with a restart policy is not started. Then each one that is still stopped is removed when the start check would refuse its start next to the app's running containers: it conflicts with one of them, its own bind sources are inside one another, or a bind source goes through a symbolic link. The others stay stopped. Containers this deploy stopped are not counted against each other: two that nest both stay stopped. |
+| Started the new release's services in step 6, whatever the outcome | Each one that still exists and is not running is removed. One that the new release replaced gets no line. |
+
+The log has one line for each. When the deploy ended before it started the new release, `<ended>`
+is `the deploy ended before it started the new release`, or, when a release command started
+dependencies, `the deploy ended before it started the new release, except db, which it started for the release job`:
+
+| Line | Meaning |
+|---|---|
+| `started shop-web-1 again: <ended>` | It runs again. |
+| `shop-web-1 was not started again: it is running already` | It runs (or is `restarting` or `paused`) already. |
+| `shop-web-1 (<id>) was not started again: that container no longer exists (it was removed or replaced while the deploy ran)` | A release command's dependencies may have replaced it. |
+| `removed shop-web-1 rather than leave it stopped: <why>; <ended>` | It can't start next to what runs. `<why>` is below. |
+| `shop-web-1 was not removed and stays stopped (<why>): docker rm: … (…)` | `docker rm` failed. The last line of its output is in brackets. Remove it: `sudo docker rm shop-web-1`. |
+| `shop-web-1 stays stopped: not started: …` | The start check refused it, and nothing that runs conflicts with it. |
+| `shop-web-1 was left as it was (stopped): <ended>` | A stopped container with a restart policy that nothing that runs conflicts with. |
+| One of the two lines above, followed by ` (not checked against this app's other containers: …)` | Mooring could not read the app's containers. The container stays stopped. |
+| `shop-web-1 stays stopped: it was not started again (not checked against this app's other containers: the docker slot stayed busy for 15m0s: another docker action held it all that time)`, or `shop-web-1 was left as it was (stopped): <ended> (not checked against this app's other containers: the docker slot stayed busy for 15m0s: …)` | Another Docker command of Mooring held the slot for 15 minutes ([below](#the-docker-slot-at-the-end-of-a-deploy)). |
+| `shop-web-1 (<id>) no longer exists` | It was removed meanwhile. |
+| `shop-web-1 was left as it is: it is running` | It was started meanwhile (or is `restarting` or `paused`). |
+| `shop-web-1 was left alone: its inspect no longer shows a container of this app` | The id now belongs to something else. Nothing is removed. |
+
+| `<why>` | Meaning |
+|---|---|
+| `it can write data, which contains data/sub that container shop-db-1 of this app mounts` | It can write a parent folder of a running container's bind source. |
+| `container shop-db-1 of this app can write data, which contains data/sub that it mounts` | A running container can write a parent folder of its bind source. |
+| `it can write data, which contains data/sub that it mounts too` | Its own bind sources are inside one another. |
+| `the bind source data/sub of this app is a symbolic link`, or `… goes through the symbolic link …` | A link in the app's directory on the path of its bind source. |
+
+When the deploy started the new release:
+
+| Line | Meaning |
+|---|---|
+| `removed shop-web-1: it was stopped before writing the new release, and this release replaces it` | The deploy started the new release. |
+| `removed shop-web-1: it was stopped before writing the new release, and the deploy had started the new release when it failed` | The deploy failed after step 6 began. |
+| `shop-web-1 was not removed and stays stopped: docker rm: … (…)` | `docker rm` failed. Remove it: `sudo docker rm shop-web-1`. |
+| `shop-web-1 was not removed: it is running` | It was started again meanwhile, or is `restarting` or `paused`. |
+| `shop-web-1 was not removed: its inspect no longer shows a container of this app` | The id now belongs to something else. Nothing is removed. |
+| `shop-web-1 was not removed and stays stopped: the docker slot stayed busy for 15m0s: another docker action held it all that time` | Another Docker command of Mooring held the slot for 15 minutes ([below](#the-docker-slot-at-the-end-of-a-deploy)). Remove it: `sudo docker rm shop-web-1`. |
+
+#### The docker slot at the end of a deploy
+
+Mooring runs one Docker command at a time. To start again, check or remove the containers it
+stopped in step 2, the end of a deploy waits up to 15 minutes for that slot, then holds it until
+the last one is done. Each `docker start` and `docker rm` has 3 minutes. When the slot stays busy
+for 15 minutes, the containers are left as they are, the log has the lines above, and Mooring's
+log has the warning
+`deploy: the containers its mount stop step stopped were left as they are, unchecked against the app's other containers`
+with `containers=` and `reason=`. Start them with **Start** on the app's page, which goes through
+the start check, or remove them with `sudo docker rm <name>`.
+
+- A deploy with problems raises the `deploy_problems` alert, which names the services. The next
+  deploy without problems resolves it. See [alerts](./alerting.md).
+- The routes of a service with a problem are listed with `✗`; this alone does not fail the deploy.
+- Until a deploy succeeds, the **Repository** page shows the update as blocked and auto-deploy
+  waits.
+
+### Time limits
+
+| Limit | Value |
+|---|---|
+| One fetch | 90 seconds |
+| Build | 45 minutes |
+| Release command | `spec.release.timeout`: `10m` by default, at most `1h` |
+| Whole deploy | Build limit + `rollout_budget` + 10 minutes + 1 hour: 2 hours 40 minutes with the defaults |
+
+A step that reaches its limit is stopped and the deploy fails. A build stopped this way, or killed
+because the server ran out of memory, shows `signal: killed` in the log.
+
+### Container name conflicts
+
+A deploy interrupted while it recreates a container can leave a container holding a service's name.
+The next deploy then fails with `the container name "…" is already in use`. Mooring removes that
+container when its labels show it belongs to this app and service, logs
+`reclaimed stuck container <name> … — retrying the deploy`, and retries once.
+
+A container Mooring cannot attribute to the app is left in place. Remove it with
+`docker rm -f <name>`, then deploy again.
+
+## Turn on auto-deploy and the webhook
+
+With auto-deploy on, a signed webhook call deploys the fetched commit. Without the webhook call, a
+push is only fetched by the background check.
+
+Before you start:
+
+- The dashboard needs its own hostname
+  ([Put the dashboard on its own hostname](./edge-and-tls.md#put-the-dashboard-on-its-own-hostname)).
+  Without one, **Automation** shows the URLs with `https://<dashboard hostname>` in place of the
+  host, and the notice "The dashboard has no hostname of its own, so CI and GitHub can't reach the
+  webhook. Set `admin.hostname` in `/etc/mooring/config.yaml`; the webhook URL then works as it
+  is, without rotating."
+- A `POST` to exactly `/webhook/<token>` on that hostname reaches the dashboard from any address.
+  The sender's address does not need to be in `ip_allowlist`.
+- Use the URL exactly as **Automation** shows it: no query string, no trailing slash, nothing
+  after the token. A CI tool that appends `?ref=…` gets `404`.
+- Use the `https://` URL. An `http://` request gets a `308` redirect.
+
+1. Open the app's **Repository** page, then **Connection**. Tick **Auto-deploy on webhook** and
+   click **Save**.
+2. Open **Automation** and click **Create webhook** (**Rotate webhook** when the app already has
+   one; it asks for confirmation). Owner role only.
+3. Copy the **Webhook URL** and the **Signing secret**. The page shows them once; a reload does not
+   show them again. A webhook created before the page showed the secret needs one rotate.
+4. Store both as secrets of your CI system: the signing secret as `MOORING_WEBHOOK_SECRET` and the
+   webhook URL as `MOORING_WEBHOOK_URL`. The token in the URL is a credential too.
+5. In your CI job, after the push, send:
+
+   ```bash
+   ts=$(date +%s)
+   nonce=$(openssl rand -hex 16)
+   sig=$(printf '%s.%s' "$ts" "$nonce" | openssl dgst -sha256 -hmac "$MOORING_WEBHOOK_SECRET" -hex | sed 's/^.* //')
+   curl -sS -X POST "$MOORING_WEBHOOK_URL" \
+     -H "X-Mooring-Timestamp: $ts" \
+     -H "X-Mooring-Nonce: $nonce" \
+     -H "X-Mooring-Signature: $sig"
+   ```
+
+6. Test it from a shell. Set the two values, then run the same lines with `-i` on `curl` to see
+   the answer:
+
+   ```bash
+   export MOORING_WEBHOOK_SECRET='<signing secret>'
+   export MOORING_WEBHOOK_URL='https://admin.example.com/webhook/<token>'
+   ts=$(date +%s)
+   nonce=$(openssl rand -hex 16)
+   sig=$(printf '%s.%s' "$ts" "$nonce" | openssl dgst -sha256 -hmac "$MOORING_WEBHOOK_SECRET" -hex | sed 's/^.* //')
+   curl -sS -i -X POST "$MOORING_WEBHOOK_URL" \
+     -H "X-Mooring-Timestamp: $ts" \
+     -H "X-Mooring-Nonce: $nonce" \
+     -H "X-Mooring-Signature: $sig"
+   ```
+
+Success: the call answers `202` with `accepted`, and the deploy appears in **Deploy history**.
+
+| Answer | Meaning |
+|---|---|
+| `202 accepted` | The fetch started. |
+| `202 queued` | Another fetch, deploy or certificate renewal is running. The call runs when it finishes. |
+| `401` | The signature is wrong, the timestamp is more than 5 minutes old or more than 60 seconds ahead, or the call was signed before Mooring last started. |
+| `404` | Unknown token, a method other than `POST`, or a path that is not exactly `/webhook/<token>` in lowercase: a query string, a trailing slash, a further segment or a percent-encoded character. |
+| `409` | This nonce was already used. |
+| `429` | More than 30 correctly signed calls in a minute for this token, or more than 300 requests in a minute from the sender's address (an IPv6 sender outside `ip_allowlist` is counted by its `/48`). |
+
+- The signature is the lowercase hex HMAC-SHA256 of `<timestamp>.<nonce>` under the signing secret,
+  with no prefix. The timestamp is Unix seconds. The
+  request body is not signed and not read. The nonce is at most 128 characters and is accepted
+  once; used nonces are kept in memory.
+- After Mooring restarts, a call signed before the restart answers `401`, also inside the 5
+  minutes. Sign a new call with a new timestamp and nonce.
+- The signature and the nonce are checked before the limit of 30: `401` and `409` come before
+  `429`, and such calls do not count toward the 30. A call answered `429` does not use up its
+  nonce; retry it with the same timestamp and nonce while the timestamp is valid, unless Mooring
+  restarted in between: sign a new call.
+- A call deploys only when auto-deploy is on and the update is a fast-forward of the deployed
+  commit. Otherwise it only fetches.
+- An app has at most one queued call; it deploys the newest commit when it runs. Queued calls are
+  kept in memory and are dropped when Mooring restarts; the background check then fetches the
+  commit.
+- **Rotate webhook** issues a new URL and secret. The old ones stop working. The secret is stored
+  encrypted and no page or command shows it again.
+- A rollback turns auto-deploy off. Tick **Auto-deploy on webhook** again to resume.
+- The call goes to the dashboard. On a dashboard hostname the
+  [allowlist at the edge](./edge-and-tls.md#the-allowlist-at-the-edge) applies to it.
+
+To deploy from CI with a token instead, see [Deploying from CI](./api.md#deploying-from-ci).
+
+## Roll back
+
+1. Open the app's **Repository** page, then **Deploy history**. It lists every deploy, newest
+   first, 20 to a page.
+2. Find the deploy to return to and click **Roll back to this**.
+3. Follow the log on the page.
+
+Success: the log ends with `deployed <commit>` and that entry is marked **(current)**.
+
+- A rollback runs the same steps as a deploy, for the older commit, the
+  [stop of conflicting containers](#what-a-deploy-does) included. Build services are built again
+  from that commit; image services reuse their image.
+- A rollback checks the older `mooring.yaml` as a deploy does. A version that breaks a
+  [volume rule](./definition-file.md#volumes) is refused.
+- Only git deploys can be rolled back to. A dashboard change such as a scaling edit is listed but
+  has no commit.
+- A rollback turns auto-deploy off for the app and pauses API deploys; see
+  [After a rollback](./api.md#after-a-rollback).
+- A rollback does not restore data volumes. See [backup and recovery](./backup-and-recovery.md).
+
+## Delete a deploy from the history
+
+1. Open **Deploy history**.
+2. Click **delete** on the entry.
+
+The current deploy cannot be deleted. Deleting an entry frees no disk space; old build images are
+removed on the [Server tab](./server-tab.md#reclaiming-disk).
+
+## Start, stop and restart services
+
+The app's page has **Start**, **Stop**, **Restart** and **Redeploy** for the whole app. A service's
+page has **Start**, **Stop** and **Restart** for that service.
+
+| Action | What it does |
+|---|---|
+| **Stop** | Stops the service, or every service of the app, and holds it: self-healing and the scaler leave it stopped. Never paced. |
+| **Start** | Starts the stopped copies and releases the hold. |
+| **Restart** | Restarts every copy and releases the hold. |
+| **Redeploy** | Recreates each service (`docker compose up -d --no-deps --force-recreate -- <service>`) and releases the holds. |
+
+- Start, Restart and Redeploy are paced like a deploy: one service at a time in dependency order,
+  and one copy at a time for a service with several copies. Tick **all at once** to run the action
+  in one `docker compose` call.
+- A git deploy also releases the holds.
+- A service that stops by itself is not held; self-healing restarts it. See
+  [scaling and self-healing](./scaling-and-self-healing.md#stopped-services).
+- **Stop** is never refused. It always stops the containers by project name
+  (`docker compose -p <app> --env-file /dev/null stop`), without reading the compose file or any
+  [`.env`](./config-files-and-secrets.md#the-env-file-in-the-apps-directory). Each container keeps
+  the stop timeout it was created with. For an app with no compose file the output starts with
+  `this app has no compose file: stopping its containers by project name`.
+- **Start**, **Restart** and **Redeploy** are refused while the app has no compose file or its
+  `.env` is refused (`<action> blocked: …`), while its compose file fails the compose check (HTTP
+  `422`, `<action> blocked by the compose validator:`), and when
+  [the start check](./security.md#the-start-check) refuses a container (`not started: …`).
+  `compose_validation.mode: review` does not waive the limits on filling in variables
+  ([review mode](./security.md#review-mode)). See
+  [the deploy log messages](./troubleshooting.md#the-deploy-button-and-the-deploy-log).
+- **Start**, **Restart** and **Redeploy** are refused with HTTP `409` while a deploy of the app
+  runs, from step 2 of [what a deploy does](#what-a-deploy-does) to its end, and while the app is
+  [being deleted](#delete-an-app). This covers the app, a service and one copy, paced or
+  **all at once**. **Stop** works.
+
+  | Running | Message |
+  |---|---|
+  | A deploy | `<action> blocked: a deploy of this app is running; try again when it ends` |
+  | An app delete | `<action> blocked: this app is being deleted` |
+
+- An action that was already waiting for Docker when a deploy or a delete began does not start.
+  **all at once** ends with `[failed: <action> blocked: …]`. A paced action checks again before
+  each start and stops there. It ends with `[done — with problems]` and one line for each service
+  it did not start, `⚠ web: not started: this app is being deleted`, or with
+  `[failed: web: not started: …]` when it started none.
+- A **Start**, **Restart** or **Redeploy** of the app or a service that works checks the app's
+  [can't-start record](./installation.md#apps-mooring-cant-start-or-deploy-again) again, and
+  removes it when the cause is fixed, for example a `.env` put right.
+
+## Images: built or pulled
+
+A service with `image` is pulled. A service with `build` is built on the server from a Dockerfile
+Mooring generates. Every deploy builds all build services. A build that changes nothing keeps the
+same image, and a service whose image and configuration are unchanged is not recreated.
+
+## PR previews
+
+With previews on, each pull request of the repository gets its own copy of the app, named
+`<app>-pr<n>`, at its own hostname. It is deployed again on every push to the pull request and
+removed when the pull request is closed or merged.
+
+Requirements: the base app is deployed, and it uses a base domain (`edge.base_domain` or a named
+entry). The dashboard has its own hostname, and the webhook URL is the `https://` one: GitHub does
+not follow the redirect from `http://`. GitHub's addresses do not need to be in `ip_allowlist`. With `dns01` on that base domain the preview uses the wildcard certificate. See
+[Hostnames of PR previews](./edge-certificates.md#hostnames-of-pr-previews).
+
+1. Open the base app's **Repository** page, then **Automation**.
+2. Click **Enable previews**.
+3. Click **Create webhook** (or **Rotate webhook**). Copy the **PR preview URL** and the
+   **Signing secret**. The page shows them once. A rotate also replaces the URL and secret of the
+   [push webhook](#turn-on-auto-deploy-and-the-webhook).
+4. In the GitHub repository, open **Settings → Webhooks → Add webhook**:
+
+   | Field | Value |
+   |---|---|
+   | **Payload URL** | The PR preview URL, `https://admin.example.com/webhook/pr/<token>` |
+   | **Content type** | `application/json` |
+   | **Secret** | The signing secret |
+   | **Events** | **Let me select individual events**, then **Pull requests** only |
+
+5. Click **Add webhook**. GitHub sends a `ping`; under **Recent Deliveries** it shows the answer
+   `204`. An answer `401` means the secret does not match, and `404` means the URL is wrong or
+   previews are off.
+6. Open a pull request.
+
+Success: the app `<app>-pr<n>` appears under **Apps** and its hostname answers.
+
+What a preview gets:
+
+| Item | In a preview |
+|---|---|
+| Code | The pull request's head (`refs/pull/<n>/head`), forks included. |
+| Env values that are not secrets | Copied from the base app at each push. See [previews](./config-files-and-secrets.md#previews). |
+| Secrets with `generate` | Created for each preview at its first deploy, and kept across its pushes while the pull request's `mooring.yaml` declares them. |
+| Other secrets | Not copied. An env value `{secret: NAME}` without a value is empty, and the deploy log has a warning. A secret set on the preview's own **Environment** page is kept across pushes while the pull request's `mooring.yaml` declares or uses it. |
+| Env history | The last 3 versions. |
+| Routes | Rewritten to the preview's own hostnames under the base app's base domain. |
+| Cert bindings, L4 routes, published host ports | Removed. |
+| Volumes | Its own. |
+| Copies | One per service. |
+| Release command | Runs only when the base app's deployed file sets `release.previews: true`. |
+
+- The webhook is checked with GitHub's `X-Hub-Signature-256` over the request body. A call with a
+  wrong signature answers `401`. Events other than `pull_request` answer `204`.
+- A preview is deployed on the `pull_request` actions `opened`, `reopened`, `synchronize` and
+  `ready_for_review`, and removed on `closed`. These and every other action answer `202`.
+- An unknown token, previews turned off, or a path that is not exactly `/webhook/pr/<token>`
+  answers `404`. More than 30 correctly signed calls in a minute for the token answer `429`. A
+  wrong signature answers `401` before the limit is counted.
+- The webhook removes only apps that are previews of its own base app.
+- An app has at most 10 previews. A preview with no deploy for 14 days is removed.
+- At each push, the preview's secrets that the pull request's `mooring.yaml` neither declares nor
+  uses are removed, and the log has
+  `removed 2 secret(s) from the preview's environment that the pull request's mooring.yaml neither declares nor uses`.
+  What counts: [previews](./config-files-and-secrets.md#previews).
+- A pull request whose preview name (`<app>-pr<number>`) is already an app deployed without
+  `mooring.yaml` gets no preview. The log has `preview deploy failed` with
+  `err="preview: \"shop-pr7\" is already a provisioned app, so pull request #7 gets no preview"`.
+- A preview is not deployed when the base app's or the preview's env values can't be read, or
+  can't be copied to it. The log has `preview deploy failed` with `err="preview: read the env of …"`
+  or `… copy the env of …`.
+- A preview builds and runs the pull request's code on the server.
+
+## Delete an app
+
+Deleting an app cannot be undone.
+
+1. Open the app's page and scroll to **Danger zone**.
+2. Enter your password under **Confirm your password to delete**. With two-factor sign-in set up
+   for your account, also enter the **2FA code**.
+3. Click **Delete `<app>` permanently** and confirm.
+
+What is removed:
+
+- The app's containers, networks and data volumes (`docker compose down --volumes`).
+- Its run directory, its compose file (`<data_dir>/compose/<slug>/`) and Mooring's local copy of
+  the repository.
+- Its stored settings: env values and secrets, config files, cert bindings, routes, scaling,
+  self-healing and ops settings, deploy history.
+- The scope `deploy:write:<app>` from every API token. A token left without scopes is revoked.
+
+What is kept: the repository at its remote, the GitHub connection, and Mooring's backups. A backup
+holds the whole of Mooring's state, not one app.
+
+- A wrong password or code answers `password or 2FA code incorrect — app not deleted` and counts
+  towards the sign-in lockout.
+- Delete is unavailable while Mooring cannot run Docker commands; the page says why.
+- Delete waits up to 45 seconds for a fetch, deploy or certificate renewal that is running. Then
+  it answers `409` with
+  `another git/deploy operation is in progress, so "shop"'s containers could not be stopped — nothing was deleted; try again in a moment`.
+  A failed `docker compose down` answers `409` with
+  `could not stop and remove "shop"'s containers/volumes — nothing was deleted: …`.
+- While the delete runs, **Start**, **Restart** and **Redeploy** of the app answer `409` with
+  `<action> blocked: this app is being deleted`. An action already waiting for Docker does not
+  start ([start, stop and restart services](#start-stop-and-restart-services)). **Stop** works.
+- Mooring's own projects cannot be deleted.
+- An app with no compose file is removed by project name. Delete, and the removal of a PR
+  preview, do not read the `.env` file in the app's directory.

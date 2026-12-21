@@ -3,7 +3,6 @@ package web
 import (
 	"context"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -35,8 +34,8 @@ func TestDeployFailsOnMissingEnvSecret(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "optional: true") {
 		t.Fatalf("deploy with a missing env secret = %v, want an error containing %q", err, want)
 	}
-	if _, serr := os.Stat(filepath.Join(e.srv.appRunDir(slug), "docker-compose.yml")); !os.IsNotExist(serr) {
-		t.Errorf("the deploy wrote the run dir before failing on the missing secret: %v", serr)
+	if _, serr := os.Stat(appComposeFile(e.srv, slug)); !os.IsNotExist(serr) {
+		t.Errorf("the deploy wrote the compose file before failing on the missing secret: %v", serr)
 	}
 	if c, _, _ := e.srv.gitStore.Get(slug); c.UpdateState != "update_blocked" {
 		t.Errorf("update state = %q, want update_blocked", c.UpdateState)

@@ -1,0 +1,72 @@
+apiVersion: mooring/v1
+kind: App
+metadata:
+  slug: mounts
+spec:
+  compose:
+    services:
+      web:
+        image: ghcr.io/example/web:2.1.0
+        ports:
+          - internal: 8080
+          - internal: 8443
+            publish: true
+            public: true
+            published: 8443
+        env:
+          MODE: web
+        volumes:
+          - source: uploads
+            target: /srv/uploads
+          - source: ./static
+            target: /srv/static
+            read_only: true
+          - source: data/web
+            target: /var/lib/web
+          - name: db
+            target: /var/cache/web
+        config_files:
+          - template: |
+              mode {{hm.MODE}}
+            mount: /etc/web/web.conf
+            bindings:
+              MODE: { env: MODE }
+          - repo: config/extra.conf
+            mount: /etc/web/extra.conf
+        secret_files: [API_KEY]
+        cert_bindings:
+          - hostname: web.example.com
+            mount: /etc/web/certs
+        restart: unless-stopped
+      worker:
+        image: ghcr.io/example/worker:2.1.0
+        volumes:
+          - source: uploads
+            target: /srv/uploads
+          - source: data/worker
+            target: /var/lib/worker
+        secret_files: [API_KEY]
+      api:
+        image: ghcr.io/example/api:2.1.0
+        replicas: 2
+        volumes:
+          - source: static
+            target: /srv/static
+            read_only: true
+      broker:
+        image: eclipse-mosquitto:2.0.20
+        ports:
+          - internal: 1883
+  secrets:
+    - name: API_KEY
+  edge:
+    routes:
+      - hostname: web.example.com
+        service: web
+        port: 8080
+    l4_routes:
+      - listen: 1883
+        protocol: tcp
+        service: broker
+        port: 1883
+        forward: kernel

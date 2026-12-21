@@ -35,25 +35,39 @@ func (s *Server) Scale(ctx context.Context, appProject, service string, replicas
 	if app == nil {
 		return fmt.Errorf("app %q not found", appProject)
 	}
-	env := s.composeEnv(app)
-	envFile, cleanup, err := s.renderEnvFile(app, env)
+	// The compose target comes from the app's name, never from the snapshot's (container label) view.
+	target, err := s.existingComposeTarget(appProject)
+	if err != nil {
+		return fmt.Errorf("%s: %w", appProject, err)
+	}
+	capp, err := s.composeApp(appProject, app)
+	if err != nil {
+		return err
+	}
+	env := s.composeEnv(capp)
+	envFile, cleanup, err := s.renderEnvFile(capp, env)
 	defer cleanup()
 	if err != nil {
 		return fmt.Errorf("render env file: %w", err)
 	}
-	if res := s.validateAppCompose(app, env); !res.OK() && s.cfg.ComposeValidation.Mode != "review" {
-		return fmt.Errorf("§5.6 compose validation failed (%d findings)", len(res.Violations))
+	if res, review := s.validateAppCompose(appProject, env), s.cfg.ComposeValidation.Mode == "review"; res.Refused(review) {
+		return fmt.Errorf("compose validation failed (%d findings)", len(res.Refusing(review)))
 	}
-	return s.runner.RunHeld(ctx, scaleJob(app, envFile, service, replicas), nil)
+	// Read again with the slot held: a deploy's stop step may have taken the lease since the tick read it.
+	if err := s.leaseRecheck("scale", appProject, service); err != nil {
+		return err
+	}
+	target.EnvFile = envFile
+	return s.runner.RunHeld(ctx, scaleJob(target, service, replicas), nil)
 }
 
-// scaleJob is the compose call that sets service's copy count to replicas.
-func scaleJob(app *monitor.App, envFile, service string, replicas int) dockerexec.Job {
-	return dockerexec.Job{
-		Project: app.Project, Dir: app.WorkingDir, ConfigFiles: app.ConfigFiles, EnvFile: envFile,
-		Action:  []string{"up", "-d", "--no-deps", "--no-recreate", "--no-build", "--scale", service + "=" + strconv.Itoa(replicas)},
-		Service: service,
-	}
+// scaleJob is the compose call that sets service's copy count to replicas; target is the app's compose
+// target with its env file.
+func scaleJob(target dockerexec.Job, service string, replicas int) dockerexec.Job {
+	job := target
+	job.Action = []string{"up", "-d", "--no-deps", "--no-recreate", "--no-build", "--scale", service + "=" + strconv.Itoa(replicas)}
+	job.Service = service
+	return job
 }
 
 // RemoveReplica removes specific replica container(s) of a service by id (docker rm -f), for the

@@ -319,6 +319,9 @@ func TestRenderTrustedProxiesAdminVhostUsesTCPPeer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The dashboard's http:// redirect (render_redirect_test.go) comes first; this test is about the
+	// route that serves the dashboard.
+	plain, out = serveOnly(t, plain), serveOnly(t, out)
 	srv := edgeServer(t, out)
 	admin := srv.Routes[0]
 	if len(admin.Match) != 1 {

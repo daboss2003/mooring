@@ -70,6 +70,7 @@ type tmplData struct {
 	// Backups screen (view + create + delete + download).
 	BackupRows    []backupRow
 	BackupEnabled bool
+	BackupS3      backupS3View
 
 	// Incidents screen: aggregated open alerts / unhealthy apps / circuit-open / fails.
 	Incidents *incidentsView
@@ -99,6 +100,9 @@ type tmplData struct {
 	GitHubLogin   string
 	GitHubRepos   []githubRepoView
 	GitHubBranch  *githubBranchView
+
+	// AppRules is the app view's notice of the rules the app's deployed definition breaks (nil: none).
+	AppRules *appRulesView
 
 	// Supervisor (M13): per-service FSM phase, e.g. "CIRCUIT_OPEN", for the app view.
 	Supervisor map[string]string
@@ -216,6 +220,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 		Supervisor:          s.supervisorStates(project),
 		Scaling:             s.scalingDesired(project),
 		Git:                 s.gitViewFor(r.Context(), project),
+		AppRules:            s.appRulesView(project),
 	})
 }
 

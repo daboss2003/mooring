@@ -216,7 +216,8 @@ type Status struct {
 	ArchiveOn     bool      // an S3 archive is configured
 	LastArchived  time.Time // when the newest segment was uploaded
 	ArchiveBehind int       // sealed segments not yet uploaded
-	ArchiveErr    string    // the last upload error, "" when the last upload worked
+	ArchiveErr    string    // why nothing is being uploaded (S3, a cause on this host, or a block that can't be used), "" while uploads work
+	ArchiveNote   string    // why a segment waits while uploads work, "" when none does or while ArchiveErr is set
 }
 
 // SafeName reports whether s is usable as a path element of an archive key or segment name

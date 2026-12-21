@@ -1,60 +1,94 @@
-# App Ops Interface (rich per-service monitoring)
+# The app ops interface
 
-Any service can expose a small HTTP **ops endpoint**, and Mooring turns it into a rich, live view on that **service's page** — dependency health, queues, and open-ended metric cards (database, cache, routes, system, memory, …). It's opt-in, per-service, and degrades safely: if a service doesn't implement it (or the response doesn't match), the service just shows its basic Docker-derived status.
+A service can expose a small HTTP ops endpoint. Mooring reads it and shows the service's dependency
+health, queues and metrics on the service's page. The same values can drive
+[auto-scaling](./scaling-and-self-healing.md#signals-and-thresholds) and [alerts](#alerts). It is
+off until a service sets `ops_interface.enabled: true`.
 
-This is the self-hosted analogue of a Laravel Pulse / Horizon dashboard — but driven by a tiny JSON contract your app implements, shown inside Mooring next to the service's logs and controls.
-
-See also: [The definition file](./definition-file.md) · [Secrets & config files](./config-files-and-secrets.md)
+See also: [`mooring.yaml` reference](./definition-file.md#ops-interface) ·
+[Secrets and config files](./config-files-and-secrets.md)
 
 ---
 
-## Where it shows up
+## Turn it on for a service
 
-Open an app, click a **service name** in its table → the service's page. When that service exposes an ops endpoint you'll see:
+1. Implement the endpoints below in the service.
+2. Declare a secret and the `ops_interface` block in `mooring.yaml`:
 
-- **Health** — a RICH badge plus one tile per dependency the app reports (db, cache, broker, …) with `up` / `degraded` / `down`.
-- **Metric cards** — one panel per group your app returns (Database, Cache, Routes, System, Memory, anything).
-- **Queues** — each queue with its state and counts.
+   ```yaml
+   apiVersion: mooring/v1
+   kind: App
+   metadata:
+     slug: shop
+   spec:
+     secrets:
+       - name: OPS_SECRET
+     compose:
+       services:
+         api:
+           image: ghcr.io/example/shop-api:1.4.0
+           ports:
+             - internal: 8080
+           ops_interface:
+             enabled: true
+             base_url: http://api:8080
+             base_path: /ops
+             secret_header: X-Ops-Secret
+             secret: OPS_SECRET
+             mode: auto
+             adapter: ops.v1
+   ```
 
-It's **per service** — each service is probed independently, so `api`, `worker`, and `resolver` each get their own ops view.
+3. Set the value of `OPS_SECRET` on the app's **Environment** page.
+4. Deploy the app.
+5. Open the app, then click the service's name. The page shows a **RICH** badge with one tile per
+   dependency, one card per metric group, and the queues.
 
-## Enable it (per service, in `mooring.yaml`)
+| Key | Meaning |
+|---|---|
+| `base_url` | `http://<service>:<port>` of the service inside the app. Not `localhost` or a loopback address. |
+| `base_path` | Optional prefix of the endpoints below. |
+| `secret_header` | Header in which Mooring sends the secret on every request. |
+| `secret` | Name of a `spec.secrets` entry. Its value is the secret. |
+| `mode` | `auto`, `rich` or `basic`. See [Modes](#modes). |
 
-```yaml
-spec:
-  secrets:
-    - name: ops_secret            # the shared secret's VALUE is set in the dashboard, never in this file
-  compose:
-    services:
-      api:
-        image: ...
-        ops_interface:
-          enabled: true
-          base_url: http://api:8080   # in-cluster origin (never loopback)
-          base_path: /ops             # optional prefix for the endpoints below
-          secret_header: X-Ops-Secret # Mooring sends the secret in this header on every probe
-          secret: ops_secret          # references spec.secrets[].name (value resolved from the secret store)
-          mode: auto                  # auto (discover) | rich (probe directly) | basic (off)
-          adapter: ops.v1
-```
+- Each service is probed separately and has its own ops view.
+- A service without an ops endpoint, or one whose answer does not match, shows its container
+  status only.
+- Have the service refuse requests that do not carry the secret in `secret_header`.
 
-Set the `ops_secret` value on the app's **Environment** page (it's write-only/masked). Mooring sends it in `secret_header` on every request, so your app can require it and reject anyone else.
+### The app-level form
 
-## What your app implements
+`spec.ops_interface` (one block for the whole app) takes the same keys. Use the per-service form
+for new apps. The app-level form can also be set in the dashboard:
 
-All paths are under `base_path` (default none). Every response is treated as **untrusted**: size-capped, schema-checked, element-count-capped; any mismatch just drops that part — it never crashes Mooring.
+1. Open the app and click **ops config**.
+2. Tick **Enable ops probing for this app** and fill in **Base URL**, **Mode**, **Base path** and
+   **Secret header name**.
+3. Enter the **Shared secret** (at least 16 characters). Leave it empty to keep the stored one;
+   tick **Clear the stored secret** to remove it.
+4. Click **Save ops config**.
 
-### 1. Discovery — `GET /.well-known/ops` (for `mode: auto`)
+The secret is stored encrypted and is not shown again. Saving needs the `deployer` or `owner` role.
+
+## What the service implements
+
+All paths are under `base_path`. Mooring treats every answer as untrusted: its size, its form and
+the number of its elements are limited, and a part that does not match is left out.
+
+### Discovery
+
+`GET /.well-known/ops`, used with `mode: auto`:
 
 ```json
 { "opsInterfaceVersion": "1.0", "capabilities": ["health", "queues", "metrics"], "basePath": "/ops" }
 ```
 
-Mooring speaks **major version 1**. List only the capabilities you implement. With `mode: rich` you can skip this and Mooring probes the endpoints directly.
+Mooring reads major version 1. List only the capabilities the service implements.
 
-### 2. Health — `GET {basePath}/health/live`  (capability `health`)
+### Health
 
-Terminus-style; each entry becomes a health tile:
+`GET {basePath}/health/live`, capability `health`. Each entry of `details` is one tile:
 
 ```json
 {
@@ -66,11 +100,12 @@ Terminus-style; each entry becomes a health tile:
 }
 ```
 
-`status` values map to `up` / `down` / `degraded` (anything else → `unknown`).
+A `status` of `up`, `down` or `degraded` is shown as such; any other value is shown as `unknown`.
 
-### 3. Metrics — `GET {basePath}/metrics`  (capability `metrics`)
+### Metrics
 
-**Open-ended** — you name the groups; Mooring renders each as a card. `value` may be a string or a number; `unit` and `status` (for coloring) are optional.
+`GET {basePath}/metrics`, capability `metrics`. Each group is one card. `value` is a string or a
+number; `unit` and `status` are optional.
 
 ```json
 {
@@ -83,42 +118,41 @@ Terminus-style; each entry becomes a health tile:
     { "title": "Cache", "items": [
       { "label": "Hit rate", "value": 94.2, "unit": "%" },
       { "label": "Keys", "value": 18234 }
-    ]},
-    { "title": "Routes (p95, 5m)", "items": [
-      { "label": "GET /api/users", "value": 42, "unit": "ms" },
-      { "label": "POST /api/login", "value": 120, "unit": "ms", "status": "degraded" }
-    ]},
-    { "title": "System", "items": [
-      { "label": "Memory", "value": 312, "unit": "MiB" },
-      { "label": "Goroutines", "value": 84 }
     ]}
   ]
 }
 ```
 
-Use as many groups/items as you like — Database, Cache, Routes, System, Memory, Jobs, Exceptions, whatever your app tracks. (Per-poll counts are capped at 64 groups × 64 items; longer strings are clipped.)
+At most 64 groups with 64 items each are read. Longer strings are cut.
 
-### 4. Queues — `GET {basePath}/queues`  (capability `queues`)
+### Queues
+
+`GET {basePath}/queues`, capability `queues`:
 
 ```json
 { "queues": [ { "name": "default", "isPaused": false, "counts": { "waiting": 3, "active": 1, "failed": 0 } } ] }
 ```
 
-Each response may also be wrapped in a `{ "status": ..., "data": ... }` envelope — Mooring unwraps it.
+At most 64 counts per queue are read. Any answer may be wrapped as
+`{ "status": ..., "data": ... }`; Mooring reads `data`.
 
-#### Queue actions (pause / resume / retry-failed)
+### Queue actions
 
-If you also expose `POST {basePath}/queues/{queue}/{action}` for `action` ∈ `pause | resume | retry-failed`, the service page renders **pause / resume / retry-failed** buttons next to each queue. Mooring POSTs to **that service's own ops endpoint** (the same one its queues are read from) with the `secret_header`, and logs an `ops_queue_<action>` audit event. Protected/managed projects never get action buttons. Respond `2xx` on success.
+When the service also accepts `POST {basePath}/queues/{queue}/{action}` with `action` one of
+`pause`, `resume` and `retry-failed`, the service's page shows these three buttons next to each
+queue.
 
-## Auth
-
-Mooring sends the configured `secret_header: <your secret>` on every request and validates TLS/SSRF on its side (it only dials the in-cluster `base_url`, never loopback). Require that header in your ops handlers so only Mooring can read them.
+- Mooring sends the request to the same service, with `secret_header`. Answer `2xx` on success.
+- Each action writes an `ops_queue_<action>` entry to the audit log.
+- The buttons need the `deployer` or `owner` role. Mooring's own projects have none.
 
 ## Modes
 
-- **auto** — fetch `/.well-known/ops`, use the advertised capabilities.
-- **rich** — skip discovery; probe `health/live`, `queues`, and `metrics` directly (use when the app gates its ops endpoints and you don't want a descriptor).
-- **basic** — ops off for this service (it shows Docker-derived status only).
+| Mode | Behaviour |
+|---|---|
+| `auto` | Reads `/.well-known/ops` and uses the capabilities it lists. |
+| `rich` | Skips discovery and reads `health/live`, `queues` and `metrics` directly. |
+| `basic` | Does not probe. The service shows its container status only. |
 
 ## Alerts
 

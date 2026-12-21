@@ -32,14 +32,19 @@ func ownedCaddyDir(cfg *config.Config) string {
 	return cfg.DataDir
 }
 
-// edgeOwnedOnHost reports whether Mooring runs the edge here: managed mode and a caddy to run.
-func edgeOwnedOnHost(cfg *config.Config) bool {
+// edgeOwnedOnHost reports whether Mooring runs the edge here: managed mode and a caddy to run (pin: the
+// Mooring-owned build only when it is a recorded one, else the system caddy).
+func edgeOwnedOnHost(cfg *config.Config, pin *edge.BinPin) bool {
 	if cfg.Edge.Mode != config.EdgeManaged {
 		return false
 	}
-	ok, _ := edge.Available(edge.ResolveCaddy(ownedCaddyDir(cfg)))
+	ok, _ := edgeAvailable(pin.Resolve())
 	return ok
 }
+
+// edgeAvailable is edge.Available (Linux, and the caddy exists). A var so tests on another OS can
+// stand in for it.
+var edgeAvailable = edge.Available
 
 // lateBound connects the block list and the responder — opened before the security logs, so the
 // detection engine gets the responder and its last requests are taken at shutdown — to what is
@@ -156,9 +161,9 @@ func blockGuard(cfg *config.Config, l *lateBound, log *slog.Logger) blocklist.Gu
 
 // openBlocker opens the edge block list (security logs on or off). nil when it can't be read: Mooring
 // runs without blocks, and an alert says so.
-func openBlocker(ctx context.Context, cfg *config.Config, db *store.DB, alerts *alertstore.Store, l *lateBound, log *slog.Logger) *blocklist.Blocker {
+func openBlocker(ctx context.Context, cfg *config.Config, db *store.DB, alerts *alertstore.Store, l *lateBound, pin *edge.BinPin, log *slog.Logger) *blocklist.Blocker {
 	b, err := blocklist.Open(ctx, blocklist.Options{
-		DB: db, Guard: blockGuard(cfg, l, log), EdgeOwned: edgeOwnedOnHost(cfg), CaddyOK: l.caddyOK,
+		DB: db, Guard: blockGuard(cfg, l, log), EdgeOwned: edgeOwnedOnHost(cfg, pin), CaddyOK: l.caddyOK,
 		MaxAuto:           cfg.SecurityLogs.Blocking.MaxEntriesOrDefault(),
 		MaxAutoDuration:   cfg.SecurityLogs.Response.MaxBlockDurationOrDefault(),
 		ManualMaxDuration: cfg.SecurityLogs.Blocking.ManualMaxDurationOrDefault(),

@@ -1,6 +1,7 @@
-# The Activity tab
+# The Activity page
 
-The **Activity** tab is a running log of what Mooring itself has been doing — so when something looks off, you can see the recent events without SSHing in to run `journalctl -u mooring`.
+The **Activity** page lists the warnings and errors Mooring logged in the last 24 hours. They are
+the `WARN` and `ERROR` lines of Mooring's own log (`sudo journalctl -u mooring`).
 
 See also: [Alerts](./alerting.md) · [The Server tab](./server-tab.md)
 
@@ -8,24 +9,32 @@ See also: [Alerts](./alerting.md) · [The Server tab](./server-tab.md)
 
 ## What it shows
 
-Mooring's own recent operational events — the things worth noticing, not routine chatter:
+Warnings and errors from deploys and image builds, vulnerability scans, backups, git fetches,
+auto-scaling, self-healing and the edge. An app's own log output is not listed here; see
+[service trends and logs](./service-trends-and-logs.md).
 
-- deploys and image builds,
-- vulnerability scans and backups,
-- git-fetch failures (an expired token, a renamed repo),
-- auto-scaling decisions and refusals,
-- self-healing actions and give-ups.
+| Column | Content |
+|---|---|
+| **Level** | `WARN` or `ERROR`. |
+| **Event** | What happened. |
+| **Details** | The fields of the event. |
+| **Count** | How often the event occurred. Repeats of one event are one row. |
+| **Last seen** | When it last occurred, and when it first did. |
 
-Each row says what happened, when, and the detail that matters. It's **read-only** — a window onto events, not a place to act on them (you act from the app, Incidents, or Server pages).
+The page is read-only.
 
-## Why it stays readable
+## Limits
 
-- **Repeats collapse.** An event that fires over and over — a git fetch failing every couple of minutes, say — shows as a **single row with a count** and its first- and last-seen times, instead of hundreds of identical lines. One glance tells you "this has been happening for an hour," not "scroll forever."
-- **It's bounded.** Only the last **24 hours** are kept, up to a few hundred distinct events; older or excess rows drop off on their own. Activity is a *recent-history* view, not an archive — for the durable, security-relevant record of **who did what**, see the **Audit log**.
-- **It doesn't tax the database.** The events live in their own small file on disk, separate from Mooring's database, and survive a restart. Keeping them out of the database means the Activity view never competes with the dashboard for the single database connection.
+- Events are kept for 24 hours.
+- At most 500 different events are kept. Beyond that, the oldest are dropped.
+- Events are stored in `<data_dir>/events.jsonl`, not in Mooring's database, and are kept across a
+  restart.
+- There is nothing to configure.
 
-## Activity vs. Alerts vs. Audit
+## Activity, alerts and the audit log
 
-- **Activity** — a passive feed of recent operational events. Always on; nothing to configure.
-- **[Alerts](./alerting.md)** — Mooring reaches out to *you* (email, Slack, …) when something needs attention. Opt-in.
-- **Audit log** — the tamper-evident record of operator actions (logins, deploys, deletes) for security review.
+| Page | Content |
+|---|---|
+| **Activity** | Recent warnings and errors. Always on. |
+| [**Alerts**](./alerting.md) | Messages Mooring sends to your channels. Off until turned on. |
+| **Audit log** | The record of sign-ins and actions (deploys, deletes, setting changes). |

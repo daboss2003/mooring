@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/daboss2003/mooring/internal/audit"
-	"github.com/daboss2003/mooring/internal/dockerexec"
 	"github.com/daboss2003/mooring/internal/monitor"
 	"github.com/daboss2003/mooring/internal/scale"
 	"github.com/daboss2003/mooring/internal/selfheal"
@@ -103,6 +102,9 @@ func (s *Server) Remediate(ctx context.Context, app monitor.App, service string,
 			return fmt.Errorf("container %s is not a copy of %s/%s", shortContainerID(id), app.Project, service)
 		}
 	}
+	if err := s.leaseRecheck("selfheal", app.Project, service); err != nil {
+		return err
+	}
 	logLine := func(l string) { s.log.Debug("selfheal", "service", service, "out", l) }
 	restore := t.Restore || rung == selfheal.RungRestore
 	switch {
@@ -110,7 +112,7 @@ func (s *Server) Remediate(ctx context.Context, app monitor.App, service string,
 		return fmt.Errorf("a single-copy target is only valid for a restart")
 	case restore:
 		// Intentional: read the deployed definition fresh rather than trust the supervisor's cached facts
-		// or the run dir's compose `scale:` (a deploy that failed after writing it may have changed it).
+		// or the app's compose file `scale:` (a deploy that failed after writing it may have changed it).
 		// The count is passed with --scale; without a count, `up -- <svc>` would converge the service to
 		// ONE copy — removing the copies of a service the autoscaler manages.
 		n := declaredReplicas(s.currentDef(app.Project), service)
@@ -158,8 +160,17 @@ func (s *Server) Remediate(ctx context.Context, app monitor.App, service string,
 		return s.runner.RestartContainersHeld(ctx, []string{t.CopyID}, logLine)
 	}
 
-	env := s.composeEnv(&app)
-	envFile, cleanup, err := s.renderEnvFile(&app, env)
+	// The compose target comes from the app's name, never from the snapshot's (container label) view.
+	job, err := s.existingComposeTarget(app.Project)
+	if err != nil {
+		return fmt.Errorf("%s: %w", app.Project, err)
+	}
+	capp, err := s.composeApp(app.Project, &app)
+	if err != nil {
+		return err
+	}
+	env := s.composeEnv(capp)
+	envFile, cleanup, err := s.renderEnvFile(capp, env)
 	defer cleanup()
 	if err != nil {
 		return fmt.Errorf("render env file: %w", err)
@@ -168,15 +179,15 @@ func (s *Server) Remediate(ctx context.Context, app monitor.App, service string,
 	// recreate/redeploy/restore create containers from the compose → run the chokepoint validator +
 	// heal managed config files (never deploy unsafe/un-rendered config, even to self-heal).
 	if rung == selfheal.RungRecreate || rung == selfheal.RungRedeploy || restore {
-		if res := s.validateAppCompose(&app, env); !res.OK() && s.cfg.ComposeValidation.Mode != "review" {
-			return fmt.Errorf("§5.6 compose validation failed (%d findings)", len(res.Violations))
+		if res, review := s.validateAppCompose(app.Project, env), s.cfg.ComposeValidation.Mode == "review"; res.Refused(review) {
+			return fmt.Errorf("compose validation failed (%d findings)", len(res.Refusing(review)))
 		}
-		if err := s.materializeConfigFiles(&app, env); err != nil {
+		if err := s.materializeConfigFiles(capp, env); err != nil {
 			return fmt.Errorf("config-file materialization: %w", err)
 		}
 	}
 
-	job := dockerexec.Job{Project: app.Project, Dir: app.WorkingDir, ConfigFiles: app.ConfigFiles, EnvFile: envFile, Action: args, Service: service}
+	job.EnvFile, job.Action, job.Service = envFile, args, service
 	if len(args) > 0 && args[0] == "up" {
 		// Recreate remediation is an `up` — recover a stranded name conflict too. This path ALREADY
 		// holds the one-docker-child semaphore (RunHeld), so the reap must use the *Held variants
@@ -187,6 +198,25 @@ func (s *Server) Remediate(ctx context.Context, app monitor.App, service string,
 			s.runner.RemoveContainersHeld, nil)
 	}
 	return s.runner.RunHeld(ctx, job, nil)
+}
+
+// leaseRecheck refuses a self-heal or autoscaler action while project holds the expected_down lease. Those
+// loops read the lease when they decide, before they take the docker slot; a deploy's mount stop step
+// (stopMountConflicts) takes the lease with the slot held, so a decision taken just before it could restart or
+// add a copy of a container the deploy has just stopped. Called with the slot held, every such step is seen.
+// A lease that can't be read counts as held (fail closed), as for scheduled tasks. A held lease is
+// selfheal.ErrLeased, so the self-heal watcher uses no attempt on it.
+func (s *Server) leaseRecheck(loop, project, service string) error {
+	leased, err := s.appLeased(project)
+	switch {
+	case err != nil:
+		s.log.Warn(loop+": not run: the app's expected_down lease can't be read", "app", project, "service", service, "err", err)
+		return fmt.Errorf("%s/%s: not run: the app's expected_down lease can't be read: %w", project, service, err)
+	case leased:
+		s.log.Info(loop+": not run: the app is being deployed or restarted", "app", project, "service", service)
+		return fmt.Errorf("%s/%s: not run: the app is being deployed or restarted (%w)", project, service, selfheal.ErrLeased)
+	}
+	return nil
 }
 
 // leaseExpectedDown acquires a bounded expected_down lease for project and returns

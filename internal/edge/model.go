@@ -108,6 +108,22 @@ type caddyMatch struct {
 	// ClientIP matches the client address Caddy derived through the server's trusted proxies (Caddy
 	// ≥ 2.7; the TCP peer when the peer isn't trusted). Same shape as remote_ip.
 	ClientIP *caddyRemoteIP `json:"client_ip,omitempty"`
+	// Method matches the request method (upper case, exact).
+	Method []string `json:"method,omitempty"`
+	// Protocol is "http" (the request arrived without TLS) or "https" (with TLS).
+	Protocol string `json:"protocol,omitempty"`
+	// Header matches request headers: field → accepted values (exact).
+	Header map[string][]string `json:"header,omitempty"`
+	// VarsRegexp matches the value of a placeholder against a regular expression: "{placeholder}" →
+	// pattern (Caddy's vars_regexp).
+	VarsRegexp map[string]caddyRegexp `json:"vars_regexp,omitempty"`
+	// Not negates: the request must match NONE of these matcher sets.
+	Not []caddyMatch `json:"not,omitempty"`
+}
+
+// caddyRegexp is one regular expression (RE2) of a regexp matcher.
+type caddyRegexp struct {
+	Pattern string `json:"pattern"`
 }
 
 type caddyRemoteIP struct {
@@ -124,6 +140,8 @@ type caddyHandler struct {
 	HealthChecks  *caddyHealthChecks  `json:"health_checks,omitempty"`
 	// headers handler
 	Response *caddyHeaderOps `json:"response,omitempty"`
+	// subroute: handlers that run only for the requests their own matchers accept
+	Routes []caddyRoute `json:"routes,omitempty"`
 	// static_response
 	StatusCode int    `json:"status_code,omitempty"`
 	Body       string `json:"body,omitempty"`

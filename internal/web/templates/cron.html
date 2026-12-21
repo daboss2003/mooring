@@ -21,14 +21,16 @@
       <tbody>
       {{range .CronHistory}}
         <tr>
-          <td class="mono">{{template "ts" .StartedAt}}</td>
+          <td class="mono">{{if .SkippedUntil}}{{template "ts" .SkippedUntil}}{{else}}{{template "ts" .StartedAt}}{{end}}</td>
           <td class="mono">{{.Slug}}</td>
           <td>{{.Task}} <span class="muted small">({{.Service}})</span></td>
-          <td>
+          <td class="wrap-cell">
             {{if not .Finished}}<span class="badge">running…</span>
             {{else if .OK}}<span class="badge health-healthy">ok</span>
+            {{else if .Skipped}}<span class="badge badge-muted">skipped</span>
             {{else}}<span class="badge health-unhealthy">failed{{if .ExitCode}} (exit {{.ExitCode}}){{end}}</span>{{end}}
-            {{if .Detail}}<div class="muted small wrap-cell">{{.Detail}}</div>{{end}}
+            {{if .Detail}}<div class="muted small">{{.Detail}}</div>{{end}}
+            {{if .SkippedUntil}}<div class="muted small">skipped at each check from {{template "ts" .StartedAt}}</div>{{end}}
           </td>
           <td class="mono">{{if .DurationText}}{{.DurationText}}{{else}}—{{end}}</td>
           <td><a class="link" href="/cron/runs/{{.ID}}">logs</a></td>

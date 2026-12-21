@@ -221,8 +221,12 @@ type DNSPluginInstaller struct {
 	DataDir   string   // "" = never use or install a Mooring-owned build (Mooring running as root)
 	Providers []string // distinct dns01 providers from config.yaml
 	State     *DNSPlugins
-	OnSwap    func() // restart the supervised Caddy on the new binary (nil: no restart)
-	Log       *slog.Logger
+	// Pin, when set, decides the binary (Pin.Resolve: an owned build that is not in the record of builds
+	// Mooring installed is never run, read or restarted onto — the install loop downloads a build
+	// instead) and records every build this installer installs. nil = ResolveCaddyUnverified(DataDir), no record.
+	Pin    *BinPin
+	OnSwap func() // restart the supervised Caddy on the new binary (nil: no restart)
+	Log    *slog.Logger
 
 	BuildServer string       // "" = DefaultBuildServer
 	Client      *http.Client // nil = a bounded https client
@@ -275,6 +279,14 @@ type DNSPluginInstaller struct {
 	refreshMu   sync.Mutex
 	refreshing  bool      // a Refresh is downloading
 	lastRefresh time.Time // when this process's last Refresh download started (refreshAttemptRel keeps it across restarts)
+}
+
+// resolve is the binary the edge runs: the pin's choice when there is one.
+func (i *DNSPluginInstaller) resolve() string {
+	if i.Pin != nil {
+		return i.Pin.Resolve()
+	}
+	return ResolveCaddyUnverified(i.DataDir)
 }
 
 // syncErrPrefix starts SyncErr.
@@ -463,7 +475,7 @@ func modulesOf(ctx context.Context, bin string) (map[string]bool, error) {
 // before the edge renders its first config.
 func (i *DNSPluginInstaller) Check(ctx context.Context) []string {
 	var mods map[string]bool
-	if bin := ResolveCaddy(i.DataDir); bin != "" {
+	if bin := i.resolve(); bin != "" {
 		before := statBin(bin)
 		var err error
 		if mods, err = modulesOf(ctx, bin); err != nil {
@@ -505,7 +517,7 @@ func (i *DNSPluginInstaller) Check(ctx context.Context) []string {
 // Sync has read the new binary's modules, so that push carries no wildcard the binary might lack (fail
 // closed). A provider marked Permanent is left alone.
 func (i *DNSPluginInstaller) Launched() uint64 {
-	id := statBin(ResolveCaddy(i.DataDir))
+	id := statBin(i.resolve())
 	p := i.State
 	if p == nil {
 		return i.syncGen.Add(1)
@@ -544,7 +556,7 @@ func (i *DNSPluginInstaller) Sync(ctx context.Context, gen uint64) (read, enable
 		return true, false
 	}
 	for failed := false; ; {
-		bin := ResolveCaddy(i.DataDir)
+		bin := i.resolve()
 		before := statBin(bin)
 		var mods map[string]bool
 		err := errors.New("no caddy binary found")
@@ -771,7 +783,7 @@ func (i *DNSPluginInstaller) attempt(ctx context.Context, missing []string) erro
 		return err
 	}
 	dns, want := i.dnsPackages()
-	if bin := ResolveCaddy(i.DataDir); bin != "" {
+	if bin := i.resolve(); bin != "" {
 		id := statBin(bin)
 		// Intentional: the same unchanged file that failed CheckBuild is not checked again, the attempt
 		// downloads a build instead; checking it again would fail the same way, and no download would ever run.
@@ -804,7 +816,7 @@ func (i *DNSPluginInstaller) attempt(ctx context.Context, missing []string) erro
 	i.log().Info("edge: installing a Caddy build with the DNS plugin(s) for the wildcard certs",
 		"missing", strings.Join(missing, ","), "packages", strings.Join(pkgs, ","), "path", OwnedCaddyPath(i.DataDir))
 	path, err := i.install(ctx, InstallOptions{DataDir: i.DataDir, Packages: pkgs, WantModules: want, BuildServer: i.BuildServer,
-		Client: i.Client, Check: i.downloadCheck()}, extras)
+		Client: i.Client, Check: i.downloadCheck(), Pin: i.Pin}, extras)
 	if err != nil {
 		i.installFailed(missing, err)
 		return err
@@ -1079,7 +1091,7 @@ func (i *DNSPluginInstaller) Refresh(ctx context.Context) (bool, error) {
 	pkgs, extras := i.withSystemPlugins(ctx, dns)
 	i.log().Info("edge: refreshing the Mooring-owned Caddy build", "packages", strings.Join(pkgs, ","), "path", owned)
 	path, err := i.install(ctx, InstallOptions{DataDir: i.DataDir, Packages: pkgs, WantModules: want,
-		BuildServer: i.BuildServer, Client: i.Client, SkipIfSame: true, Check: i.downloadCheck()}, extras)
+		BuildServer: i.BuildServer, Client: i.Client, SkipIfSame: true, Check: i.downloadCheck(), Pin: i.Pin}, extras)
 	switch {
 	case errors.Is(err, ErrBuildUnchanged):
 		i.log().Info("edge: the downloaded Caddy build is the same as the installed one; kept", "path", owned)

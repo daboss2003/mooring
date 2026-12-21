@@ -10,7 +10,6 @@ import (
 
 	"github.com/daboss2003/mooring/internal/audit"
 	"github.com/daboss2003/mooring/internal/crypto"
-	"github.com/daboss2003/mooring/internal/dockerexec"
 )
 
 // dockerDownAcquireTimeout bounds how long a delete waits for the shared git/deploy
@@ -24,8 +23,9 @@ const dockerDownAcquireTimeout = 45 * time.Second
 // plane must be armed (the teardown stops + removes containers), and the operator must
 // RE-AUTHENTICATE (password, plus a TOTP code when 2FA is enabled) — gated by the same
 // brute-force lockout as login. It then runs the full teardown: `compose down --volumes
-// --remove-orphans` (containers, networks, AND data volumes), removes the run dir + the
-// git object store (the local repo clone), and erases every per-app record. Irreversible.
+// --remove-orphans` (containers, networks, AND data volumes), removes the run dir, the
+// git object store (the local repo clone) and the compose file, and erases every per-app
+// record. Irreversible.
 func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("project")
 	actor := sessionUser(r)
@@ -129,6 +129,21 @@ func (s *Server) verifyOperatorPassword(ctx context.Context, username, password 
 	return pwOK
 }
 
+// deleteMarkID is the entry of s.heldDown that marks an app delete running (deleteRunning).
+// Intentional: kept next to the deploy's mark (deployMarkID), under a key no container id can be (ids are
+// hex), so the start guard, which asks heldDownByDeploy only about container ids, never sees it.
+const deleteMarkID = "(delete)"
+
+// markDelete marks slug as being deleted, until endDeleteMark (teardownApp).
+func (s *Server) markDelete(slug string) { s.holdDown(slug, deleteMarkID) }
+
+// endDeleteMark ends a mark markDelete set.
+func (s *Server) endDeleteMark(slug string) { s.endHoldDown(slug, []string{deleteMarkID}) }
+
+// deleteRunning reports whether a delete of slug is between its first docker call and its end. An operator's
+// start, restart or redeploy is refused meanwhile (lifecycleBlock).
+func (s *Server) deleteRunning(slug string) bool { return s.heldDownByDeploy(slug, deleteMarkID) }
+
 // teardownApp removes EVERYTHING an app owns. It returns (gateErr, errs):
 //   - gateErr != nil means the GATE failed — the containers could not be stopped
 //     (busy lock or `down` error) — so NOTHING destructive ran; the app is intact and
@@ -157,6 +172,12 @@ func (s *Server) teardownApp(ctx context.Context, slug string) (error, []error) 
 		return fmt.Errorf("another git/deploy operation is in progress, so %q's containers could not be stopped — nothing was deleted; try again in a moment", slug), nil
 	}
 	defer s.gitDeploy.Release()
+	// From before the first docker call to the end, whatever the outcome: an operator's start, restart or
+	// redeploy of the app is refused (lifecycleBlock), one already waiting for the docker slot too (it asks again
+	// once it has the slot), so nothing starts containers or creates volumes of the app after `down --volumes`
+	// that would keep running unmanaged once the records below are gone.
+	s.markDelete(slug)
+	defer s.endDeleteMark(slug)
 	defer s.beginForeground()()
 	// Suspend self-heal and the autoscaler for the app until the teardown is over: a snapshot taken
 	// mid-`down` (some services gone, others still running) would otherwise read as copies to restore.
@@ -167,13 +188,8 @@ func (s *Server) teardownApp(ctx context.Context, slug string) (error, []error) 
 	// must SUCCEED before any irreversible deletion — a skipped/failed `down` would
 	// orphan live containers + data volumes while we wipe the records that track them.
 	if s.runner != nil {
-		runDir := s.appRunDir(slug)
-		job := dockerexec.Job{Project: slug, Action: []string{"down", "--volumes", "--remove-orphans"}}
-		composeAbs := filepath.Join(runDir, "docker-compose.yml")
-		if fi, err := os.Stat(composeAbs); err == nil && !fi.IsDir() {
-			job.Dir = runDir
-			job.ConfigFiles = []string{composeAbs}
-		}
+		// The app's compose file when it has one, else the project name alone (downJob).
+		job := s.downJob(slug, "down", "--volumes", "--remove-orphans")
 		if derr := s.runner.Run(ctx, job, func(string) {}); derr != nil {
 			return fmt.Errorf("could not stop and remove %q's containers/volumes — nothing was deleted: %w", slug, derr), nil
 		}
@@ -196,6 +212,7 @@ func (s *Server) teardownApp(ctx context.Context, slug string) (error, []error) 
 	if confinedUnder(objDir, gitRoot) && filepath.Dir(filepath.Clean(objDir)) == filepath.Clean(gitRoot) {
 		add("git object store", os.RemoveAll(objDir))
 	}
+	add("compose file", s.removeComposeDir(slug))
 
 	// Clear the app's public edge + L4 routes and push the change live.
 	if s.edgeRoutes != nil {

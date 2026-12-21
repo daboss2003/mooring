@@ -99,6 +99,7 @@ type securityStatusView struct {
 	LastArchived  string
 	ArchiveBehind string
 	ArchiveErr    string
+	ArchiveNote   string // why a segment waits while uploads work
 	Problem       string // what is wrong, as a clause ("host:auth is not collecting"); "" when nothing is
 }
 
@@ -608,7 +609,7 @@ func securityStatusOf(st siem.Status, now time.Time) *securityStatusView {
 		QueueHigh: st.QueueCap > 0 && st.Queue*10 >= st.QueueCap*9,
 		Disk:      humanBytes(uint64(max(st.DiskBytes, 0))),
 		Segments:  groupDigits(st.Segments),
-		ArchiveOn: st.ArchiveOn, ArchiveErr: st.ArchiveErr,
+		ArchiveOn: st.ArchiveOn, ArchiveErr: st.ArchiveErr, ArchiveNote: st.ArchiveNote,
 		ArchiveBehind: groupDigits(st.ArchiveBehind),
 	}
 	if !st.Oldest.IsZero() {
@@ -639,7 +640,8 @@ func securityStatusOf(st siem.Status, now time.Time) *securityStatusView {
 		problems = append(problems, strings.Join(down, ", ")+" are not collecting")
 	}
 	if st.ArchiveErr != "" {
-		problems = append(problems, "the last S3 archive upload failed")
+		// Not "the last upload failed": the bucket's check at start sets it before any upload.
+		problems = append(problems, "the S3 archive is failing")
 	}
 	v.Problem = strings.Join(problems, "; ")
 	return v

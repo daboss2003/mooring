@@ -480,7 +480,7 @@ func TestDNSPluginInstallerChecksTheBuildBeforeTheSwap(t *testing.T) {
 	if err := inst.attempt(ctx, missing); err != nil {
 		t.Fatalf("attempt with a build that passes the check: %v", err)
 	}
-	if checks != 2 || swaps.Load() != 1 || !state.Status("cloudflare").OnDisk || ResolveCaddy(dataDir) != OwnedCaddyPath(dataDir) {
+	if checks != 2 || swaps.Load() != 1 || !state.Status("cloudflare").OnDisk || ResolveCaddyUnverified(dataDir) != OwnedCaddyPath(dataDir) {
 		t.Errorf("checks=%d swaps=%d status=%+v; want the build installed and the edge restarted", checks, swaps.Load(), state.Status("cloudflare"))
 	}
 }

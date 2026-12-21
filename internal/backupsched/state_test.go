@@ -84,14 +84,36 @@ func (b *memBucket) keys() []string {
 }
 
 type alertRec struct {
-	mu   sync.Mutex
-	msgs []string
+	mu    sync.Mutex
+	msgs  []string
+	ended []string
+	all   []Alert
 }
 
-func (a *alertRec) fn(level, title, detail string) {
+// fn records the alerts raised; the ends of alerts (Resolved) are kept apart in ended.
+func (a *alertRec) fn(al Alert) {
 	a.mu.Lock()
-	a.msgs = append(a.msgs, level+" "+title)
-	a.mu.Unlock()
+	defer a.mu.Unlock()
+	a.all = append(a.all, al)
+	if al.Resolved {
+		a.ended = append(a.ended, al.Key)
+		return
+	}
+	a.msgs = append(a.msgs, al.Level+" "+al.Title)
+}
+
+// uploads is what was sent about off-box uploads of volume backups (keys "upload:…"), without
+// the "failed:…" alerts about making the backup.
+func (a *alertRec) uploads() []Alert {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out []Alert
+	for _, al := range a.all {
+		if strings.HasPrefix(al.Key, "upload:") {
+			out = append(out, al)
+		}
+	}
+	return out
 }
 
 func (a *alertRec) n() int { a.mu.Lock(); defer a.mu.Unlock(); return len(a.msgs) }
@@ -349,6 +371,8 @@ func TestStateBackupUploadHasADeadline(t *testing.T) {
 	b, al := newBucket(), &alertRec{}
 	r := stateRunner(t, b, al, &clock)
 	r.uploadTimeout = func(int64) time.Duration { return 50 * time.Millisecond }
+	var results []error
+	r.SetS3Hooks(S3Hooks{Result: func(err error) { results = append(results, err) }})
 	b.onPut = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
 	done := make(chan error, 1)
 	go func() { done <- r.Check(context.Background()) }()
@@ -360,13 +384,17 @@ func TestStateBackupUploadHasADeadline(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("a stalled upload held the check: no deadline")
 	}
-	if al.n() != 1 {
-		t.Errorf("a timed-out upload must alert like any failure: %d alerts", al.n())
+	if len(results) != 1 || !errors.Is(results[0], context.DeadlineExceeded) || al.n() != 0 {
+		t.Errorf("a timed-out upload must be reported as a failed upload and nothing else: results %v, alerts %v", results, al.msgs)
 	}
-	if got := stateUploadTimeout(0); got != time.Hour {
-		t.Errorf("deadline for a small archive = %v, want 1h", got)
+	if got := r2deadline(t); got != time.Hour+80*time.Minute {
+		t.Errorf("a new runner's deadline for 5 GiB = %v, want 2h20m", got)
 	}
-	if got := stateUploadTimeout(5 << 30); got != time.Hour+80*time.Minute {
-		t.Errorf("deadline for 5 GiB = %v, want 2h20m", got)
-	}
+}
+
+// r2deadline is the upload deadline a new StateRunner gives a 5 GiB backup.
+func r2deadline(t *testing.T) time.Duration {
+	t.Helper()
+	cat, _ := testCatalog(t)
+	return NewState(cat, newBucket(), "", nil, nil).uploadTimeout(5 << 30)
 }

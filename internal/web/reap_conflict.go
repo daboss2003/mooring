@@ -2,9 +2,11 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/daboss2003/mooring/internal/definition"
@@ -34,6 +36,17 @@ type runUp func(ctx context.Context, onLine func(string)) error
 // RemoveContainersHeld, matching runUp's semaphore flavor.
 type removeContainers func(ctx context.Context, ids []string, onLine func(string)) error
 
+// upCallsKey is the context key of countUpCalls' counter.
+type upCallsKey struct{}
+
+// countUpCalls returns ctx with a counter of the runUpWithConflictReap calls made under it (one per `up`, its
+// retry not counted), and a function that reads it. A deploy reads it after its paced rollout, whose every
+// step is such a call, to know how many steps ran.
+func countUpCalls(ctx context.Context) (context.Context, func() int) {
+	n := new(atomic.Int64)
+	return context.WithValue(ctx, upCallsKey{}, n), func() int { return int(n.Load()) }
+}
+
 // runUpWithConflictReap runs an `up` and, if it fails with a docker "name already in use" conflict
 // caused by THIS app's OWN stranded container (an interrupted --force-recreate strand), reaps the
 // offending container(s) and retries the up ONCE. Strictly scoped and fail-closed: it only removes
@@ -42,9 +55,16 @@ type removeContainers func(ctx context.Context, ids []string, onLine func(string
 // name. On a second failure — or when nothing is safely reapable — it returns the original up error
 // (recovery already attempted; a human must look).
 //
+// A *StartRefusal in the result is always the start guard's refusal of the FIRST up (compose never ran): a
+// refusal of the retry comes back as a plain error with the same text, since the first up ran and may have
+// created or started containers.
+//
 // The reap runs AFTER up returns (never inside onLine, which fires while the docker-child semaphore
 // is held — reaping there would self-deadlock). `declared` is this app's set of service names.
 func (s *Server) runUpWithConflictReap(ctx context.Context, slug string, declared map[string]bool, up runUp, remove removeContainers, onLine func(string)) error {
+	if n, ok := ctx.Value(upCallsKey{}).(*atomic.Int64); ok {
+		n.Add(1)
+	}
 	var conflictID string
 	scan := func(line string) {
 		if onLine != nil {
@@ -77,7 +97,13 @@ func (s *Server) runUpWithConflictReap(ctx context.Context, slug string, declare
 	if remErr := remove(ctx, ids, onLine); remErr != nil {
 		emit(onLine, "note: some stuck containers reported a removal error ("+remErr.Error()+") — retrying anyway")
 	}
-	return up(ctx, onLine) // one bounded retry
+	retryErr := up(ctx, onLine) // one bounded retry
+	if refusal := (*StartRefusal)(nil); errors.As(retryErr, &refusal) {
+		// Intentional: the refusal is not passed on as one. A caller reads a *StartRefusal as "the start guard
+		// refused this up before compose ran, nothing of it was created or started"; here the first up ran.
+		return errors.New(retryErr.Error())
+	}
+	return retryErr
 }
 
 // conflictReapSet resolves — over the READ plane only — the SAFE set of container ids to reap for a

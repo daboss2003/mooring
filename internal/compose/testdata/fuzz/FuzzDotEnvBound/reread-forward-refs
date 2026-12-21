@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("A0=$B$B$B\nA1=${B}${B}\nB: xxxxxxxxxxxxxxxx\n")

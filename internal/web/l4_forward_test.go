@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -99,7 +98,7 @@ func TestDeployKernelRouteCompose(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "up failed") {
 			t.Fatalf("l4=%v: expected up to fail (write plane disabled) after generation, got %v", l4On, err)
 		}
-		out, rerr := os.ReadFile(filepath.Join(e.srv.appRunDir(slug), "docker-compose.yml"))
+		out, rerr := os.ReadFile(appComposeFile(e.srv, slug))
 		if rerr != nil {
 			t.Fatal(rerr)
 		}
@@ -161,7 +160,7 @@ func TestDeployL4CollisionRefusedBeforeDocker(t *testing.T) {
 			if got, _, _ := p.e.srv.gitStore.Get("shop"); got.UpdateState != "update_blocked" {
 				t.Errorf("state = %q, want update_blocked", got.UpdateState)
 			}
-			if _, serr := os.Stat(filepath.Join(p.e.srv.appRunDir("shop"), "docker-compose.yml")); serr == nil {
+			if _, serr := os.Stat(appComposeFile(p.e.srv, "shop")); serr == nil {
 				t.Error("the refusal must come before the compose is generated")
 			}
 			if calls := p.docker.calls(); len(calls) != 0 {

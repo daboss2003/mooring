@@ -1,0 +1,35 @@
+name: mounts
+services:
+    api:
+        image: ghcr.io/example/api:2.1.0
+        volumes:
+            - ./static:/srv/static:ro
+        scale: 2
+    broker:
+        image: eclipse-mosquitto:2.0.20
+        ports:
+            - 0.0.0.0:1883:1883/tcp
+    web:
+        image: ghcr.io/example/web:2.1.0
+        restart: unless-stopped
+        ports:
+            - 8443:8443
+        volumes:
+            - ./uploads:/srv/uploads
+            - ././static:/srv/static:ro
+            - ./data/web:/var/lib/web
+            - db:/var/cache/web
+            - ./.mooring/cfg/web/0:/etc/web/web.conf:ro
+            - ./.mooring/cfg/web/1:/etc/web/extra.conf:ro
+            - ./.mooring/secrets/web/API_KEY:/run/secrets/API_KEY:ro
+            - ./.mooring/certs/web/web.example.com:/etc/web/certs:ro
+        environment:
+            - MODE=web
+    worker:
+        image: ghcr.io/example/worker:2.1.0
+        volumes:
+            - ./uploads:/srv/uploads
+            - ./data/worker:/var/lib/worker
+            - ./.mooring/secrets/worker/API_KEY:/run/secrets/API_KEY:ro
+volumes:
+    db: null

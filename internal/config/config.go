@@ -1113,6 +1113,11 @@ func applyDefaults(c *Config) {
 	}
 	if c.DataDir == "" {
 		c.DataDir = "/var/lib/mooring"
+	} else if filepath.IsAbs(c.DataDir) {
+		// Intentional: cleaned, not refused. The apps root is data_dir + "-apps" and the compose
+		// validator's protected paths are derived from data_dir, so a trailing slash or a "./"
+		// would put the apps root inside data_dir; the cleaned spelling means the same directory.
+		c.DataDir = filepath.Clean(c.DataDir)
 	}
 	if c.Docker.ProxyAddr == "" {
 		c.Docker.ProxyAddr = "127.0.0.1:2375"
@@ -1327,6 +1332,14 @@ func (c *Config) Problems() []yamldiag.Problem {
 		} else if len(key) != 32 {
 			add("encryption_key_previous", "encryption_key_previous: must be 32 bytes (AES-256) after base64-decode")
 		}
+	}
+
+	// --- data_dir: where the apps, their compose files and the backups live ---
+	switch {
+	case !filepath.IsAbs(c.DataDir):
+		add("data_dir", "data_dir: must be an absolute path")
+	case filepath.Clean(c.DataDir) == "/":
+		add("data_dir", "data_dir: must not be the root directory")
 	}
 
 	// --- IP allowlist: empty = deny-all, refused at boot (plan §5.1/§5.2) ---

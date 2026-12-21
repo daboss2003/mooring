@@ -6,16 +6,21 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/daboss2003/mooring/internal/audit"
 	"github.com/daboss2003/mooring/internal/definition"
 	"github.com/daboss2003/mooring/internal/envstore"
+	"github.com/daboss2003/mooring/internal/git"
+	"github.com/daboss2003/mooring/internal/gitstore"
+	"github.com/daboss2003/mooring/internal/secretgen"
 )
 
 // preview.go implements per-PR ephemeral environments: a GitHub `pull_request` webhook spins up
@@ -247,24 +252,20 @@ func (s *Server) handlePreviewToggle(w http.ResponseWriter, r *http.Request) {
 // tears that preview down. The teardown is SCOPED — it only ever touches an app that is a
 // preview of THIS base — so a webhook can never destroy a real app.
 func (s *Server) handlePRWebhook(w http.ResponseWriter, r *http.Request) {
-	token := r.PathValue("token")
-	if s.gitStore == nil || token == "" {
-		notFound(w) // never reveal whether the feature/token exists
-		return
-	}
-	if !s.webhookRL.allow("pr:" + token) {
-		http.Error(w, "rate limited", http.StatusTooManyRequests)
-		return
-	}
-	base, secret, ok := s.gitStore.WebhookLookup(token)
+	// The order is: token form → lookup → previews enabled → body read → signature → per-token
+	// budget. The body (capped at prWebhookBodyLimit by capBody and again below) is read only
+	// for a token that exists on an app with previews on.
+	// Intentional: the signature is verified BEFORE the per-token budget is charged (see
+	// handleWebhook). A caller who knows the URL but not the secret can therefore make this
+	// handler read and hash up to prWebhookBodyLimit per call, at its per-address rate
+	// (rateLimitMiddleware) — accepted because the URL token is itself a credential.
+	base, secret, ok := s.webhookApp(w, r)
 	if !ok {
-		s.auditWebhook(r, "", audit.Deny, "unknown token")
-		notFound(w)
 		return
 	}
 	cfg, exists, _ := s.gitStore.Get(base)
 	if !exists || !cfg.PreviewEnabled {
-		s.auditWebhook(r, base, audit.Deny, "previews not enabled")
+		s.auditWebhookDeny(r, base, "previews not enabled")
 		notFound(w)
 		return
 	}
@@ -275,8 +276,11 @@ func (s *Server) handlePRWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !verifyGitHubSig(secret, body, r.Header.Get("X-Hub-Signature-256")) {
-		s.auditWebhook(r, base, audit.Deny, "bad signature")
+		s.auditWebhookDeny(r, base, "bad signature")
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if !s.webhookBudget(w, r, "pr:") {
 		return
 	}
 	// Only act on pull_request events (ignore ping/others with a 204 so GitHub shows success).
@@ -349,6 +353,15 @@ func (s *Server) createOrUpdatePreview(ctx context.Context, base string, number 
 	if !ok {
 		return fmt.Errorf("preview: cannot form a valid slug for %q PR %d", base, number)
 	}
+	// A provisioned app of that name would become the preview (RegisterPreview knows only git apps): its env would
+	// keep previewKeepVersions versions and lose the secrets the pull request doesn't name.
+	if s.provStore != nil {
+		if _, taken, err := s.provStore.Get(slug); err != nil {
+			return fmt.Errorf("preview: can't check whether %q is a provisioned app: %w", slug, err)
+		} else if taken {
+			return fmt.Errorf("preview: %q is already a provisioned app, so pull request #%d gets no preview", slug, number)
+		}
+	}
 	// Cap live previews per base (accretion guard); refreshing an EXISTING preview is always fine.
 	if _, exists, _ := s.gitStore.Get(slug); !exists {
 		if n, _ := s.gitStore.CountPreviews(base); n >= maxPreviewsPerBase {
@@ -358,28 +371,177 @@ func (s *Server) createOrUpdatePreview(ctx context.Context, base string, number 
 	if err := s.gitStore.RegisterPreview(ctx, base, slug, previewRef(number)); err != nil {
 		return err
 	}
-	// Inherit only NON-secret env (literals/config) — NEVER the operator's pasted secrets, which
-	// would otherwise be readable by arbitrary fork PR code. `generate:` secrets are minted fresh
-	// per preview at deploy, so a preview's own internal DB still gets its own password.
-	if s.envStore != nil {
-		if entries, _, err := s.envStore.Current(base); err == nil {
-			var safe []envstore.Entry
-			for _, e := range entries {
-				if !e.Secret {
-					safe = append(safe, e)
-				}
-			}
-			if len(safe) > 0 {
-				_, _ = s.envStore.Save(ctx, slug, safe, "preview:"+base)
-			}
-		}
-	}
 	cfg, sha, err := s.doFetch(ctx, slug)
 	if err != nil {
 		return err
 	}
+	// After the fetch: which of the preview's secrets stay depends on the pull request's head (previewEnv).
+	if err := s.inheritPreviewEnv(ctx, base, slug, s.previewHeadSecrets(ctx, cfg, sha), onLine); err != nil {
+		return err
+	}
 	_, err = s.deployRepoApp(ctx, cfg, sha, "preview", "webhook", false, false, onLine) // previews are always paced
 	return err
+}
+
+// previewKeepVersions is how many versions of a pull request preview's environment the env store keeps
+// (owner's decision, 2026-12-21): a fork's pushes can save a version of up to envstore.MaxBytes each, and a
+// base app can have maxPreviewsPerBase previews.
+const previewKeepVersions = 3
+
+// EnvKeepVersions is, for envstore.Store.SetKeepVersions, how many versions of an app's environment are kept:
+// previewKeepVersions for a pull request preview (gs knows which apps are), envstore.KeepVersions for any
+// other app, or when gs is nil or can't be read. It reads gs, so the store asks it before a save's
+// transaction begins, never inside one.
+func EnvKeepVersions(gs *gitstore.Store) func(project string) int {
+	return func(project string) int {
+		if gs != nil {
+			if cfg, ok, err := gs.Get(project); err == nil && ok && cfg.PreviewOf != "" {
+				return previewKeepVersions
+			}
+		}
+		return envstore.KeepVersions
+	}
+}
+
+// definitionSecretNames is every secret name def declares or uses: each spec.secrets name (generate: or not,
+// and a keypair's <NAME>_PUB half), each service's env {secret: NAME}, secret_files, config-file
+// {secret: NAME} bindings, and the ops_interface secret (app and service). Never nil.
+// Intentional: a `${NAME}` written in a command is not a use. Docker compose fills it in from the env file,
+// but it is text, not a reference Mooring reads, and counting it would let a fork keep any old value alive by
+// mentioning its name; a secret used that way is kept by declaring it under spec.secrets.
+func definitionSecretNames(def *definition.Definition) map[string]bool {
+	names := map[string]bool{}
+	add := func(n string) {
+		if n != "" {
+			names[n] = true
+		}
+	}
+	for _, sec := range def.Spec.Secrets {
+		add(sec.Name)
+		if secretgen.IsKeypair(sec.Generate) {
+			add(sec.Name + secretgen.PubSuffix)
+		}
+	}
+	if oi := def.Spec.OpsInterface; oi != nil {
+		add(oi.Secret)
+	}
+	for _, svc := range def.Spec.Compose.Services {
+		for _, ev := range svc.Env {
+			add(ev.Secret)
+		}
+		for _, sf := range svc.SecretFiles {
+			add(sf)
+		}
+		for _, cf := range svc.ConfigFiles {
+			for _, b := range cf.Bindings {
+				add(b.Secret)
+			}
+		}
+		if oi := svc.OpsInterface; oi != nil {
+			add(oi.Secret)
+		}
+	}
+	return names
+}
+
+// previewHeadSecrets is the secret names the pull request head sha's mooring file declares or uses
+// (definitionSecretNames), read as the deploy reads it (loadRepoDefinition: the scaffolded default, which
+// names none, when the repo has no mooring.yaml); nil when it can't be read: the deploy then fails on it and
+// says why.
+func (s *Server) previewHeadSecrets(ctx context.Context, cfg gitstore.Config, sha string) map[string]bool {
+	repo, err := git.Open(s.gitObjectDir(cfg.Project))
+	if err != nil {
+		return nil
+	}
+	def, _, err := s.loadRepoDefinition(ctx, repo, sha, cfg.Project, cfg.MooringFile)
+	if err != nil {
+		return nil
+	}
+	return definitionSecretNames(def)
+}
+
+// inheritPreviewEnv copies the base app's NON-secret env (literals/config) into the preview's store —
+// NEVER the operator's pasted secrets, which would otherwise be readable by arbitrary fork PR code.
+// `generate:` secrets are minted for the preview at its first deploy and kept across pushes while the pull
+// request's mooring.yaml names them (named, from previewHeadSecrets; nil: not known, every secret stays), so a
+// preview's own internal DB keeps its own password (previewEnv); the deploy log says how many secrets were
+// removed. A base or preview store that can't be read, or a copy the store refuses, fails the preview: it would
+// otherwise deploy with an env it didn't get. A push that changes nothing writes no version.
+func (s *Server) inheritPreviewEnv(ctx context.Context, base, slug string, named map[string]bool, onLine func(string)) error {
+	if s.envStore == nil {
+		return nil
+	}
+	entries, _, err := s.envStore.Current(base)
+	if err != nil {
+		return fmt.Errorf("preview: read the env of %q: %w", base, err)
+	}
+	var literals []envstore.Entry
+	for _, e := range entries {
+		if !e.Secret {
+			literals = append(literals, e)
+		}
+	}
+	removed := 0
+	_, err = s.envStore.Update(ctx, slug, "preview:"+base, func(cur []envstore.Entry) ([]envstore.Entry, bool) {
+		next, n, changed := previewEnv(cur, literals, named)
+		removed = n
+		return next, changed
+	})
+	var re *envstore.ReadError
+	switch {
+	case errors.As(err, &re):
+		return fmt.Errorf("preview: read the env of %q: %w", slug, err)
+	case err != nil:
+		return fmt.Errorf("preview: copy the env of %q: %w", base, err)
+	}
+	if removed > 0 {
+		// A count only: neither names nor values.
+		onLine(fmt.Sprintf("removed %d secret(s) from the preview's environment that the pull request's mooring.yaml neither declares nor uses", removed))
+	}
+	return nil
+}
+
+// previewEnv is a preview's env after a push: the secrets it holds that the pull request's mooring.yaml
+// declares or uses (named; nil: every secret it holds), then the base's literals, which replace the preview's
+// literals. removed is how many secrets were left out; changed is false when the result is what the preview
+// already holds.
+// Intentional: a secret the pull request doesn't name is removed, even one set by hand on the preview's Env
+// page (owner's decision, 2026-12-21): a fork could otherwise rename its generate: secrets on every push and
+// keep every value minted for the old names, growing the preview's store to the size limit and saving a full
+// copy of it per push.
+// Intentional: a base literal named like one of the preview's kept secrets is left out and the secret stays: a
+// preview's secrets are kept across pushes (owner's decision, 2026-11-26). Replacing them on every push
+// broke a preview database initialised with the first password, and let a fork PR force a fresh round of
+// key minting per push while the deploy gate is held.
+func previewEnv(cur, literals []envstore.Entry, named map[string]bool) (next []envstore.Entry, removed int, changed bool) {
+	secrets := make(map[string]bool, len(cur))
+	for _, e := range cur {
+		if !e.Secret {
+			continue
+		}
+		if named != nil && !named[e.Key] {
+			removed++
+			continue
+		}
+		next = append(next, e)
+		secrets[e.Key] = true
+	}
+	for _, e := range literals {
+		if !secrets[e.Key] {
+			next = append(next, e)
+		}
+	}
+	sort.Slice(next, func(i, j int) bool { return next[i].Key < next[j].Key })
+	if len(next) != len(cur) {
+		return next, removed, true
+	}
+	for i := range next {
+		a, b := next[i], cur[i]
+		if a.Key != b.Key || a.Secret != b.Secret || a.Enc != b.Enc || a.Value.Reveal() != b.Value.Reveal() {
+			return next, removed, true
+		}
+	}
+	return next, removed, false
 }
 
 // teardownPreview removes the pr-<n> preview app — but ONLY if it is actually a preview of THIS

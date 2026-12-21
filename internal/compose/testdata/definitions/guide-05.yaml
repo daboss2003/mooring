@@ -1,0 +1,25 @@
+apiVersion: mooring/v1
+kind: App
+metadata:
+  slug: shop-api
+spec:
+  compose:
+    services:
+      api:
+        image: ghcr.io/example/shop-api:1.4.0
+        ports:
+          - internal: 3000
+        env:
+          LOG_LEVEL: info
+          PRICE_LABEL: "from $5"
+          DATABASE_URL: { secret: DATABASE_URL }
+          SENTRY_DSN: { secret: SENTRY_DSN, optional: true }
+          SESSION_KEY: { secret: SESSION_KEY }
+        secret_files: [JWT_KEY, JWT_KEY_PUB]
+  secrets:
+    - name: DATABASE_URL
+    - name: SENTRY_DSN
+    - name: SESSION_KEY
+      generate: hex:32
+    - name: JWT_KEY
+      generate: ed25519

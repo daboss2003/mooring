@@ -46,7 +46,7 @@ func permsFixCommand(path string) string {
 }
 
 func cmdConfig(args []string) error {
-	const use = "usage: mooring config <check|edit> [--config PATH]"
+	const use = "usage: mooring config <init|check|edit|schema> [--config PATH]"
 	if len(args) == 0 {
 		return usageError(use)
 	}
@@ -55,6 +55,10 @@ func cmdConfig(args []string) error {
 		return runConfigCheck(args[1:], configCheckEnv{stdout: os.Stdout, stderr: os.Stderr, load: config.Load})
 	case "edit":
 		return cmdConfigEdit(args[1:])
+	case "init":
+		return cmdConfigInit(args[1:])
+	case "schema":
+		return cmdConfigSchema(args[1:], os.Stdout)
 	case serviceProbeCommand:
 		return runConfigProbe(args[1:], os.Stdout, config.Load)
 	default:
@@ -331,16 +335,16 @@ func runConfigCheck(args []string, env configCheckEnv) error {
 		fmt.Fprintf(w, "warning: %s\n", x)
 	}
 	if rep.RepeatedLabel != "" {
-		fmt.Fprintf(w, "warning: the dashboard hostname is %s: admin.subdomain repeats the first label of edge.base_domain (if that is not meant, set edge.base_domain to the domain without it)\n", rep.RepeatedLabel)
+		fmt.Fprintf(w, "warning: %s\n", repeatedLabelWarning(rep.RepeatedLabel))
 	}
 	if len(rep.CertHostnames) > 0 {
-		fmt.Fprintln(w, "Certificates are requested for (plus one per app route with its own hostname):")
-		width := 0
+		fmt.Fprintln(w, certHostnamesHeader)
+		names := make([]config.CertName, 0, len(rep.CertHostnames))
 		for _, c := range rep.CertHostnames {
-			width = max(width, len(c.Host))
+			names = append(names, config.CertName{Host: c.Host, Why: c.Why})
 		}
-		for _, c := range rep.CertHostnames {
-			fmt.Fprintf(w, "  %-*s  %s\n", width, c.Host, c.Why)
+		for _, line := range certHostnameLines(names) {
+			fmt.Fprintln(w, line)
 		}
 	}
 	if rep.Changed != nil {
@@ -443,7 +447,7 @@ func logConfigRefused(log *slog.Logger, path string, err error) {
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		log.Error("config.yaml not found; not starting", "file", path, "detail", err.Error(),
-			"hint", "create it: sudo mooring config edit (or pass --config); "+unitRetryNote)
+			"hint", "create it: sudo mooring config init (or pass --config); "+unitRetryNote)
 		return
 	case configUnreadable(err) && !errors.Is(err, fs.ErrPermission):
 		log.Error("config.yaml can't be read; not starting", "file", path, "detail", err.Error(), "hint", unitRetryNote)

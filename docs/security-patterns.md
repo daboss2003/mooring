@@ -1,16 +1,88 @@
 # Log patterns
 
-Mooring groups the log lines of each app service, and the host's unclassified lines, into
-**patterns**: templates with the variable parts masked. After a source's learning period, a template
-seen for the first time is reported as new, and a sharp rise of a known one as a spike. The reports
-are [detections](./security-detections.md) of the four `pattern.*` rules. Only an **owner** can see
+Mooring groups the log lines of each app service, and the server's unclassified host log lines,
+into **patterns**: templates with the variable parts masked. After a source's learning period, a
+template seen for the first time is reported as new, and a sharp rise of a known one as a spike.
+The reports are [detections](./security-detections.md) of the four `pattern.*` rules. This page
+covers reading patterns, setting their state, and the reference for templates, rules and limits.
+
+Log patterns are on by default and run whenever detection is on. Only an **owner** can see
 patterns and change their state.
 
-Log patterns run whenever [detection](./security-detections.md) is on. They are **on by default**.
-
-See also: [Security detections](./security-detections.md) · [Security logs](./security-logs.md) · [Automated response](./security-responses.md)
+Before you start: [detection](./security-detections.md) is running, and at least one app service
+or the host log has written lines since Mooring started.
 
 ---
+
+## Review patterns
+
+1. Open **Security logs** in the sidebar, then the **Patterns** tab (`/security/patterns`).
+2. Read the cards: **Patterns** (and the number of sources), **Lines mined** since Mooring
+   started, **CPU budget used** in the last minute, and **Lines not mined**.
+3. Filter the list with **App**, **Service**, **State**, **Level** and **Host only**; sort by
+   `Last seen`, `Most lines in 24 hours` or `Newest first`. The list shows 50 patterns a page, and
+   the first page updates every 30 seconds.
+4. Select a pattern. Its page (`/security/patterns/<id>`) shows the template, the sample line,
+   the state, the highest level, the source, the first and last time, the lines per hour for the
+   last 7 days and its 20 newest detections.
+5. Select **Find events** to search the Security logs for the pattern's lines.
+
+What the page shows:
+
+| You see | Meaning |
+|---|---|
+| `No patterns yet` | No line has been sorted into a pattern yet. |
+| `Still learning, so no new patterns are reported for them yet:` and a list of sources | Those sources are in their [learning period](#learning-period) (at most 50 are listed). |
+| `N counted only (over budget or a template cap)` under **Lines not mined** | Lines counted without making a template: see [CPU budget](#cpu-budget) and [Limits](#limits). |
+| `N dropped (queue full)` | Lines dropped while the miner was paused over its budget. |
+| **Log patterns are off** | Set `security_logs.detection.patterns.enabled` to `true` and restart Mooring. |
+| **Detection is off** | See [Security detections](./security-detections.md#review-a-detection). |
+
+- A service filter needs its app (`A service needs its app.`), and **Host only** can't be combined
+  with an app (`Pick an app or the host, not both.`).
+- **Find events** searches the source (`app:<slug> svc:<service>`, or `src:host`) and up to 6
+  constant parts of the template as text, the longest first, from a minute before the pattern's
+  first line to a minute after its last. Lines of other patterns that share that text match too.
+- A part with a control character or a Unicode format character (a zero-width space, a
+  bidirectional override) is left out of that search.
+
+## Set the state of a pattern
+
+1. Open the pattern's page.
+2. Under **State**, select one of the buttons:
+
+   | Button | Sets | Page shows |
+   |---|---|---|
+   | **Mark expected** | `expected` | `Marked as expected: the pattern rules stay silent for it.` |
+   | **Ignore spikes** | `ignored` | `Spikes ignored: the spike rule stays silent for it.` |
+   | **Watch again** (**Keep watching** for a new pattern) | `learned` | `Watching again: the pattern rules report it again.` |
+
+3. The list shows the new state. A state can't be set to `new`.
+
+| State | Meaning | `pattern.new`, `pattern.new_error` | `pattern.spike` |
+|---|---|---|---|
+| `learned` | Seen while its source was learning, or put back to watching by an owner. | not reported | reported |
+| `new` | First seen after its source's learning period. | reported once | reported |
+| `expected` | An owner marked it normal. | not reported | not reported |
+| `ignored` (shown as **Spikes ignored**) | An owner switched its spikes off. | reported once, when it was new and not reported yet | not reported |
+
+- **Keep watching** on a new pattern that is not reported yet cancels its report.
+- A state change is recorded in Mooring's audit log (action `security_pattern_state`).
+- The `expected` and `ignored` states an owner set are also kept apart from the templates, by
+  template ID: at most 2,000, the ones set longest ago dropped first. A template that was
+  forgotten and is made again by the same line has its owner's state again.
+
+## Exclude an app or lower the CPU budget
+
+1. Run `sudo mooring config edit` and set the keys in [Configuration](#configuration): add the
+   app's slug to `security_logs.detection.patterns.exclude_apps`, or lower
+   `security_logs.detection.patterns.max_cpu_percent`.
+2. Run `sudo systemctl restart mooring`.
+3. Open the **Patterns** tab. The excluded app's line counts stop rising; **CPU budget used**
+   is shown against the new budget.
+
+Patterns already learned for an excluded app stay until they are forgotten (see
+[Limits](#limits)).
 
 ## What is mined
 
@@ -20,17 +92,18 @@ See also: [Security detections](./security-detections.md) · [Security logs](./s
 | The host | Host events of kind `log` (lines of the host logs that are no SSH, sudo, su, account or Fail2Ban event). A systemd journal line is mined only when root sent it. | `host` |
 
 Not mined: the edge's access log, Mooring's own events, `siem.*` events, events without a message,
-the apps in `exclude_apps`, and events older than 24 hours or more than 5 minutes ahead of the
-server clock (see [How rules are evaluated](./security-detections.md#how-rules-are-evaluated)).
+the apps in `security_logs.detection.patterns.exclude_apps`, and events older than 24 hours or
+more than 5 minutes ahead of the server clock.
 
 A line is the event's `msg` after [redaction](./security-logs.md#redaction): its first 1024 bytes.
-Each scope has its own templates and its own learning period.
+Each scope has its own templates and its own learning period. The dashboard calls a scope a
+source.
 
 ## Templates
 
-A line is split at whitespace and control characters into at most 64 tokens (the rest of a longer
-line is one `<*>`). ANSI colour sequences are skipped. The variable part of each token is replaced
-by a mask:
+A line is split at whitespace and control characters into tokens. ANSI colour sequences are
+skipped. Of a line with more than 64 tokens, the first 63 are kept and the rest is one `<*>`. The
+variable part of each token is replaced by a mask:
 
 | Mask | Replaces |
 |---|---|
@@ -41,18 +114,20 @@ by a mask:
 | `<TS>` | An RFC 3339 time, a date (`2026-11-25`, `2026/11/25`) with an optional time, or a clock time (`08:14`, `08:14:03.120`), with an optional zone. |
 | `<HASH>` | A keyed hash written by redaction (`h:` and 16 hex digits). |
 | `<B64>` | At least 20 base64 or base64url characters with an upper-case letter, a lower-case letter and a digit. |
-| `<STR>` | A quoted run (`"…"` or `'…'`), spaces included. |
-| `<LONG>` | Any other token longer than 32 bytes. |
+| `<STR>` | A quoted run (`"…"` or `'…'`), spaces included, when the quote opens the token or the value of a `key=`. |
+| `<LONG>` | Any other token longer than 32 bytes, and a masked token longer than 64 bytes. |
 | `<*>` | A position where the lines of the template differ. |
 
-- A `key=value` token keeps `key=` and masks the value (`user_id=<NUM>`, `path=<STR>`). The key is
-  letters, digits, `_`, `.` and `-`, at most 32 bytes.
+- A `key=value` token keeps `key=`, and its value is masked like any token (`user_id=<NUM>`,
+  `path=<STR>`, `level=info`). The key is letters, digits, `_`, `.` and `-`, starting with a
+  letter or `_`, at most 32 bytes.
 - Leading brackets and trailing brackets and punctuation stay around a mask: `(12ms),` is
   `(<NUM>),`.
 - A line joins the most similar template among those with the same number of tokens and the same
-  first two tokens (a token with a digit counts as any), when at least half of its tokens are the
-  template's. The template keeps the tokens they share and has `<*>` elsewhere. Otherwise the line
-  starts a template of its own.
+  first two tokens, when at least half of its tokens are the template's. The template keeps the
+  tokens they share and has `<*>` elsewhere. Otherwise the line starts a template of its own.
+- For the first two tokens, a token with a digit counts as any, and a `key=value` token is
+  compared by its key.
 
 ```
 user=<STR> signed in from <IP> in <NUM>
@@ -66,13 +141,13 @@ the template's first text: the same on every server and across restarts.
 ## Learning period
 
 A scope learns from its first mined line for the `learn` of the new-pattern rules: 7 days by
-default. `pattern.new`'s `learn` applies to templates below `warn`, `pattern.new_error`'s to
-templates at `warn` or above.
+default.
 
 - A template first seen while its scope learns has the state `learned` and is never reported as
   new.
-- `pattern.churn` doesn't fire while a scope learns.
-- The Patterns page lists the scopes still learning (at most 50).
+- `pattern.new`'s `learn` applies to a template whose first line is below `warn`,
+  `pattern.new_error`'s to one whose first line is at `warn` or above.
+- `pattern.churn` doesn't fire while a scope learns (the longer of the two `learn` values).
 
 ## Rules
 
@@ -83,9 +158,9 @@ templates at `warn` or above.
 | `pattern.spike` | Log pattern spike | medium | A known template has far more lines in a short time than usual at that time of day. |
 | `pattern.churn` | Log pattern churn | medium | A scope makes new templates faster than the limits allow. |
 
-The rules are built-in rules of type `baseline`: they can be switched off, snoozed and tuned on the
-[Rules page](./security-detections.md#changing-a-built-in-rule), and **Reset** puts the defaults
-back. Their queries aren't evaluated; the Detections page uses them to search for related events.
+The rules are built-in rules of type `baseline`: they can be switched off, snoozed, tuned and
+reset on the Rules page (see [Tune a built-in rule](./security-detections.md#tune-a-built-in-rule)).
+Their queries aren't evaluated.
 
 | Rule | Parameter | Default | Range | Meaning |
 |---|---|---|---|---|
@@ -102,20 +177,19 @@ back. Their queries aren't evaluated; the Detections page uses them to search fo
 
 A template first seen after its scope's learning period has the state `new`. It is reported once,
 `window` after its first line, when it has at least `count` lines: by `pattern.new_error` when a
-line of it was at `warn` or above by then, else by `pattern.new`. The settle time lets the template
-take its final shape (its `<*>` positions) before the report.
+line of it was at `warn` or above by then, else by `pattern.new`.
 
 ```
 log pattern p3f9a1c0b7d2e4a68 — new in shop/web: 3 lines in 5m (error)
 ```
 
-- A template an owner sets to `expected` or `learned` (**Keep watching**) before it is reported is
-  not reported. One set to `ignored` is still reported: `ignored` switches off its spikes only.
+- A template an owner sets to `expected` or `learned` before it is reported is not reported. One
+  set to `ignored` is still reported: `ignored` switches off its spikes only.
 - A template that settles while its rule is switched off is not reported, also after the rule is
   switched on again.
 - Every new template is reported, also the ones a deploy brings.
-- Each of the two rules reports at most 40 templates per hour of the server clock, the oldest
-  first. The others are reported in the following hours.
+- Each of the two rules reports at most 40 templates per clock hour, the oldest first. The others
+  are reported in the following hours.
 - A new template [forgotten for room](#limits) before its report: when it had settled and had
   `count` lines, and its rule is on, it is reported at that time if the hour has reports left;
   otherwise it is not reported and Mooring logs a warning. A template forgotten before it settled
@@ -126,6 +200,10 @@ log pattern p3f9a1c0b7d2e4a68 — new in shop/web: 3 lines in 5m (error)
 `pattern.spike` fires for a template whose first line is `learn` ago or more when its lines in the
 last `window` are at least `count` and more than `factor` times its usual count.
 
+```
+log pattern p3f9a1c0b7d2e4a68 — shop/web: 480 lines in 10m, usually about 12
+```
+
 - The usual count is the highest of three medians, scaled to the window: the median of the
   template's hourly counts at the same local hour of the day on the previous 7 days, and the same
   for the hour before it and for the hour after it. Of an even number of hours a median is the
@@ -135,60 +213,30 @@ last `window` are at least `count` and more than `factor` times its usual count.
   [CPU budget](#cpu-budget), and not hours before the template's first line.
 - Each of the three medians needs at least 3 such hours. An hour of the day with fewer has no
   median; when none of the three has one, the rule doesn't fire.
-- A template fires at most once per `window`.
-- Hours are in the server's local time zone.
-
-```
-log pattern p3f9a1c0b7d2e4a68 — shop/web: 480 lines in 10m, usually about 12
-```
+- A template fires at most once per `window`. Hours are in the server's local time zone.
 
 ### Churn
 
-A scope makes at most 20 new templates a minute and 100 an hour. Lines that would start a template
-past those limits, or past the scope's other [limits](#limits), are counted and not sorted into a
-pattern. Once the scope has learned, `pattern.churn` fires when `count` such lines have
-accumulated, at most once every 10 minutes per scope. Its key is the scope. The summary names the
-cause:
+A scope makes at most 20 new templates per clock minute and 100 per clock hour. Lines that would
+start a template past those limits, or past the scope's other [limits](#limits), are counted and
+not sorted into a pattern. Once the scope has learned, `pattern.churn` fires when `count` such
+lines have accumulated, at most once every 10 minutes per scope. Its key is the scope.
 
 | Lines counted since the last report | Summary |
 |---|---|
 | Past the new-template limits only | `new log patterns past the cap (20 a minute, 100 an hour); N lines not sorted into a pattern` |
-| No room for a new template only (one of the other [limits](#limits), such as the templates of one shape) | `no room left for new log patterns; N lines not sorted into a pattern` |
+| No room for a new template only | `no room left for new log patterns; N lines not sorted into a pattern` |
 | Both | `new log patterns past the cap (20 a minute, 100 an hour) and no room left for new ones; N lines not sorted into a pattern` |
 
 ```
 log scope app:shop/web — new log patterns past the cap (20 a minute, 100 an hour); 37 lines not sorted into a pattern
 ```
 
-## States
-
-| State | Meaning | `pattern.new`, `pattern.new_error` | `pattern.spike` |
-|---|---|---|---|
-| `learned` | Seen while its scope was learning, or put back to watching by an owner. | not reported | reported |
-| `new` | First seen after its scope's learning period. | reported once | reported |
-| `expected` | An owner marked it normal. | not reported | not reported |
-| `ignored` (shown as **Spikes ignored**) | An owner switched its spikes off. | reported once, when it was new and not reported yet | not reported |
-
-Actions on a pattern's page:
-
-| Action | Sets |
-|---|---|
-| **Mark expected** | `expected` |
-| **Ignore spikes** | `ignored` |
-| **Watch again** (**Keep watching** for a new pattern) | `learned` |
-
-A state change is recorded in Mooring's audit log (action `security_pattern_state`). A state can't
-be set to `new`.
-
-The `expected` and `ignored` states an owner set are also kept apart from the templates, by
-template ID: at most 2,000, the ones set longest ago dropped first. A template that was forgotten
-and is made again by the same line has its owner's state again.
-
 ## Detections and alerts
 
 - A pattern detection's key is the pattern's ID (`pattern.churn`: the scope). The detection names
-  the app and service. Its page has **View the log pattern**; with `patterns.enabled: false` it
-  has no pattern link.
+  the app and service. Its page has **View the log pattern** in place of **Find related events**;
+  with `security_logs.detection.patterns.enabled: false` it has neither.
 - The summary holds the scope and the counts, never the template or a line's text. Alerts and
   `siem.detection` events carry the summary only.
 - Pattern detections join no [incident](./security-incidents.md).
@@ -200,15 +248,20 @@ and is made again by the same line has its owner's state again.
 
 ## Sample line
 
-Each pattern keeps one sample: a redacted line of it, at most 512 bytes. It is replaced by a newer
-line at most once an hour, and removed once it is older than the security logs' `hot_retention`
-(checked every hour, and when Mooring starts). The sample is shown on the pattern's page only.
-With `patterns.enabled: false`, every stored sample is removed when Mooring starts.
+Each pattern keeps one sample: a redacted line of it, at most 512 bytes, shown on the pattern's
+page only.
+
+- It is replaced by a newer line at most once an hour.
+- It is removed once it is older than `security_logs.hot_retention` (checked every hour, and when
+  Mooring starts).
+- With `security_logs.detection.patterns.enabled: false`, every stored sample is removed when
+  Mooring starts.
 
 ## CPU budget
 
-Mining runs in one background worker with a CPU budget: `max_cpu_percent` of one CPU core (default
-5), measured per second.
+Mining runs in one background worker with a CPU budget:
+`security_logs.detection.patterns.max_cpu_percent` of one CPU core (default 5), measured per
+second.
 
 - Over the budget in a second: a line is counted only when it fits a template it was sorted into
   before. Other lines are counted as not mined; no template is made or changed.
@@ -217,8 +270,7 @@ Mining runs in one background worker with a CPU budget: `max_cpu_percent` of one
 - An hour in which lines were dropped, or left unmined over the budget, is not used as a spike's
   history.
 
-The Patterns page shows the share of the budget used in the last minute and the lines not mined,
-by reason. Collection, search and the other detection rules are not affected.
+Collection, search and the other detection rules are not affected.
 
 ## Limits
 
@@ -237,30 +289,14 @@ by reason. Collection, search and the other detection rules are not affected.
 | Owner's states kept apart from the templates | 2,000 |
 | New-pattern detections per rule | 40 an hour |
 
-Past the template limits, the template used least recently is forgotten, in this order: first the
-templates seen in one hour only; then, of those, the new templates not reported yet; then the
-templates seen in two or more hours, which take at most three quarters of the places; last the
-templates marked `expected` or `ignored`. A forgotten
-template that comes back is a new template; one that was marked `expected` or `ignored` and comes
-back from the same line has that state again.
+Past the template limits, the template used least recently is forgotten, in this order:
 
-## Dashboard
+1. The templates seen in one hour only; of those, the new templates not reported yet go last.
+2. The templates seen in two or more hours, which take at most three quarters of the places.
+3. The templates marked `expected` or `ignored`.
 
-Both pages are for owners only.
-
-- With `patterns.enabled: false`, the Patterns page says that log patterns are off and how to turn
-  them on.
-- **Patterns** (`/security/patterns`): the number of patterns and scopes, the lines mined since
-  Mooring started, the CPU budget used, the lines not mined, and the scopes still learning. The
-  list shows each pattern's last time, highest level, state, template, source and line count, 50 a page, filtered by app, service, state, minimum level and **Host only**, sorted by last
-  seen, most lines in the last 24 hours, or newest first. The first page updates every 30 seconds.
-- A pattern's page (`/security/patterns/<id>`): the template, the sample line, the state, the
-  highest level, the source, the first and last time, the lines since it was first seen, the lines
-  per hour for the last 7 days, the state actions, and its 20 newest detections. **Find events**
-  searches the Security logs for the source (`app:<slug> svc:<service>`, or `src:host`) and up to 6
-  constant parts of the template as text; lines of other patterns that share that text match too.
-  A part with a control character or a Unicode format character (a zero-width space, a
-  bidirectional override) is left out.
+A forgotten template that comes back is a new template; one that was marked `expected` or
+`ignored` and comes back from the same line has that state again.
 
 ## Storage
 
@@ -268,26 +304,21 @@ Both pages are for owners only.
   (to the day), the states an owner set, and the hours watched are in
   `<data_dir>/security-logs/detect.db`, with the detections.
 - New and changed templates and state changes are saved every second (at most 128 a second, an
-  owner's state changes first). Counts are saved every 10 minutes and when Mooring stops; after
-  Mooring was killed, the counts are those of the last save.
+  owner's state changes first). Counts are saved when an hour ends, every 10 minutes and when
+  Mooring stops; after Mooring was killed, the counts are those of the last save.
 - A row that can't be read is dropped, and learned again.
-- Deleting an app deletes its patterns, also with `patterns.enabled: false`, and the app's lines
-  are not mined for 10 minutes after.
-  After a start, the patterns of apps that no longer exist are removed, as for
-  [mutes](./security-incidents.md#false-positives-and-mutes).
+- Deleting an app deletes its patterns, also with
+  `security_logs.detection.patterns.enabled: false`, and the app's lines are not mined for 10
+  minutes after. After a start, the patterns of apps that no longer exist are removed.
 
-## Clock changes
+Clock changes: when the server clock is set back into an hour Mooring already closed (a step of
+more than 2 minutes back across the start of an hour), the hours watched start again: the hourly
+history is not used, and spikes need 3 watched hours again. Templates, their states and the
+owner's states are kept. Stored times more than 2 minutes after the clock are set to the clock.
 
-When the server clock is set back into an hour Mooring already closed (a step of more than 2
-minutes back across the start of an hour), the hours watched start again: the hourly history is
-not used, and spikes need 3 watched hours again. Templates, their states and the owner's states
-are kept. Stored times more than 2 minutes after the clock are set to the clock.
-
-## Upgrades
-
-After an upgrade that changes how lines are split or masked, every scope learns again for 24
-hours. Templates, their counts and their states are kept; a template first seen in those 24 hours
-is `learned`, not `new`.
+Upgrades: after an upgrade that changes how lines are split or masked, every scope learns again
+for 24 hours. Templates, their counts and their states are kept; a template first seen in those
+24 hours is `learned`, not `new`.
 
 ## Configuration
 
@@ -295,19 +326,18 @@ is `learned`, not `new`.
 security_logs:
   detection:
     patterns:
-      enabled: true                   # false: no log patterns
-      max_cpu_percent: 5              # share of one CPU core (1–25)
-      exclude_apps: []                # app slugs whose lines are not mined
+      enabled: true
+      max_cpu_percent: 5
+      exclude_apps: []
 ```
 
 | Key | Default | Range | Meaning |
 |---|---|---|---|
 | `security_logs.detection.patterns.enabled` | `true` | | `false`: lines are not mined and the `pattern.*` rules don't fire. |
 | `security_logs.detection.patterns.max_cpu_percent` | `5` | `1`–`25` | The miner's share of one CPU core. A value outside the range is clamped, with a `config:` warning at startup. |
-| `security_logs.detection.patterns.exclude_apps` | `[]` | 256 app slugs | Apps whose lines are not mined. A value that is no app slug refuses startup. |
+| `security_logs.detection.patterns.exclude_apps` | `[]` | 256 app slugs | Apps whose lines are not mined. A value that is no app slug (lowercase letters, digits, `_` and `-`) refuses startup. |
 
-- An app is excluded in `config.yaml` only. Patterns already learned for an excluded app stay until
-  they are forgotten (30 days without a line; 400 days for one marked `expected` or `ignored`).
-- Turning detection off (`security_logs.detection.enabled: false`) or security logs off turns log
-  patterns off.
-- The block is read at startup: restart Mooring after a change (`sudo systemctl restart mooring`).
+- An app is excluded in `config.yaml` only.
+- `security_logs.detection.enabled: false` or `security_logs.enabled: false` turns log patterns
+  off.
+- The keys are read at startup: restart Mooring after a change (`sudo systemctl restart mooring`).

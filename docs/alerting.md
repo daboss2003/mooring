@@ -1,176 +1,401 @@
 # Alerts
 
-Mooring can tell you when something needs your attention — an app going down, a server running hot or low on disk, a service stuck restarting — and it can even tell you when **Mooring itself** goes dark. Alerting is **off until you turn it on**, and adds nothing to a running system until you do.
+How to turn alerting on, where alerts are sent, which alerts Mooring raises by itself, how to add
+your own rules, and the settings for quiet hours and the heartbeat. Alerting is off until
+`alerting.enabled` is `true`.
 
-See also: [Scaling & self-healing](./scaling-and-self-healing.md) · [Backups & recovery](./backup-and-recovery.md)
+See also: [Scaling and self-healing](./scaling-and-self-healing.md) ·
+[Backup and recovery](./backup-and-recovery.md) · [Security monitoring](./security-overview.md)
 
 ---
 
-## Turning it on
+## Turn alerting on
 
-Enable alerting in `config.yaml` and **restart** Mooring:
+1. Run `sudo mooring config edit` and add:
+
+   ```yaml
+   alerting:
+     enabled: true
+   ```
+
+2. Restart Mooring. A reload does not apply `alerting` keys; see
+   [reload or restart](./config-editing.md#apply-a-change-reload-or-restart).
+
+   ```bash
+   sudo systemctl restart mooring
+   ```
+
+3. Check the log: `sudo journalctl -u mooring | grep "alert engine started"`.
+4. [Add a channel](#add-a-channel). Without a channel no alert is sent.
+
+Channels and rules are set in the dashboard, not in `config.yaml` or `mooring.yaml`. The other
+`alerting` keys are under [Quiet hours](#quiet-hours) and
+[Intervals and the heartbeat](#intervals-and-the-heartbeat).
+
+## Add a channel
+
+Needs the `deployer` or `owner` role.
+
+1. Open **Alerts**, then **Channels**.
+2. Click **+ Add a channel**.
+3. Enter a **Name**, pick a **Kind** and fill in its fields (table below).
+4. Click **Save channel**.
+5. Click **send test** on the channel's row. The test message arrives on the channel.
+
+| Kind | Fields | Notes |
+|---|---|---|
+| **ntfy (external)** | **Server URL**, **Topic**, **Token** (optional) | See [ntfy](#ntfy). |
+| **ntfy (Mooring-hosted)** | **Hostname**, **Topic** | See [ntfy hosted by Mooring](#ntfy-hosted-by-mooring). |
+| **webhook** | **URL**, **HMAC secret** (optional) | A JSON `POST` with `title`, `body` and `level`. With a secret, the header `X-Mooring-Signature: sha256=<hex>` is the HMAC-SHA256 of the body. |
+| **slack** | **Slack incoming-webhook URL** | |
+| **discord** | **Discord webhook URL** | |
+| **telegram** | **Bot token**, **Chat ID** | |
+| **Gmail** | **Gmail address**, **App password**, **Send alerts to** (optional) | See [Gmail](#gmail). |
+| **smtp** | **Host**, **Port**, **Username**, **Password**, **From**, **To** | Port 465 uses TLS from the start; other ports use STARTTLS. An unencrypted connection is refused. |
+
+Passwords, tokens and secrets of a channel are stored encrypted and are not shown again. To change
+one, delete the channel and add it again. **delete** removes a channel.
+
+### Gmail
+
+1. Turn on 2-Step Verification for the Google account.
+2. Create an app password at
+   [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords).
+3. Add a channel of kind **Gmail** with the **Gmail address** and the 16-character
+   **App password**. Leave **Send alerts to** empty to send to the same address.
+4. Click **send test**.
+
+The account's normal password does not work. Mooring connects to `smtp.gmail.com` over TLS.
+
+### ntfy
+
+1. Add a channel of kind **ntfy (external)**:
+   - **Server URL**: `https://ntfy.sh` or your own ntfy server.
+   - **Topic**: on `ntfy.sh` anyone who knows the topic can read it. Use a long random name.
+   - **Token**: only for a topic or server that needs one.
+2. Install the ntfy app and subscribe to the same topic. For your own server, subscribe with the
+   full URL (`https://ntfy.example.com/<topic>`).
+3. Click **send test**.
+
+### ntfy hosted by Mooring
+
+Mooring can run its own ntfy server. Requirements: `edge.mode: managed`, and a hostname whose DNS
+record points at this server.
+
+1. Add a channel of kind **ntfy (Mooring-hosted)** with the **Hostname** (for example
+   `ntfy.example.com`) and a **Topic**.
+2. The **Channels** page then shows **Server URL**, **Topic**, **Username** (`phone`) and
+   **Password**.
+3. In the ntfy Android app: **Settings → Manage users → Add user**, with the server URL, the
+   username and the password. Then add a subscription to the topic with **Use another server** and
+   the same server URL.
+4. On the web or iOS: open the server URL, click **Sign in**, then subscribe to the topic.
+5. Click **send test**.
+
+- Add the user before subscribing. Subscribing without signing in shows the error
+  `WebSocket not supported` in the ntfy app.
+- The account `phone` can only receive. Mooring publishes with its own token, which is not shown.
+- The ntfy container runs only while this channel exists. Deleting the channel stops and removes
+  it. One hosted ntfy channel can exist.
+- When sign-in is refused with `user phone not authorized` or `invalid credentials`, save the
+  channel form again with the same name, hostname and topic. Mooring restarts the ntfy server with
+  a new password; use the one the **Channels** page then shows.
+- iOS push goes through `ntfy.sh`, which receives a hash of the topic and not the message.
+
+## Built-in alerts
+
+Mooring raises these without a rule. Each goes to every enabled channel.
+
+- Level `critical` is sent at once. Level `warning` is held during [quiet hours](#quiet-hours).
+- "Resolves" says whether Mooring ends the alert by itself and sends a recovery message.
+- A condition that lasts is alerted once, not on every check. After a restart of Mooring a
+  condition that still holds can be alerted once more.
+- The `backup`, `security_log_archive_failed`, `caddy_build_refused` and `scheduled_task_skipped`
+  alerts are sent once per outage and resolved once. A restart does not send them again.
+- While `alerting.enabled` is `false` the alerts are recorded and not sent.
+
+Apps and deploys:
+
+| Kind | Level | Raised when | Resolves |
+|---|---|---|---|
+| `deploy_problems` | `warning` | A deploy ended with services that did not start or become healthy. Names them. | Yes, by the next deploy without problems. |
+| `edge_unroutable` | `warning` | A route has answered `503` for more than 60 seconds. Not during a deploy or for a stopped service. | Yes. |
+| `route_error_rate` | `warning` | A route returned 10 server errors (5xx) within 5 minutes. At most once per 15 minutes per route. See [Errors](./errors.md). | No. |
+| `scheduled_task` | `warning` | A run of a [scheduled task](./scheduled-tasks.md) failed (gives the last output line), or was not run (`… was not run: <reason>`). A skipped run raises none; see `scheduled_task_skipped`. | No. |
+| `scheduled_task_skipped` | `warning` | A [scheduled task](./scheduled-tasks.md#when-a-task-waits) has been skipped for longer than its own `every`, counted from the first skipped attempt, because Mooring can't read the app's containers: `scheduled task "<task>" for <app> has not run since 2026-11-26 14:05 UTC: Mooring can't read the app's containers`. A skip during a deploy or restart of the app raises none. | Yes, when the task runs again, whatever the result (`scheduled task "<task>" for <app> ran again`), or when the start check reads the app's containers and refuses the run (`scheduled task "<task>" for <app> is no longer skipped: Mooring can read the app's containers again, and the start check refused the run`). A run refused before the start check resolves nothing. |
+| `scale_refused_no_capacity` | `warning` | A service needs another copy and the server has no room for it. | Yes, when it scales up or no longer needs to. |
+| `image_update_available` | `warning` | A newer image exists for a service's tag. Once per new image. See [Image updates](./server-tab.md#image-updates). | No. |
+| `image_vulnerabilities` | `critical` with a Critical finding, else `warning` | A scan of an app's images finds High or Critical findings. Again when the counts change. | No. |
+
+Self-healing (see [Self-healing](./scaling-and-self-healing.md#self-healing)):
+
+| Kind | Level | Raised when | Resolves |
+|---|---|---|---|
+| `crashloop_capped` | `critical` | Self-healing gave up on a service that keeps stopping. | Yes, when the service recovers. |
+| `unhealthy_capped` | `critical` | Self-healing gave up on a service that keeps failing its healthcheck. | Yes, when the service recovers. |
+| `copies_missing` | `critical` | Self-healing could not start the missing copies of a service with `replicas`. | Yes, when the service recovers. |
+| `oom_killed_repeated` | `critical` | A service was killed for memory repeatedly and is not restarted again. | Yes, when the service recovers. |
+| `low_headroom` | `warning` | A failing service needs a restart and less than 256 MiB of server memory is free. Once per failure. | Yes, when the service recovers. |
+| `dependency_wait` | `warning` | A failing service has waited 10 minutes for a service it depends on. | Yes, when the service recovers. |
+| `unhealthy_reported` | `warning` | A service with `on_unhealthy: notify` fails its healthcheck. | Yes, when the healthcheck passes. |
+
+**clear & retry** on the Incidents page closes a service's self-healing alert without a message.
+
+The server:
+
+| Kind | Level | Raised when | Resolves |
+|---|---|---|---|
+| `disk_pressure` | `warning` | Disk use reached `server.disk_gc_threshold` (75%) and Mooring removed unused images and build cache, or could not. At most once per 6 hours. | No. |
+| `docker_daemon_mismatch` | `critical` | The container list and the `docker` CLI reach different Docker daemons. Deploys are refused; restarts and scaling are paused. | Yes. |
+| `host_vulnerabilities` | `critical` with a new Critical finding, else `warning` | A [server scan](./server-tab.md#host-vulnerabilities) finds a High or Critical finding with a fixed version that was not alerted before. | No. |
+| `host_reboot_required` | `warning` | After a server scan while `/run/reboot-required` exists. Again when its package list changes. | No. |
+| `security_update_available` | `critical` | A published security advisory affects the running Mooring version. | No. |
+
+The edge:
+
+| Kind | Level | Raised when | Resolves |
+|---|---|---|---|
+| `edge_child_restarted` | `warning` | A package upgrade replaced files of the edge's Caddy or the L4 nginx, and Mooring restarted it. | No. |
+| `edge_child_stale` | `warning` | Caddy or the L4 nginx runs replaced files and Mooring did not restart it. Gives the reason. | No. |
+| `caddy_build_refreshed` | `warning` | Mooring replaced its own Caddy build after a server scan found a fixed vulnerability in it. | No. |
+| `caddy_build_refresh_failed` | `warning` | That replacement failed. The installed build keeps running. At most once a day. | No. |
+| `caddy_build_refused` | `critical` | A file at `<data_dir>/bin/caddy` is not a build Mooring installed. Mooring does not run it; the edge uses the previous build or the system `caddy`, and a running Caddy is not stopped. | Yes, when the file is a recorded build again or is removed. |
+| `edge_catchall_dark` | `critical` | A base domain with a catch-all route does not serve its wildcard certificate. Names the base domain and the cause. | Yes. |
+
+Details: [Package upgrades of Caddy and nginx](./edge-and-tls.md#package-upgrades-of-caddy-and-nginx),
+[Updating the build](./edge-certificates.md#updating-the-build),
+[Catch-all routes](./edge-certificates.md#catch-all-routes).
+
+Backups (see [Backup and recovery](./backup-and-recovery.md)):
+
+| Kind | Level | Raised when | Resolves |
+|---|---|---|---|
+| `backup` | `warning` | The `backups.s3` bucket can't be used or uploads to it are failing: the check of the bucket failed (the list or the write), the provider refused an upload, or 3 uploads in a row failed. Backups are kept on the server. | Yes, when an upload works, or a check whose write test works (`The S3 bucket for backups (backups.s3) works again.`). |
+| `backup` | `warning` | `backups.s3` is set and can't be used: the block is incomplete or not valid, or backups can't be encrypted. | Yes, by a start where the bucket works, or when the block is removed. |
+| `backup` | `critical` | A backup of an app's data volume could not be made (`Backup failed`). | Yes, when that volume's next backup works (`Backup works again`). |
+| `backup` | `warning` | A volume backup's file could not be opened for the upload. | Yes, when it opens (`Backup can be read for the off-box upload again`). |
+| `backup` | `warning` | A volume backup is larger than 5 GiB and is not uploaded. It is kept on the server. | Yes, when that volume's backup is sent to S3 again (`Backup fits in one S3 upload again`). |
+| `backup` | `warning` | One volume's upload failed 3 times in a row while the bucket is not failing (`Backup off-box upload keeps failing`). | Yes, when that volume's next upload works (`Backup off-box upload works again`). |
+| `backup` | `warning` | The daily Mooring-state backup could not be made, or its file not opened. | Yes, when it is made and uploaded (`Mooring state backup can be made and read again`). |
+| `backup` | `warning` | The daily Mooring-state backup is larger than 5 GiB and is not uploaded. | Yes, when it is sent to S3 again (`Mooring state backup fits in one S3 upload again`). |
+| `backup` | `warning` | The upload of the daily Mooring-state backup failed 3 times in a row while the bucket is not failing (`Mooring state backup upload keeps failing`). | Yes, when an upload works (`Mooring state backup uploads work again`). |
+
+Each row is alerted once per outage, with the first reason of the outage. A failed request to S3
+is the bucket's alert (the first row), not one alert per volume:
+[S3 bucket alerts](#s3-bucket-alerts).
+
+Security monitoring:
+
+| Kind | Level | Raised when | Resolves |
+|---|---|---|---|
+| `security_log_archive_failed` | `warning` | The archive bucket can't be used or uploads to it are failing: the check of the bucket failed (the list, the write or the read), the provider refused a request of an upload, or 3 upload attempts in a row failed. See [S3 bucket alerts](#s3-bucket-alerts). | Yes, when an upload works, or a check whose write test works. |
+| `security_log_archive_failed` | `warning` | Segments can't be uploaded for a cause on the server (the store, a segment or temp file, the encryption) for an hour, or with 6 segments waiting. See [S3 archive](./security-logs.md#s3-archive). | Yes, when an upload works (`Security-log uploads to S3 work again.`). |
+| `security_log_archive_failed` | `warning` | `security_logs.archive.s3` loads and can't be used. | Yes, by a start where the bucket works, or when the block is removed. |
+| `security_log_segment_changed` | `critical` | A sealed log segment changed on the server before upload, or its archive key holds another segment's seal. See [Archive seals](./security-logs.md#archive-seals). | No. |
+| `security_logs_not_running` | `warning` | Security logs are on and could not start. Gives the error. | Yes, by the next start that works. |
+| `security_detection_not_running` | `warning` | Detection is on and could not start. Events are collected and not checked. | Yes, by the next start that works. |
+| `security_feeds_not_running` | `warning` | The [enrichment feeds](./security-logs.md#enrichment) could not start. | Yes, by the next start that works. |
+| `security_detection` | `warning` (high), `critical` (critical) | A detection of severity high or critical. See [Severities and alerts](./security-detections.md#severities-and-alerts). | No. |
+| `security_incident` | `warning` (high), `critical` (critical) | An incident reached high or critical. See [incident alerts](./security-incidents.md#alerts). | No. |
+| `security_response` | `critical` (sign-out), else `warning` | An account was signed out, an hourly cap was reached, or automated response could not start. See [response alerts](./security-responses.md#alerts). | Only "could not start". |
+| `security_blocking` | `warning` | The edge did not take the block list, the list is full, a CDN address was refused, or the list could not be read. See [response alerts](./security-responses.md#alerts). | Yes, except the CDN refusal. |
+
+### S3 bucket alerts
+
+Each configured S3 block has one alert: `backups.s3` (kind `backup`) and
+`security_logs.archive.s3` (kind `security_log_archive_failed`). Every failed request to the
+bucket counts toward that alert, whichever volume or segment it was for.
+
+The alert is raised:
+
+| When | Text starts with |
+|---|---|
+| The check of the bucket fails. It runs about 15 seconds after start: a list, then a zero-byte test object written, read back and deleted. | `The S3 bucket for backups (backups.s3) can't be used, so backups are kept on this server only:` |
+| The provider refuses a request of an upload: 403; 404 `NoSuchBucket`; 404 with no S3 error code on an upload or a list; 301, 307 or 308; 400 `AuthorizationHeaderMalformed` or `IllegalLocationConstraintException`. Raised at the first refusal. | The same. |
+| 3 upload attempts in a row fail for another reason (5xx, 429, a timeout, a connection error), with no working upload in between. The attempts are counted across all volumes and the Mooring-state backup, or across all segments. | `Uploads to the S3 bucket for backups (backups.s3) are failing, so backups are kept on this server only:` |
+
+For the archive the texts are `The S3 bucket for the security-log archive
+(security_logs.archive.s3) can't be used, so security logs are kept on this host only:` and
+`Uploads to the S3 bucket for the security-log archive (security_logs.archive.s3) are failing, so
+security logs are kept on this host only:`. The reason and what to do follow:
+
+```text
+The S3 bucket for backups (backups.s3) can't be used, so backups are kept on this server only: bucket <your-bucket> doesn't exist in us-east-1. What to do: create the bucket, or fix the name in config.yaml.
+```
+
+```text
+Uploads to the S3 bucket for backups (backups.s3) are failing, so backups are kept on this server only: the storage provider is failing or throttling requests. What to do: usually temporary; the request is retried.
+```
+
+- The alert is sent once per outage. A re-check, a restart of Mooring, another volume or a backup
+  interval does not send it again.
+- The text is the first reason of the outage. When the reason changes, the Backups page, the
+  Security logs page and the log show the current one.
+- The alert is resolved once, when an upload works or a check's write test works. A check that
+  fails, or a failed upload, resolves nothing. The recovery messages are
+  `The S3 bucket for backups (backups.s3) works again.` and
+  `The S3 bucket for the security-log archive (security_logs.archive.s3) works again.`
+- While the check fails, it runs again every 10 minutes. A bucket whose uploads fail is not
+  checked again: the next working upload resolves the alert. The Mooring-state upload is retried
+  every hour, a segment upload within 30 minutes.
+- A failed upload that does not raise the alert (the first or second in a row) shows on the
+  Backups page: [The status line](./backup-and-recovery.md#the-status-line-on-the-backups-page).
+- A key that can write and can't list, read (backups) or delete is not alerted. See
+  [The bucket check at start](./backup-and-recovery.md#the-bucket-check-at-start).
+- An alert row is deleted 7 days after it was sent. The running Mooring does not send the alert
+  again for an outage longer than that, and still sends the recovery message. A Mooring restarted
+  after those 7 days sends the alert once more while the outage lasts.
+- A block removed from `config.yaml` resolves its alert at the next start: `backups.s3 is no
+  longer set.` or `security_logs.archive.s3 is no longer set.`
+- The sentences and what to do for each:
+  [S3 problems](./backup-and-recovery.md#s3-problems-and-what-to-do).
+
+Alerts for causes on the server, and for one upload among others that work, are separate. Each is
+sent once per outage and resolved when what it names works again. None waits for the bucket's
+alert, and none delays it.
+
+| Alert | Raised when |
+|---|---|
+| `Backup failed: <app> volume <volume>: <error>` | The volume's backup could not be made. |
+| `Backup off-box upload failed: <app> volume <volume> kept locally: <error>` | The backup's file could not be opened for the upload. |
+| `Backup off-box upload failed: <app> volume <volume> kept locally: the backup is larger than 5 GiB, the most one S3 upload can hold. …` | The backup is over the single-upload limit. No request is sent. |
+| `Backup off-box upload keeps failing: <app> volume <volume>: its last 3 uploads failed while other uploads to the bucket work. Last reason: …` | The volume's upload failed in 3 backups in a row, and the bucket's alert is not open. While the bucket's alert is open it is not raised; when that alert resolves and the volume still fails, it is raised at the volume's next failed upload. |
+| `Mooring state backup upload failed: …` | The state backup could not be made or read, or is over 5 GiB. |
+| `Mooring state backup upload keeps failing: Its last 3 uploads failed while other uploads to the bucket work. Last reason: …` | The same rule as for a volume, for the hourly retries of the state upload. |
+| `Security logs can't be uploaded to S3 for a reason on this server, so the off-host copy is behind: …` | See the `security_log_archive_failed` rows above. |
+
+- An alert of a volume or an app that no longer exists is closed at the next backup run that
+  lists every app's volumes. No recovery message is sent for it.
+- At start Mooring closes, without a message, alerts that nothing raises any more: the
+  per-upload alerts of earlier versions (`Backup off-box upload failed` for a refused request,
+  `Mooring state backup upload failed` for a refused request), the upload alerts when `backups.s3`
+  is not set or not usable, and the volume alerts when scheduled backups are off.
+
+A block that is set and can't be used raises the same alert once, with one of these reasons and
+`What to do: run mooring config check, fix what it reports, then restart Mooring.`:
+
+| Block | Reason |
+|---|---|
+| `backups.s3` | `backups.s3 in config.yaml is incomplete or not valid, so nothing is uploaded.` |
+| `backups.s3` | `backups can't be encrypted on this server (encryption_key is not a usable key), so nothing is uploaded to backups.s3.` |
+| `security_logs.archive.s3` | `security_logs.archive.s3 in config.yaml is incomplete or not valid, so nothing is archived.` |
+
+## Custom rules
+
+A rule watches one condition and alerts when it has held for a set time. Needs the `deployer` or
+`owner` role.
+
+1. Open **Alerts**, then **Rules**.
+2. Click **+ Add a rule**.
+3. Fill in the form (tables below) and click **Save rule**.
+
+| Kind | Condition | Threshold |
+|---|---|---|
+| `container_down` | A service's container is not running. | None. |
+| `host_cpu` | Server CPU use is above the threshold. | Percent. |
+| `host_mem` | Server memory use is above the threshold. | Percent. |
+| `host_disk` | Server disk use is above the threshold. | Percent. |
+| `dep_down` | A dependency an app reports through its [ops endpoint](./app-ops-interface.md) is `down`. | None. |
+| `restart_storm` | A container's restart count is at or above the threshold. | A count. |
+
+| Field | Meaning |
+|---|---|
+| **Name** | A label for the rule. |
+| **Scope** | Empty for every app, or one app's slug. Not used by the `host_` kinds. |
+| **For seconds** | How long the condition must hold before the alert is sent. |
+| **Level** | `warning` or `critical`. |
+| **Channel** | One channel, or **All enabled channels**. |
+| **Defer when the app self-alerts** | See below. |
+| **Enabled** | Unticked rules are not evaluated. |
+
+- Rules are evaluated every `alerting.eval_interval` (30 seconds).
+- A rule's alert resolves by itself when the condition ends, with a recovery message.
+- An app alerts by itself when its ops endpoint lists the capability `alerting`. For such an app a
+  rule with **Defer when the app self-alerts** ticked is not evaluated while the ops endpoint
+  answers.
+- While that app's ops endpoint does not answer, only `container_down` rules are evaluated for it,
+  whether deferred or not.
+- **delete** removes a rule.
+
+## Quiet hours
 
 ```yaml
 alerting:
   enabled: true
-  quiet_start_hour: 22      # optional: hold non-critical alerts overnight
+  quiet_start_hour: 22
   quiet_end_hour: 7
-  dead_mans_url: "https://hc-ping.com/your-uuid"   # heartbeat target (see below)
 ```
 
-```bash
-sudo systemctl restart mooring
+| Key | Default | Meaning |
+|---|---|---|
+| `quiet_start_hour` | `-1` | Hour (0–23, server local time) at which quiet hours start. `-1` means no quiet hours. |
+| `quiet_end_hour` | `-1` | Hour (0–23) at which they end. |
+
+- The window runs from the start of the start hour to the start of the end hour. A start later
+  than the end wraps past midnight: `22` and `7` cover 22:00–06:59.
+- The same hour for both, or both keys left out, means no quiet hours.
+- Any other value turns quiet hours off, and Mooring logs a `config:` warning at start.
+- Critical alerts are sent at once, inside the window too.
+- Every other alert is held while the window lasts, then sent when it ends, oldest first.
+
+## Intervals and the heartbeat
+
+```yaml
+alerting:
+  enabled: true
+  eval_interval: 30s
+  notify_min_interval: 5s
+  dead_mans_url: "https://hc-ping.com/your-uuid"
+  dead_mans_interval: 5m
 ```
 
-> **Restart, not reload.** The alerting engine reads `alerting.*` at boot, so `systemctl reload` neither turns it on nor applies a change to its settings (quiet hours, intervals, the heartbeat) — you must `systemctl restart mooring`. (See [editing the config file](./installation.md#editing-the-config-file-reload-vs-restart).)
+| Key | Default | Meaning |
+|---|---|---|
+| `eval_interval` | `30s` | How often custom rules are evaluated. |
+| `notify_min_interval` | `5s` | Shortest time between two messages. |
+| `dead_mans_url` | none | URL Mooring requests as a heartbeat. Empty means no heartbeat. |
+| `dead_mans_interval` | `5m` | Time between two heartbeat requests. |
 
-Everything else is managed in the dashboard — no files or config to hand-edit. The **Alerts** page shows open alerts and links to two dedicated screens: **Channels** (where alerts go) and **Rules** (what to watch for). Each has an **Add** button that opens a form. Alerting is **not** part of any app's `mooring.yaml`: channels and rules are platform-level and live in the dashboard, and channel credentials (SMTP passwords, webhook secrets, bot tokens) are stored **encrypted at rest** — they are never rendered back into a form or written to a file. Open problems also appear on the **Incidents** screen.
+The heartbeat is a `GET` request to `dead_mans_url` at start and then every `dead_mans_interval`,
+while `alerting.enabled` is `true`. Point it at a service that alerts when the requests stop (for
+example a check at [healthchecks.io](https://healthchecks.io)). That service then reports when
+Mooring or the server is down.
 
-## What it watches
+## How notifications are sent
 
-- **Your servers** — CPU, memory, and disk.
-- **Your apps** — containers going down, becoming unhealthy, or restart-looping; a dependency an app reports as down.
-- **The platform** — crashed or out-of-memory containers, a restart storm, low memory headroom, a full disk.
-- **The edge** — a namespace with a [catch-all route](./edge-and-tls.md#catch-all-routes) whose wildcard certificate isn't served raises a critical `edge_catchall_dark` alert naming the namespace and the cause; it resolves when the certificate is served again.
-- **Host and edge maintenance** — host vulnerabilities, a pending reboot, the supervised Caddy or L4 nginx running replaced files, and refreshes of the Mooring-owned Caddy build (see below).
-- **Security logs** — uploads of the [security-log archive](./security-logs.md#s3-archive) to S3 failing (see below).
+- Critical alerts are sent before any other pending alert.
+- All pending notifications of one alert are sent as one message. It reports the alert's latest
+  state and ends with a line such as `Fired and recovered 14 times since 23:04.`, or
+  `Recovered at 23:00, then fired once.` when the first of them is a recovery.
+- One alert is one rule on one target, or one built-in alert (for example the self-healing alert
+  of one service).
+- A combined message is critical when any notification in it is critical. It is sent at once,
+  inside quiet hours too, when it holds a critical notification that was not sent yet.
+- A critical raised for a service whose warning is being held sends one message that includes the
+  warning. The warning is not sent again when quiet hours end.
+- A self-healing alert's recovery is sent at the highest level the alert reached. A held warning
+  that recovers during quiet hours is reported once when they end, with its recovery.
+- A failed send is retried on the channels that failed only. After a restart of Mooring it is
+  retried on every channel.
+- A message that is not critical is tried 3 times, on the following send cycles. Mooring sends
+  every 15 seconds and when an alert is raised.
+- A critical message is retried 15 seconds after the first failure, then with the wait doubling up
+  to one hour, until its notifications are 24 hours old.
+- A message that still fails is dropped. Its notifications are reported with the alert's next
+  message.
+- Notifications still unsent 48 hours after they were raised are dropped, also while
+  `alerting.enabled` is `false`. Sent and dropped notifications are kept for 7 days.
+- When Mooring cannot record a self-healing alert (for example the disk is full), it tries again on
+  every check. Only the service's latest state is recorded.
 
-### Host and edge maintenance alerts
+## Acknowledge and silence
 
-Mooring raises these on its own. They need no rule and go to every enabled channel.
+The **Alerts** page lists the open alerts of custom rules under **Open alerts**. Open problems are
+also on the **Incidents** page.
 
-| Kind | Level | Target | Sent when |
-|---|---|---|---|
-| `host_vulnerabilities` | `critical` if a new finding is Critical, else `warning` | `host` | A [host scan](./server-tab.md#host-vulnerabilities) finds a High or Critical finding with a fixed version (identified by CVE ID, package and target) that no earlier `host_vulnerabilities` alert included. Counts the new findings and gives the totals. Gives the upgrade command for the OS packages with such a finding (`apt-get install --only-upgrade` or `dnf upgrade`, up to 20 names), says when the upgrade restarts Docker, and what fixes each affected binary. A scan with only already-alerted findings, or fewer findings, sends nothing. Findings without a fixed version never alert. |
-| `host_reboot_required` | `warning` | `host` | After a host scan while `/run/reboot-required` exists (Debian/Ubuntu). Lists the packages from `/run/reboot-required.pkgs`. Sent again when the package list changes. |
-| `edge_child_restarted` | `warning` | `caddy` or `nginx-l4` | A package upgrade replaced the binary or a loaded library of the supervised Caddy or L4 nginx, and Mooring restarted it after the replaced files had stayed the same for 2 minutes and the new files passed a start check. |
-| `edge_child_stale` | `warning` | `caddy` or `nginx-l4` | The supervised Caddy or L4 nginx still runs replaced files and Mooring did not restart it: the new files failed the start check, or it was already restarted automatically in the last 30 minutes. |
-| `caddy_build_refreshed` | `warning` | `caddy` | With `edge.mode: managed`, the host scan found a finding with a fixed version in the Mooring-owned Caddy build (`<data_dir>/bin/caddy`), and Mooring downloaded, verified and swapped in a current build, then restarted the edge. The previous build is kept as `bin/caddy.bak`. A download whose Go build info equals the installed build is not swapped and sends no alert (it is logged). At most one download every 20 hours. |
-| `caddy_build_refresh_failed` | `warning` | `caddy` | That refresh failed (download or verification), or downloaded nothing because Caddy still refuses the edge config that held the last build back; the installed build keeps running. At most one alert a day. |
-| `backup` | `critical` (an app-data backup failed), else `warning` | `backups` | An app-data backup failed, or a backup (an app-data snapshot or the daily [Mooring-state backup](./backup-and-recovery.md#daily-copies-in-s3)) couldn't be uploaded to `backups.s3`; the archive is kept on the server. The Mooring-state upload alerts once per outage and is retried every hour. |
-| `security_log_archive_failed` | `warning` | `security-logs` | Uploads of [security logs](./security-logs.md#s3-archive) to `security_logs.archive.s3` have failed for an hour, or 6 sealed segments are waiting to be uploaded. Gives the number waiting, since when uploads have failed, and the last error. Resolved when an upload works again. |
-| `security_log_segment_changed` | `critical` | `security-logs` | A sealed [security-log](./security-logs.md#s3-archive) segment changed on the server before it was uploaded (its SHA-256 no longer matches the one recorded when it was sealed; it is uploaded flagged `sha256_mismatch`), or its archive key already holds another segment's seal (it is not uploaded; see [Archive seals](./security-logs.md#archive-seals)). One alert per segment, never resolved. |
-| `security_logs_not_running` | `warning` | `security-logs` | Security logs are turned on but couldn't start (for example the security database can't be opened), so nothing is collected. Gives the error. Resolved by the next start that works, or when it is turned off. |
-| `security_detection_not_running` | `warning` | `security-logs` | [Security detection](./security-detections.md) is turned on but couldn't start (for example its database can't be opened), so events are collected but not checked. Gives the error. Resolved by the next start that works, or when it is turned off. |
-| `security_feeds_not_running` | `warning` | `security-logs` | The [enrichment feeds](./security-logs.md#enrichment) couldn't start (for example their directory can't be created), so events are stored without location and threat-list data. Security logs and detection keep running. Gives the error. Resolved by the next start that works, or when it is turned off. |
-| `security_detection` | `warning` for a high detection, `critical` for a critical one (the hourly summary is always `warning`) | `security-logs`, or `<app>/<service>` for an [App Ops Interface alert](./app-ops-interface.md#alerts) | A [detection rule](./security-detections.md) of severity high or critical fired. The message is the rule's name and the detection's one-line summary. At most one alert per rule and key (an address, an actor, …) per hour by the server clock, also across separate detections (a replayed log backlog alerts once) and across a restart; none while the rule is snoozed. A critical detection is always sent at once. For high detections a rule sends at most 5 alerts per clock hour (:00–:59); its further high detections in that hour are not sent one by one: when the hour ends (or when Mooring stops), one `warning` summary follows, `<rule name>: N more detections this hour — see the Detections page`, counting only detections not sent on their own. No summary is sent for a rule that is switched off, deleted or snoozed when the hour ends; its detections stay on the Detections page. The hourly limits and the summary count hold across a restart within the hour; when Mooring was killed (not stopped) across the hour's end, the summary owed for that hour is sent once at the next start, `<rule name>: N more detections in the previous hour (YYYY-MM-DD HH:00–HH:00 UTC) — see the Detections page`. An alert that can't be recorded is retried 3 times within about a minute. Detections that join an [incident](./security-incidents.md) have no alert of their own (the incident alerts); roll-ups, App Ops Interface alerts and rules keyed by something other than an account or address keep this alert. Not resolved. |
-| `security_incident` | `warning` when the incident first reaches high, `critical` when it reaches critical (at most two per incident) | `security-logs` | An [incident](./security-incidents.md) (related detections of one account or address) reached high or critical. The message is `<title> — incident #<id>`. Only open or acknowledged incidents alert; no hourly limit; snoozed rules' detections don't count. An alert that can't be recorded is retried. Not resolved. |
-| `security_response` | `critical` for a sign-out, `warning` otherwise | `security-logs` (`respond` when it couldn't start) | [Automated response](./security-responses.md#alerts). `critical`: a Mooring account was signed out of every dashboard session, by a rule's response or by an owner applying a recommendation; the message names the user, the number of sessions ended, the rule and the detection's summary. `warning`: automatic blocks or sign-outs reached their hourly cap (`security_logs.response.max_blocks_per_hour`, `max_revokes_per_hour`) and more are refused, at most once an hour per action; or automated response couldn't start (resolved by the next start at which it starts). A placed block sends no alert. The others are not resolved. |
-| `security_blocking` | `warning` | `blocklist` | The edge [block list](./security-responses.md#the-block-list). The edge didn't take the list 3 times in a row (resolved by the next apply that works, also after a restart); the automatic blocks in force reached `security_logs.blocking.max_entries` and new ones are refused (at most once an hour; resolved when they are below `max_entries` again); an automatic block of a CDN address was refused, so the edge is behind a proxy without `edge.trusted_proxies` (at most once a day); or the list couldn't be read at startup, so no address is blocked (resolved by the next start at which it is read). |
-
-Each of these is sent once per condition while Mooring runs; after a restart a condition that still holds is sent once more.
-
-## How it decides what to send
-
-Some apps already alert on their own. Mooring is smart about this:
-
-- **App alerts defer to apps that cover themselves.** If an app already pages you about its own health, Mooring won't double-page. The one exception is a **down safety net**: if an app actually goes *down* or unreachable, Mooring always alerts — so "the app went dark" never results in silence.
-- **Platform alerts always fire.** Container crashes, out-of-memory kills, restart storms, a full disk — these are never deferred, because a crash-looping app can't be trusted to report its own death.
-
-You set this up as **rules** on the **Rules** page (Alerts → Rules): pick what to watch (e.g. host CPU, container down, restart storm), an optional scope (all apps, or one app), a threshold, how long it must hold before alerting, the severity, and which channel to send to (a dropdown of your channels, or all enabled).
-
-## How an alert reaches you
-
-Add one or more **channels** on the **Channels** page (Alerts → Channels). An alert goes to each one:
-
-| Channel | What you provide |
+| Action | What it does |
 |---|---|
-| **Gmail** | Just your Gmail address and a Google **App Password** — Mooring fills in the rest and sends over TLS. The easy way to get email alerts (see below). |
-| **Email (SMTP)** | Any provider's SMTP server details (host, port, user, password, from, to). Sent over TLS; messages link back to the dashboard. |
-| **Webhook** | A URL. The request is signed so your receiver can verify it's really from Mooring. |
-| **Slack** | An incoming webhook URL. |
-| **Discord** | An incoming webhook URL. |
-| **Telegram** | A bot token and chat id. |
-| **ntfy** | A server URL, a topic, and (optionally) a token for a protected topic/server. |
+| **ack** | Marks the alert as seen. |
+| **silence 1h** | Drops the alert's notifications that are waiting to be sent and every notification it raises in the next hour, also when it resolves and fires again in that hour. |
 
-The **Add a channel** form shows **only the fields for the kind you pick** — choose ntfy and you'll see just the ntfy fields, choose SMTP and you'll see just the mail fields. After adding a channel, use **Send test** to confirm it works.
-
-### Email alerts through Gmail (the easy way)
-
-You don't need your own mail server — send alerts through your own Gmail account:
-
-1. On the **Channels** page → **Add a channel**, pick **Gmail**.
-2. Enter your **Gmail address** and a Google **App Password** (see below). Optionally set a different
-   recipient; leave it blank to email the alerts to yourself.
-3. **Send test** to confirm.
-
-**You must use an App Password, not your normal Gmail password** — Google blocks normal-password
-sign-in for apps. To create one: enable **2-Step Verification** on your Google account, then go to
-[myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords), generate a password,
-and paste the 16-character code into Mooring. Alert volume is tiny (a handful of messages), well under
-Gmail's daily sending limit. The App Password is stored **encrypted at rest** and never shown back;
-Mooring only ever connects to `smtp.gmail.com` over TLS with it.
-
-### Push to your phone with ntfy
-
-[ntfy](https://ntfy.sh) is the easiest way to get alerts as phone push notifications. To set it up:
-
-1. On the **Channels** page (Alerts → Channels) → **Add a channel**, pick **ntfy** and fill in:
-   - **Server URL** — `https://ntfy.sh` (the free public service) or your own ntfy server.
-   - **Topic** — any name, e.g. `mooring-alerts-7x2k9`. On public ntfy.sh a topic is *unauthenticated*, so **use a long, random name** (anyone who knows it can read it).
-   - **Token** — leave blank for public ntfy.sh; fill it only if your topic/server requires auth.
-2. Install the **ntfy app** (iOS/Android) and **subscribe to the same topic** (on a self-hosted server, subscribe to the full URL, e.g. `https://ntfy.example.com/<topic>`).
-3. Back in Mooring, click **Send test** — you should get a push within a second or two.
-4. Add a **rule** (below) so real conditions actually fire to it.
-
-If you'd rather not rely on public ntfy.sh, you can self-host ntfy (a single small binary) and point the channel at it — see [the ntfy docs](https://docs.ntfy.sh/install/).
-
-### Let Mooring host ntfy for you
-
-If you don't want to use public ntfy.sh **or** run ntfy yourself, pick **ntfy (Mooring-hosted)** when adding a channel. Mooring runs its own private ntfy for you:
-
-- You give it a **hostname** (a DNS name pointed at this server, e.g. `ntfy.example.com`) and a **topic**.
-- Mooring starts a locked-down ntfy container, **exposes it through the managed edge with automatic HTTPS**, and creates a read-only **subscriber account** (username `phone` + a generated password). Mooring publishes with its own write token, kept server-side; the subscriber account can only **receive**, never publish.
-- The **Channels** page then shows your **Server URL, Topic, Username, and Password**.
-
-Because the server is locked down, **you must sign in before you can subscribe** — if you skip this, the ntfy app shows a misleading *"WebSocket not supported / the server may not support WebSocket connections"* error (that means *not signed in*, not a real WebSocket problem).
-
-**ntfy Android app:**
-
-1. Open the app → **⋮ menu → Settings → Manage users → Add user**.
-2. Enter the **Service URL** (the Server URL from the Channels page, e.g. `https://ntfy.example.com`), the **Username** (`phone`), and the **Password**. Save.
-3. Back on the main screen, tap **+** to add a subscription, enter the **Topic**, choose **Use another server** and enter the same Server URL, then **Subscribe**. The app uses the credentials you just added.
-
-**Web UI or iOS:** open the **Server URL** in a browser (or add it in the iOS app), click **Sign in**, enter the username + password, then subscribe to the topic.
-
-> Order matters: **add the user first, then subscribe.** Subscribing before the credentials exist is what triggers the "WebSocket not supported" error.
-
-iOS gets instant push via ntfy.sh's free relay (which only ever sees an opaque topic hash, never your messages).
-
-Requirements: the **managed edge must be enabled** (Mooring needs it to expose ntfy over HTTPS) and the hostname's **DNS must point at this server** (so the edge can get a certificate). The ntfy server is **only run once you configure this channel** — deleting the channel stops and removes it. (If you set this up before v0.3.46, delete the channel and re-add it to switch to the username+password account.)
-
-> **If sign-in is rejected** (the ntfy app says *"user phone not authorized"* or *"invalid credentials"* even with the exact username + password from the Channels page): just **re-submit the ntfy channel form** with the same hostname and topic. Mooring restarts the ntfy server so it re-reads the current credentials, after which the username + password shown on the Channels page work. (Before v0.3.50 a re-configure rewrote the credentials but didn't restart the server, so the displayed password could lag what the running server expected.)
-
-Alerts are **deduplicated** — one problem is one page, not a flood — and they respect your **quiet hours** (see below). Mooring paces its own sending so a slow mail server or bot can never turn it into a spam-cannon.
-
-### Quiet hours
-
-`alerting.quiet_start_hour` and `alerting.quiet_end_hour` (0–23, server local time) set a nightly window from the start of the start hour to the start of the end hour; a start later than the end wraps past midnight (`22` and `7` cover 22:00–06:59; use `0` for midnight). The same hour for both means no quiet hours. `-1` for either disables quiet hours (the default). Any other value turns quiet hours off, and Mooring logs a `config:` warning at startup.
-
-- Critical alerts are sent immediately, inside the window too.
-- Every other alert is held while the window lasts, then sent when it ends, oldest alert first.
-
-### How notifications are sent
-
-- Critical alerts are sent before any other pending alert, also when they are raised while other alerts are being sent.
-- All pending notifications of one alert are sent as one message. It reports the alert's latest state and ends with a line such as `Fired and recovered 14 times since 23:04.`, or `Recovered at 23:00, then fired once.` when the first of them is a recovery. One alert is one rule on one target, or one of Mooring's own alerts (for example the self-heal alert of one service).
-- That message is critical when any of the notifications it combines is critical, including one whose delivery failed until it was dropped. It is sent immediately, inside quiet hours too, when it combines a critical notification that has not been sent yet. A message that is critical only because of a dropped critical notification is held during quiet hours like a warning, and sent when they end. A critical raised for a service whose warning is being held sends one message that includes the warning; the warning is not sent again in the morning.
-- A self-heal alert's recovery is sent at the highest level the alert reached: a held warning that recovers during the window is reported once in the morning, with its recovery.
-- If Mooring can't record a self-heal alert (for example, the disk is full), it tries again on every check until it can. Only the service's latest state is recorded. A recovery is not sent for an alert that was never recorded. When Mooring can't tell whether the alert was recorded (it can't read its records, or the alert may be older than the 7 days records are kept), the recovery is sent.
-- A failed send is retried on the channels that failed only (after a restart of Mooring, on every channel). A message every channel took is not sent again when Mooring can't record its delivery; only the record is retried. A message that isn't critical is tried 3 times in all, on the following send cycles (Mooring sends every 15 seconds and when an alert is raised). A critical message is retried 15 seconds after the first failure, then with the wait doubling up to one hour between tries, until its notifications are 24 hours old. A message that still fails is dropped; its notifications are reported with the alert's next message.
-- Mooring's own alerts for a condition that lasts are not repeated while it lasts. `low_headroom` (a failing service needs a restart while memory headroom is below the floor) is sent once per failure of the service (once more if Mooring restarts meanwhile) and resolved when the service recovers. `scale_refused_no_capacity` (a service can't scale up for lack of host capacity) is sent once, also across a restart of Mooring, and resolved when the service scales up or no longer needs to.
-- **Clear & retry** on a service's open self-heal circuit closes the service's self-heal alert without a message; a later failure of the service is a new alert. The self-heal alert of a service whose app no longer has any container is closed the same way. If Mooring can't record the close, it tries again on every check; until it can, the service's later alerts wait, and one that recovers meanwhile is not sent.
-- Notifications still unsent 48 hours after they were raised are dropped without being sent, also while `alerting.enabled` is false, so enabling alerting later doesn't replay old states. Sent and dropped notifications are kept for 7 days.
-
-## Knowing Mooring itself is alive (the dead-man's switch)
-
-A dashboard that's down can't alert you that it's down. So Mooring sends a periodic heartbeat to an outside URL you choose (`dead_mans_url` — for example a free check at [healthchecks.io](https://healthchecks.io)). As long as Mooring is healthy, the pings keep arriving. If Mooring — or the whole server — dies, the pings stop and that outside service pages you. Set it once and you're covered even for a total-host failure.
-
-## Acking and silencing
-
-On the **Alerts** page you can see every open alert and:
-
-- **Acknowledge** it — you've seen it; stop re-paging.
-- **Silence** it for a while — useful during planned maintenance. The silence drops the alert's notifications that are waiting to be sent (for example held by quiet hours) and every notification it raises while silenced. It lasts until the chosen time, also when the alert resolves and fires again before then; a firing after that time is sent.
-
-An alert **auto-resolves** on its own once the underlying problem clears.
+Needs the `deployer` or `owner` role.

@@ -1,302 +1,561 @@
-# Running many apps on one server
+# `config.yaml` reference
 
-A per-app definition describes one app. When you run several apps on a server, a few things belong to the **server**, not to any single app — shared alert channels, server-wide defaults, and the order apps should come up in. That's what the host file is for.
+`/etc/mooring/config.yaml` holds the server's settings: the master key, the dashboard sign-in, the
+allowlist, the edge and every server-wide option. This page lists every key.
 
-See also: [The `mooring.yaml` file](./definition-file.md) · [Installation](./installation.md)
+See also: [Checking and editing `config.yaml`](./config-editing.md) · [Command-line reference](./cli.md) · [Install Mooring](./installation.md) · [`mooring.yaml` reference](./definition-file.md)
 
 ---
 
-## The host file
+## The file
 
-The host file (`kind: Host`) is an optional, server-level definition where you set:
+| | |
+|---|---|
+| Path | `/etc/mooring/config.yaml`. Every command that reads it takes `--config PATH`. |
+| Owner and mode | `root:mooring`, `0640`. |
+| Read by | The service at start, and again on a reload for the keys marked `reload`. |
+| Written by | You. The dashboard does not write it. |
 
-- **Shared defaults** — values that apply to every app unless the app overrides them (for example, common labels or sensible resource defaults).
-- **Which apps live on this server**, and the **order to deploy them** — so a database comes up before the app that depends on it.
+Mooring refuses the file when it is not owned by root, is writable or executable by its group, is
+accessible by others, or is group-readable with a group that is neither `root` nor the service's.
+The service cannot read a file with mode `0600`.
 
-A host file looks like this:
+| Task | Command | Details |
+|---|---|---|
+| Create the file | `sudo mooring config init` | [Create the file](./config-editing.md#create-the-file), [Install Mooring](./installation.md) |
+| Change it | `sudo mooring config edit` | [Edit the file](./config-editing.md#edit-the-file) |
+| Check it | `sudo mooring config check` | [Check the file](./config-editing.md#check-the-file) |
+| Apply a change | `sudo systemctl reload mooring` or `sudo systemctl restart mooring` | [Reload or restart](#reload-or-restart) |
 
-```yaml
-apiVersion: mooring/v1
-kind: Host
-spec:
-  # The registry of apps on this box (registering does NOT deploy — it just lists them).
-  apps:
-    - slug: db
-      enabled: true
-      source: { repo: "git@github.com:me/db.git", ref: "refs/heads/main" }
-    - slug: web
-      enabled: true
-      source: { repo: "git@github.com:me/web.git", ref: "refs/heads/main" }
-      # source can also be `{ path: /srv/app }` (a local checkout) or `{ managed: true }`.
+An unknown key, a key written twice and a value of the wrong type are refused. So is every value
+outside the limits in the tables below, unless the table says it is corrected.
 
-  # Defaults projected beneath every app (the app's own value always wins). A default may
-  # only TIGHTEN a posture, never silently widen one.
-  defaults:
-    scaling: { min: 1, max: 3 }   # a replica ceiling every app's scaling stays within
-    self_healing: true            # supervise every app unless it opts out
-    auto_deploy: false            # git auto-deploy off by default
+## Smallest valid file
 
-  # Sequence a multi-app bring-up: deploy `web` only once `db` is healthy.
-  orchestration:
-    deploy_order:
-      - { deploy: web, after: db }
-    setup_order: [db, web]
-```
-
-Like the per-app file, the host file is the source of truth: you keep it in version control, and the dashboard reads it (it shows the deployed server settings, and is read-only for them).
-
-## Where settings live (and what the dashboard can change)
-
-Mooring keeps settings in three layers, by how sensitive they are:
-
-1. **The root of trust** — your master key, the dashboard login, the IP allowlist, and the network address. These live in `config.yaml` and are set **over SSH at install**. The dashboard can **never** change them; they're set over SSH at install only.
-2. **Server settings** — the host-wide defaults and coordination above.
-3. **App settings** — everything about an individual app: its image, env, secrets, routes, scaling, and so on.
-
-Layers 2 and 3 are defined in their definition files (the host file and each app's `mooring.yaml`); the dashboard reflects them read-only, except the operational things it deliberately owns — secret values, lifecycle actions, and the auto-scaling policy. Layer 1 stays SSH-only on purpose. Settings combine in order — a built-in default, then a server default, then the app's own value — with the most specific winning, and the same safety checks apply no matter which layer a value came from.
-
-## The `config.yaml` reference
-
-`config.yaml` (default `/etc/mooring/config.yaml`) is the **root of trust** — edited only over SSH, never by the dashboard. Edit it with `sudo mooring config edit` and check it with `sudo mooring config check`; an error names the line ([Checking and editing `config.yaml`](./config-editing.md)). [Installation](./installation.md) walks through the essentials; this is the complete surface. Every block is optional except `encryption_key`, `ip_allowlist` and the `auth` block (and `edge.acme_email` in managed mode); sensible defaults apply to the rest.
+Six values have no default. With `edge.mode: external`, `edge.acme_email` and `edge.acme_ca` are
+not needed, and `trust_proxy` and `trusted_proxies` are.
 
 ```yaml
-# --- Identity & network ---
-bind_addr: "127.0.0.1:9000"          # loopback admin listener (default); the edge fronts public ports
-encryption_key: "<base64 32 bytes>"  # REQUIRED — master key for encrypting secrets at rest
-encryption_key_previous: ""          # set during a key rotation so old data still decrypts
-data_dir: "/var/lib/mooring"         # where the database, git clones, and backups live
-protected_projects: []               # compose projects Mooring must never start/stop (its own infra)
-
-ip_allowlist: ["127.0.0.1/32", "::1/128", "203.0.113.0/24"]  # REQUIRED — addresses or CIDRs allowed to reach the dashboard; an empty list is refused. The SSH tunnel arrives from loopback
-trust_proxy: false                   # honor X-Forwarded-For (only behind the managed edge / a trusted proxy)
-trusted_proxies: []                  # in external-edge mode: the specific edge IP(s), ≤ /24
-
-# --- Operators & roles (RBAC) ---
-auth:                                 # the PRIMARY operator — always an owner
-  username: "admin"
-  password_hash: "<mooring hash-password>"
-  totp_secret: "<mooring gen-totp>"   # optional 2FA
-users:                                # ADDITIONAL operators (omit for single-user)
-  - username: "deploy-bot"
-    password_hash: "..."
-    role: deployer                    # owner | deployer | viewer
-
-# --- The edge (HTTPS / routing) ---  see docs/edge-and-tls.md for the full treatment
+encryption_key: "<output of mooring gen-key>"
+ip_allowlist:
+  - "127.0.0.1/32"
+  - "::1/128"
+auth:
+  username: "operator"
+  password_hash: "<output of mooring hash-password>"
 edge:
-  mode: managed                       # managed (default) | external
-  acme_email: "ops@example.com"       # REQUIRED in managed mode
+  acme_email: "you@example.com"
   acme_ca: "https://acme-v02.api.letsencrypt.org/directory"
-  base_domain: "example.com"          # optional: enables the `subdomain:` shorthand
-  dns01: { provider: cloudflare, api_token: "..." }   # optional: one wildcard cert; Mooring installs the Caddy DNS plugin (edge-and-tls.md)
-  base_domains: []                    # optional: additional NAMED namespaces (prod + staging on one box)
-  cas: []                             # optional: private/internal ACME issuers to opt into by name
-  apply_probe_window: 20s
-  l4_enabled: false                   # managed TCP/UDP load balancer (child nginx); needs nginx on host
-  l4_nginx_digest: ""                 # optional pinned nginx digest
-  trusted_proxies: []                 # optional: CDN/load balancer in front of the edge (see below)
-  client_ip_header: ""                # optional: header a trusted proxy's client address is read from
-
-# --- Exposing the dashboard through the edge (default: loopback-only) ---
-admin:
-  hostname: ""                        # e.g. admin.example.com — or use `subdomain` with edge.base_domain
-  subdomain: ""                       # shorthand: <subdomain>.<edge.base_domain>
-  edge_listen: "127.0.0.1:9001"       # internal listener the edge dials for the admin vhost
-
-# --- Docker access (Mooring never touches the raw socket) ---
-docker:
-  proxy_addr: "127.0.0.1:2375"        # the read-only socket-proxy Mooring manages by default
-  external_proxy: false               # true = you run your own proxy at proxy_addr
-  write_plane_min_mb: 0               # 0 = default (~900 MiB of RAM+swap gates the write plane);
-                                      # lower it to run on a tiny box at your own risk (builds need headroom)
-
-# --- Read plane & git polling ---
-monitor:
-  poll_interval: 10s                  # host/app metrics poll
-  metrics_retention: 168h             # keep 7 days of metrics
-git:
-  poll_interval: 2m                   # auto-fetch connected repos (0 or negative disables)
-github:                               # optional one-click "Connect with GitHub"
-  client_id: ""
-  client_secret: ""
-
-# --- Sessions ---
-session:
-  idle_timeout: 10m                   # focused dashboard never idles out; abandoned one logs out
-  absolute_timeout: 12h               # hard ceiling regardless of activity
-cookie:
-  prefix: "__Host-"                   # or "__Secure-" (pairs with base_path)
-
-# --- Audit retention (never silently drops a security row) ---
-retention:
-  interval: 6h
-  events_max_age: 8760h               # 365d (min 24h)
-  events_max_rows: 200000
-  archive_max_mb: 64
-
-# --- Alerting (off by default) ---  see docs/alerting.md
-alerting:
-  enabled: false
-  eval_interval: 30s
-  notify_min_interval: 5s
-  quiet_start_hour: -1                # 0-23, or -1 to disable quiet hours (holds WARNING until they end; CRITICAL always pages)
-  quiet_end_hour: -1                  # 0-23 (0 = midnight), or -1; any other value turns quiet hours off (logged at startup)
-  dead_mans_url: ""                   # outbound heartbeat to an external cron-monitor
-  dead_mans_interval: 5m
-
-# --- The Server tab (host inspection & upkeep) ---  see docs/server-tab.md
-server:
-  file_roots: []                      # [{name, path}] read-only browsable dirs (opt-in)
-  deb_cache_dir: ""                   # absolute dir where you download .deb updates (enables cleanup)
-  version_check_enabled: true         # self-update / security-advisory check (api.github.com only)
-  version_check_interval: 6h
-  image_scan_enabled: true            # Trivy vulnerability scanning (heavy — turn off on a tiny box)
-  image_scan_interval: 24h            # also the host scan's schedule (1h floor)
-  host_scan_enabled: true             # Trivy scan of the host's OS packages + the binaries Mooring runs (Server tab); on by default
-  image_update_check_enabled: true    # detect newer images for pull-image services (Server tab); on by default
-  image_update_interval: 24h          # how often to re-check the registry (1h floor)
-  route_error_log_enabled: true       # the per-route edge error log (Errors tab); on by default
-  service_log_enabled: true           # capture+retain each service's stdout/stderr for search; on by default
-                                      # (writes app output to disk; see docs/service-trends-and-logs.md)
-  service_log_max_retain: 30d         # cap on any service's logs.retain (1h–365d); the default is 48h
-  service_log_max_lines: 200000       # cap on any service's logs.max_lines (100–10000000); the default is 2000
-  service_log_max_disk_mb: 2048       # disk budget for all captured logs; oldest files removed first (64–102400)
-  disk_gc_enabled: true               # reclaim dangling images + build cache when disk is tight
-  disk_gc_threshold: 75               # % disk usage that triggers it (50–95)
-  build_cache_keep_enabled: true      # trim BuildKit cache after each build-deploy
-  build_cache_keep: "5GB"             # how much recent cache to keep
-  build_concurrency: auto             # auto (one image at a time on ≤2 CPUs) | serial | parallel
-  start_gate:                         # pacing of automatic container starts — see docs/scaling-and-self-healing.md#start-pacing
-    enabled: true
-    cpu_busy_pct: 85                  # host CPU % at which automatic starts wait (10–100)
-    settle_grace: 30s                 # minimum start-up time of a container without a healthcheck
-    cpu_settle_pct: 50                # % of one core below which such a container has settled
-    max_settle: 3m                    # longest one start holds others back
-    max_wait: 10m                     # longest an action waits for CPU
-    deploy_wait: 2m                   # deploys/operator actions: total wait for CPU or other starts
-    service_settle: 15m               # deploys/operator actions: longest wait for one service to become healthy
-    rollout_budget: 45m               # deploys/operator actions: total pacing, then the rest start unpaced
-
-# --- App-data backups (off by default) ---  see docs/backup-and-recovery.md
-backups:
-  enabled: false
-  schedule: 24h                       # 1h floor
-  retention: 7                        # snapshots kept per volume
-  helper_image: "busybox:1.36"
-  s3: null                            # optional off-box destination (bucket/endpoint/region/keys/…); when set,
-                                      # the Mooring-state backup is also uploaded daily at 03:00, 10 kept (even with enabled: false)
-
-# --- Security logs (on by default) ---  see docs/security-logs.md
-security_logs:
-  enabled: true
-  hot_retention: 14d                  # kept and searchable on this server (1d–90d)
-  hot_max_disk_mb: 10240              # disk for the on-server segments + security.db (minimum 256)
-  archive:
-    retention: 365d                   # archived hours older than this are deleted from S3 (minimum 1d)
-    s3: null                          # optional encrypted off-box copy: the same keys as backups.s3
-  pii:
-    hash_fields: []                   # more field names stored as a keyed hash
-    drop_fields: []                   # more field names removed
-    keep_fields: []                   # names taken out of the built-in lists
-  host_logs:
-    enabled: true
-    auth_log: ""                      # "" = /var/log/auth.log, else /var/log/secure
-    fail2ban_log: ""                  # "" = /var/log/fail2ban.log
-    journal: null                     # null = the journal only when there is no auth log file
-  feeds:                              # enrichment data Mooring downloads (GeoIP, threat-intel lists)
-    geoip: true                       # DB-IP City + ASN Lite, checked daily
-    spamhaus: true                    # Spamhaus DROP lists, daily
-    tor: true                         # Tor exit list, every 6 hours
-    dshield_contact: ""               # an email address: also DShield's block list, daily
-  detection:
-    enabled: true                     # the detection rules
-    patterns:                         # log patterns (see docs/security-patterns.md)
-      enabled: true
-      max_cpu_percent: 5              # the miner's share of one CPU core (1–25)
-      exclude_apps: []                # app slugs whose lines are not mined
-  response:                           # automated response (see docs/security-responses.md)
-    mode: off                         # off | recommend | enforce
-    max_blocks_per_hour: 60           # automatic blocks placed in an hour (1–1000)
-    max_revokes_per_hour: 3           # automatic sign-outs in an hour (1–100)
-    max_block_duration: 24h           # the longest automatic block (1h–7d)
-  blocking:                           # the edge block list; applies with security logs off too
-    max_entries: 1000                 # automatic blocks in force (1–10000)
-    manual_max_duration: 30d          # the longest manual block (1h–30d)
-    l4: false                         # true: L4 forward: proxy listeners refuse blocked IPv4 addresses
-    never_block: []                   # IP addresses and CIDRs never blocked
-
-# --- Mode-3 setup-script sandbox (off by default, hard-gated) ---
-setup:
-  enabled: false
-  image: "<digest-pinned jail image>"
-  wall_clock: 5m
-  cpus: "1.0"
-  memory_mb: 512
-  pids_limit: 256
-  scratch_mb: 512
-  output_cap_kb: 256
-
-# --- Softening lints (default strict) ---
-caddy_editor: { mode: strict }        # strict | review
-compose_validation: { mode: strict }
 ```
 
-### Edge trusted proxies
+## Reading the tables
 
-| Key | Default | Accepted values |
+| Column | Meaning |
+|---|---|
+| Type | `string`, `bool`, `int`, `duration`, `list of strings` or `list` (of blocks). |
+| Default | The value used when the key is absent. `none` means unset; `required` means the file is refused without it. |
+| Applies on | `reload`: `sudo systemctl reload mooring` applies a change. `restart`: only `sudo systemctl restart mooring` does. |
+
+A `duration` is a number and a unit, `s`, `m` or `h` (`90s`, `10m`, `1h30m`), or whole days
+(`30d`). Days cannot be combined with another unit. A `bool` is `true` or `false` without quotes.
+
+## Top-level keys
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `bind_addr` | string | `127.0.0.1:9000` | A loopback IP address and a port. | Address the dashboard listens on. Reached through an SSH tunnel. | restart |
+| `encryption_key` | string | required | Base64 of 32 bytes (`mooring gen-key`). | Master key. Encrypts the secrets Mooring stores and its backups. | restart |
+| `encryption_key_previous` | string | none | Base64 of 32 bytes. | The master key used before. Data encrypted with it can still be read. | restart |
+| `ip_allowlist` | list of strings | required | IP addresses and CIDRs, at least one. No entry ending in `/0` with a dashboard hostname. | Addresses that may reach the dashboard. Others get a 404. | reload |
+| `trust_proxy` | bool | `false` | `true` needs `trusted_proxies`. | The dashboard takes the client address from `X-Forwarded-For` when the peer is in `trusted_proxies`. See [Proxy keys](#proxy-keys). | reload |
+| `trusted_proxies` | list of strings | none | IP addresses and CIDRs, `/24` or narrower (IPv6: `/120`). None may overlap `ip_allowlist`. Refused with `trust_proxy: false`. | The proxy in front of the dashboard with `edge.mode: external`. | reload |
+| `data_dir` | string | `/var/lib/mooring` | An absolute path other than `/`, which the service can write. A trailing slash is ignored. | Database, git clones, compose files, backups and logs. App run directories are in `<data_dir>-apps`. A changed path must be added to the unit's `ReadWritePaths`. | restart |
+| `protected_projects` | list of strings | none | Compose project names. | Projects Mooring refuses to deploy, start, stop or scale. Mooring adds its own projects. | restart |
+
+An `ip_allowlist` entry without a prefix length is that one address. An IPv4-mapped IPv6 address
+(`::ffff:198.51.100.7`) is the IPv4 address. Spaces around an entry are ignored. The dashboard and
+the edge use the same list ([`ip_allowlist` at the edge](./config-editing.md#ip_allowlist-at-the-edge)).
+
+## Auth
+
+The owner's sign-in. A reload that changes `auth` or `users` signs every session out.
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `auth.username` | string | required | Any text. | The owner's username. | reload |
+| `auth.password_hash` | string | required | An argon2id hash (`mooring hash-password`). | The owner's password hash. | reload |
+| `auth.totp_secret` | string | none | A base32 secret (`mooring gen-totp`). | Turns on two-factor sign-in for the owner. | reload |
+
+## Users
+
+Additional accounts. Each entry of the `users` list has these keys.
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `users[].username` | string | required | Unique, and not `auth.username`. | The account's username. | reload |
+| `users[].password_hash` | string | required | An argon2id hash with the same memory, time and parallelism as `auth.password_hash`. | The account's password hash. | reload |
+| `users[].totp_secret` | string | none | A base32 secret. | Two-factor sign-in for the account. | reload |
+| `users[].role` | string | required | `owner`, `deployer` or `viewer`. | What the account may do ([Roles](./security.md#roles)). | reload |
+
+## Edge
+
+The edge is the Caddy that Mooring runs for HTTPS. Tasks and background:
+[Domains and HTTPS](./edge-and-tls.md), [Edge certificates](./edge-certificates.md),
+[Proxies and load balancing](./edge-proxies-and-load-balancing.md).
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `edge.mode` | string | `managed` | `managed` or `external`. `external` needs `trust_proxy: true` and `trusted_proxies`. | `managed`: Mooring runs the edge. `external`: Mooring runs no edge ([Managed and external mode](./edge-and-tls.md#managed-and-external-mode)). | restart |
+| `edge.acme_email` | string | required with `managed` | An email address. | Contact of the ACME account. | restart |
+| `edge.acme_ca` | string | required with `managed` | An ACME directory URL. | The issuer of the edge's certificates. | restart |
+| `edge.cas` | list | none | See [Additional issuers](#additional-issuers). | ACME issuers a route or cert binding selects by name. | restart |
+| `edge.base_domain` | string | none | A lowercase domain name with at least two labels, no wildcard. | Default base domain for the `subdomain` key of routes. | restart |
+| `edge.dns01.provider` | string | none | A DNS provider name: lowercase letters, digits, `.`, `_`, `-`. | DNS provider for the wildcard certificate of `edge.base_domain`. Needs `edge.base_domain`. | restart |
+| `edge.dns01.api_token` | string | required with `edge.dns01` | The provider's API token. | Credential for DNS-01. | restart |
+| `edge.catch_all` | bool | `false` | `true` needs `edge.dns01`. | Allows one catch-all route on `edge.base_domain` ([Catch-all routes](./edge-certificates.md#catch-all-routes)). | restart |
+| `edge.base_domains` | list | none | See [Named base domains](#named-base-domains). | Further base domains, selected by name. | restart |
+| `edge.apply_probe_window` | duration | `20s` | — | How long a deploy waits for the edge to serve every route of the app. | restart |
+| `edge.l4_enabled` | bool | `false` | — | Starts the [L4 load balancer](./edge-proxies-and-load-balancing.md#the-l4-load-balancer). | restart |
+| `edge.l4_nginx_digest` | string | none | A SHA-256 digest. | Expected digest of the `nginx` binary ([The nginx digest pin](./edge-proxies-and-load-balancing.md#the-nginx-digest-pin)). | restart |
+| `edge.trusted_proxies` | list of strings | none | CIDRs, IP addresses and the preset `cloudflare`. No entry that covers every address. `managed` only. | Proxies in front of the edge. See [Proxy keys](#proxy-keys). | restart |
+| `edge.client_ip_header` | string | `CF-Connecting-IP` with the `cloudflare` preset, else `X-Forwarded-For` | A header name: letters, digits and `-`, at most 64 characters. Needs `edge.trusted_proxies`. | Header a trusted proxy's client address is read from. | restart |
+
+`edge.client_ip_header` is refused for `Host`, `Forwarded`, `Cookie`, `Authorization`,
+`Proxy-Authorization`, `Connection`, `Content-Length`, `Transfer-Encoding` and `Upgrade`.
+`mooring doctor` reports a `dns01` provider Mooring does not support
+([Wildcard certificates with DNS-01](./edge-certificates.md#wildcard-certificates-with-dns-01)).
+
+### Additional issuers
+
+Each entry of `edge.cas` ([Private and internal CAs](./edge-certificates.md#private-and-internal-cas)).
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `edge.cas[].name` | string | required | A lowercase letter, then up to 30 lowercase letters, digits or `-`. Unique. | Name a route or cert binding gives as `ca`. | restart |
+| `edge.cas[].directory_url` | string | required | A URL starting with `https://`. | The issuer's ACME directory. | restart |
+| `edge.cas[].email` | string | `edge.acme_email` | An email address. | Contact of the ACME account at this issuer. | restart |
+| `edge.cas[].trusted_root` | string | none | Path of a PEM certificate file that exists and can be read. | Root certificate Caddy trusts for the connection to the issuer. | restart |
+
+### Named base domains
+
+Each entry of `edge.base_domains` ([Named base domains](./edge-and-tls.md#named-base-domains)).
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `edge.base_domains[].name` | string | required | A lowercase letter, then up to 30 lowercase letters, digits or `-`. Unique. | Name an app gives as `base_domain`. | restart |
+| `edge.base_domains[].domain` | string | required | A lowercase domain name with at least two labels, no wildcard. Not equal to, above or below another base domain. | The domain. | restart |
+| `edge.base_domains[].dns01.provider` | string | none | As `edge.dns01.provider`. | DNS provider for this domain's wildcard certificate. | restart |
+| `edge.base_domains[].dns01.api_token` | string | required with `dns01` | The provider's API token. | Credential for DNS-01. | restart |
+| `edge.base_domains[].catch_all` | bool | `false` | `true` needs `dns01` in the same entry. | Allows one catch-all route on this domain. | restart |
+
+## Admin
+
+The dashboard hostname and the two internal listeners behind it
+([Put the dashboard on its own hostname](./edge-and-tls.md#put-the-dashboard-on-its-own-hostname)).
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `admin.hostname` | string | none | A lowercase domain name. Not a base domain itself. `edge.mode: managed` only. | Dashboard hostname. The edge serves the dashboard there to addresses in `ip_allowlist`. | restart |
+| `admin.listen` | string | `unix//run/mooring/caddy-admin.sock` | A unix socket (`unix//path`), `127.0.0.1:2019` or `[::1]:2019`. | Address of Caddy's admin API. | restart |
+| `admin.subdomain` | string | none | One DNS label. Needs `edge.base_domain`. Not together with `admin.hostname`. | Dashboard hostname `<subdomain>.<edge.base_domain>`. | restart |
+| `admin.edge_listen` | string | `127.0.0.1:9001` | A loopback IP address and a port, different from `bind_addr`. | Address the edge proxies the dashboard hostname to. | restart |
+
+Without `admin.hostname` and `admin.subdomain` the dashboard is reached through `bind_addr` only.
+
+## Session
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `session.idle_timeout` | duration | `10m` | — | A session ends after this long without a request. An open, focused dashboard keeps its session alive. | restart |
+| `session.absolute_timeout` | duration | `12h` | — | A session ends this long after sign-in. | restart |
+
+## Cookie
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `cookie.prefix` | string | `__Host-` | `__Host-` or `__Secure-`. | Prefix of the session cookie's name. | restart |
+| `cookie.base_path` | string | none | Required with `__Secure-`. With `__Host-` only `/` or unset. | Path of the session cookie with `__Secure-`. | restart |
+
+## Docker
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `docker.proxy_addr` | string | `127.0.0.1:2375` | A loopback IP address and a port. | Address of the Docker socket proxy Mooring reads container state from. | restart |
+| `docker.external_proxy` | bool | `false` | — | `true`: you run the proxy at `docker.proxy_addr`. `false`: Mooring starts its own. | restart |
+| `docker.write_plane_min_mb` | int | `0` | `0` or less means the built-in 900. | RAM and swap together, in MiB, below which deploys and builds are disabled. | restart |
+
+## Monitor
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `monitor.poll_interval` | duration | `10s` | — | How often host and container metrics are read. | restart |
+| `monitor.metrics_retention` | duration | `168h` | — | How long metrics are kept. | restart |
+
+## Git
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `git.poll_interval` | duration | `2m` | `0` or a negative duration turns polling off. | How often connected repositories are fetched ([Fetch, deploy and auto-deploy](./gitops.md#fetch-deploy-and-auto-deploy)). | restart |
+
+## GitHub
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `github.client_id` | string | none | — | Client ID of your GitHub OAuth App. | restart |
+| `github.client_secret` | string | none | — | Its client secret. | restart |
+
+**Connect with GitHub** is offered when both are set
+([Set up Connect with GitHub](./gitops.md#set-up-connect-with-github)).
+
+## Validation modes
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `caddy_editor.mode` | string | `strict` | `strict` or `review`. | Checked when the file is loaded. It has no effect. | restart |
+| `compose_validation.mode` | string | `strict` | `strict` or `review`. | `strict`: a compose file that fails Mooring's compose checks stops the deploy, start, restart, redeploy, scaling change, self-healing recreate, scheduled task run or certificate-renewal recreate. A stop is not checked. `review`: each finding is a warning and the action continues, except the limits on filling in variables, a `scale` that holds a variable, YAML anchors that expand past 100,000 nodes or contain their own alias, and a second YAML document, which refuse in both modes ([review mode](./security.md#review-mode)). [The start check](./security.md#the-start-check) applies in both modes. | restart |
+
+## Setup
+
+The sandbox for setup scripts ([Setup scripts](./security.md#setup-scripts)). The limits are
+checked only with `setup.enabled: true`.
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `setup.enabled` | bool | `false` | `true` needs a working sandbox on the host, or the service does not start. | Turns setup scripts on. | restart |
+| `setup.image` | string | none | `name@sha256:…`. Required with `setup.enabled`. | Image the scripts run in. | restart |
+| `setup.wall_clock` | duration | `5m` | `1s`–`1h` | Longest run of one script. | restart |
+| `setup.cpus` | string | `1.0` | A CPU count. | CPU limit of the sandbox. | restart |
+| `setup.memory_mb` | int | `512` | `16`–`8192` | Memory limit in MiB. | restart |
+| `setup.pids_limit` | int | `256` | `1`–`4096` | Process limit. | restart |
+| `setup.scratch_mb` | int | `512` | `1` or more | Writable scratch space in MiB. | restart |
+| `setup.output_cap_kb` | int | `256` | `1` or more | Captured output kept, in KiB. | restart |
+
+## Retention
+
+Retention of the audit log.
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `retention.interval` | duration | `6h` | `1m` or more | How often old audit rows are removed. | reload |
+| `retention.events_max_age` | duration | `8760h` | `24h` or more | Audit rows older than this are removed. | reload |
+| `retention.events_max_rows` | int | `200000` | `1000` or more | Most audit rows kept; the oldest go first. | reload |
+| `retention.archive_max_mb` | int | `64` | `1` or more | Size at which the archive file of removed security rows is rotated, in MiB. | reload |
+
+## Alerting
+
+Channels and rules are set in the dashboard ([Alerts](./alerting.md)).
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `alerting.enabled` | bool | `false` | — | Turns the alert engine on. | restart |
+| `alerting.eval_interval` | duration | `30s` | — | How often rules are evaluated. | restart |
+| `alerting.notify_min_interval` | duration | `5s` | — | Shortest time between two notifications sent. | restart |
+| `alerting.quiet_start_hour` | int | `-1` | `0`–`23`, or `-1` for none. | Hour quiet hours start ([Quiet hours](./alerting.md#quiet-hours)). | restart |
+| `alerting.quiet_end_hour` | int | `-1` | `0`–`23`, or `-1` for none. | Hour quiet hours end. | restart |
+| `alerting.dead_mans_url` | string | none | A URL. | Requested every `dead_mans_interval` while Mooring runs. | restart |
+| `alerting.dead_mans_interval` | duration | `5m` | — | Time between two requests of `dead_mans_url`. | restart |
+
+A quiet hour outside its range is not refused: quiet hours are off, and Mooring logs a `config:`
+warning at start. `0` for both hours also means no quiet hours.
+
+## Server
+
+Settings of the [Server tab](./server-tab.md), log capture, disk clean-up and builds.
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `server.file_roots` | list | none | See below. | Directories the Server tab's file viewer may show. | restart |
+| `server.file_roots[].name` | string | required | A lowercase letter or digit, then up to 30 lowercase letters, digits or `-`. Unique. | Name shown and used in the URL. | restart |
+| `server.file_roots[].path` | string | required | An absolute path. | The directory. | restart |
+| `server.deb_cache_dir` | string | none | An absolute path. | Directory of downloaded `.deb` files the Server tab may clean up. | restart |
+| `server.version_check_enabled` | bool | `true` | — | Checks GitHub for new Mooring releases and advisories. | restart |
+| `server.version_check_interval` | duration | `6h` | Below `1h` is raised to `1h`. | Time between two checks. | restart |
+| `server.image_scan_enabled` | bool | `true` | — | Scans the apps' images for known vulnerabilities. | restart |
+| `server.image_scan_interval` | duration | `24h` | Below `1h` is raised to `1h`. | Time between two scans. The host scan uses it too. | restart |
+| `server.host_scan_enabled` | bool | `true` | — | Scans the server's packages and the binaries Mooring runs. | restart |
+| `server.image_update_check_enabled` | bool | `true` | — | Checks registries for newer images of services that pull an image. | restart |
+| `server.image_update_interval` | duration | `24h` | Below `1h` is raised to `1h`. | Time between two checks. | restart |
+| `server.disk_gc_enabled` | bool | `true` | — | Removes dangling images and build cache when the disk fills up. | restart |
+| `server.disk_gc_threshold` | int | `75` | `50`–`95`; a value outside is moved to the nearest limit. | Disk use in percent at which the clean-up runs. | restart |
+| `server.route_error_log_enabled` | bool | `true` | — | Records 4xx and 5xx responses per route ([Errors](./errors.md)). | restart |
+| `server.service_log_enabled` | bool | `true` | — | Captures service output for search. `false` also removes the captured files at the next start. | restart |
+| `server.service_log_max_retain` | duration | `30d` | `1h`–`365d` | Longest `logs.retain` a service gets. | restart |
+| `server.service_log_max_lines` | int | `200000` | `100`–`10000000` | Most `logs.max_lines` a service gets. | restart |
+| `server.service_log_max_disk_mb` | int | `2048` | `64`–`102400` | Disk for all captured logs, in MiB. The oldest files go first. | restart |
+| `server.build_cache_keep_enabled` | bool | `true` | — | Trims the build cache after a deploy that built an image. | restart |
+| `server.build_cache_keep` | string | `5GB` | A size such as `2GB` or `512MB`, without a space. Any other text means `5GB`. | Build cache kept. | restart |
+| `server.build_concurrency` | string | `auto` | `auto`, `serial` or `parallel`. | `serial`: a deploy builds one image at a time. `parallel`: all at once. `auto`: `serial` on a server with 1 or 2 CPUs. | restart |
+
+Log capture: [Service trends and logs](./service-trends-and-logs.md).
+
+### Start gate
+
+Pacing of container starts ([Start pacing](./scaling-and-self-healing.md#start-pacing)).
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `server.start_gate.enabled` | bool | `true` | — | Turns pacing on. | restart |
+| `server.start_gate.cpu_busy_pct` | int | `85` | `10`–`100` | Host CPU use in percent at which automatic starts wait. | restart |
+| `server.start_gate.settle_grace` | duration | `30s` | `0s`–`10m`, not above `max_settle`. | Shortest start-up time of a container without a healthcheck. | restart |
+| `server.start_gate.cpu_settle_pct` | int | `50` | `1`–`1000` | Percent of one core below which such a container has settled. | restart |
+| `server.start_gate.max_settle` | duration | `3m` | `10s`–`30m` | Longest one start holds others back. | restart |
+| `server.start_gate.max_wait` | duration | `10m` | `1m`–`2h` | Longest an automatic action waits for CPU. | restart |
+| `server.start_gate.deploy_wait` | duration | `2m` | `0s`–`30m`; `0s` means no wait. | Deploys and operator actions: total wait for CPU or other starts. | restart |
+| `server.start_gate.service_settle` | duration | `15m` | `30s`–`1h` | Deploys and operator actions: longest wait for one service to become healthy. | restart |
+| `server.start_gate.rollout_budget` | duration | `45m` | `1m`–`3h` | Deploys and operator actions: total pacing, after which the rest start unpaced. | restart |
+
+## Backups
+
+Scheduled backups of app data ([Backups and recovery](./backup-and-recovery.md)).
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `backups.enabled` | bool | `false` | — | Turns scheduled backups of app volumes on. | restart |
+| `backups.schedule` | duration | `24h` | Below `1h` is raised to `1h`. | Time between two backup runs. | restart |
+| `backups.retention` | int | `7` | `0` or less means `7`. | Backups kept per volume. | restart |
+| `backups.helper_image` | string | `busybox:1.36` | An image with `tar`. | Image of the container that reads and writes volumes. | restart |
+| `backups.s3.bucket` | string | required with `backups.s3` | — | Bucket name. The bucket must exist. | restart |
+| `backups.s3.endpoint` | string | required with `backups.s3` | `host` or `host:port`, such as `s3.eu-west-1.amazonaws.com`. | The S3 endpoint. | restart |
+| `backups.s3.region` | string | required with `backups.s3` | — | The bucket's region. | restart |
+| `backups.s3.access_key_id` | string | required with `backups.s3` | — | Access key ID. | restart |
+| `backups.s3.secret_access_key` | string | required with `backups.s3` | — | Secret access key. | restart |
+| `backups.s3.prefix` | string | none | — | Start of every object key Mooring writes. | restart |
+| `backups.s3.path_style` | bool | `true` | — | `true`: `endpoint/bucket/key` addresses. `false`: `bucket.endpoint/key`. | restart |
+| `backups.s3.insecure` | bool | `false` | — | `true`: plain HTTP to the endpoint. | restart |
+
+With `backups.s3` set, Mooring's own state is also uploaded once a day, with `backups.enabled`
+on or off ([Daily copies in S3](./backup-and-recovery.md#daily-copies-in-s3)). With
+`backups.enabled: false`, an incomplete `backups.s3` is not refused: the upload is off, and Mooring
+logs a `config:` warning at start.
+
+## Security logs
+
+Collection, detection and automated response. This table lists the keys; the linked pages describe
+them. Overview: [Security monitoring](./security-overview.md#configuration-blocks).
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `security_logs.enabled` | bool | `true` | — | Turns collection on, and with it the feeds, detection, patterns and response. | restart |
+| `security_logs.hot_retention` | duration | `14d` | `1d`–`90d` | How long events stay on the server. | restart |
+| `security_logs.hot_max_disk_mb` | int | `10240` | `256` or more | Disk for the events on the server, in MiB. | restart |
+| `security_logs.archive.retention` | duration | `365d` | `1d` or more | How long archived objects are kept in S3. | restart |
+| `security_logs.archive.s3.bucket` | string | required with `archive.s3` | — | Bucket of the [S3 archive](./security-logs.md#s3-archive). The bucket must exist. | restart |
+| `security_logs.archive.s3.endpoint` | string | required with `archive.s3` | As `backups.s3.endpoint`. | The S3 endpoint. | restart |
+| `security_logs.archive.s3.region` | string | required with `archive.s3` | — | The bucket's region. | restart |
+| `security_logs.archive.s3.access_key_id` | string | required with `archive.s3` | — | Access key ID. | restart |
+| `security_logs.archive.s3.secret_access_key` | string | required with `archive.s3` | — | Secret access key. | restart |
+| `security_logs.archive.s3.prefix` | string | none | Letters, digits, `/`, `-`, `_`, `.`; ends with `/`; at most 256 characters. | Start of every object key of the archive. | restart |
+| `security_logs.archive.s3.path_style` | bool | `true` | — | As `backups.s3.path_style`. | restart |
+| `security_logs.archive.s3.insecure` | bool | `false` | — | `true`: plain HTTP to the endpoint. | restart |
+| `security_logs.pii.hash_fields` | list of strings | none | Up to 64 field names. | Further fields stored as a keyed hash ([Your own names](./security-logs.md#your-own-names)). | restart |
+| `security_logs.pii.drop_fields` | list of strings | none | Up to 64 field names. | Further fields removed. | restart |
+| `security_logs.pii.keep_fields` | list of strings | none | Up to 64 field names. | Names taken out of the built-in lists. | restart |
+| `security_logs.host_logs.enabled` | bool | `true` | — | Reads the host's logs ([Host log access](./security-logs.md#host-log-access)). | restart |
+| `security_logs.host_logs.auth_log` | string | none | An absolute path. | Auth log. Unset: `/var/log/auth.log`, else `/var/log/secure`. | restart |
+| `security_logs.host_logs.fail2ban_log` | string | none | An absolute path. | Fail2Ban log. Unset: `/var/log/fail2ban.log`. | restart |
+| `security_logs.host_logs.journal` | bool | unset | `true`, `false` or no value. | Reads sshd, sudo and su from the journal. Unset: only when there is no auth log file. | restart |
+| `security_logs.feeds.geoip` | bool | `true` | — | Downloads the GeoIP databases ([Feeds](./security-logs.md#feeds)). | restart |
+| `security_logs.feeds.spamhaus` | bool | `true` | — | Downloads the Spamhaus DROP lists. | restart |
+| `security_logs.feeds.tor` | bool | `true` | — | Downloads the Tor exit list. | restart |
+| `security_logs.feeds.dshield_contact` | string | none | An email address. | Set: also downloads the DShield block list ([DShield contact](./security-logs.md#dshield-contact)). | restart |
+| `security_logs.detection.enabled` | bool | `true` | — | Runs the [detection rules](./security-detections.md#configuration). | restart |
+| `security_logs.detection.patterns.enabled` | bool | `true` | — | Mines [log patterns](./security-patterns.md#configuration). | restart |
+| `security_logs.detection.patterns.max_cpu_percent` | int | `5` | `1`–`25` | The pattern miner's share of one CPU core. | restart |
+| `security_logs.detection.patterns.exclude_apps` | list of strings | none | Up to 256 app slugs. | Apps whose lines are not mined. | restart |
+| `security_logs.response.mode` | string | `off` | `off`, `recommend` or `enforce`. | [Automated response](./security-responses.md#turning-it-on). | restart |
+| `security_logs.response.max_blocks_per_hour` | int | `60` | `1`–`1000` | Automatic blocks placed in an hour. | restart |
+| `security_logs.response.max_revokes_per_hour` | int | `3` | `1`–`100` | Automatic sign-outs in an hour. | restart |
+| `security_logs.response.max_block_duration` | duration | `24h` | `1h`–`7d` | Longest automatic block. | restart |
+| `security_logs.blocking.max_entries` | int | `1000` | `1`–`10000` | Automatic blocks in force. | restart |
+| `security_logs.blocking.manual_max_duration` | duration | `30d` | `1h`–`30d` | Longest manual block. | restart |
+| `security_logs.blocking.l4` | bool | `false` | Needs `edge.l4_enabled: true`. | L4 `forward: proxy` listeners refuse blocked IPv4 addresses. | restart |
+| `security_logs.blocking.never_block` | list of strings | none | Up to 256 IP addresses and CIDRs. | Addresses never blocked ([Addresses that are never blocked](./security-responses.md#addresses-that-are-never-blocked)). | restart |
+
+A number or duration of this block outside its range is not refused. Mooring uses the nearest
+limit and logs a `config:` warning at start. Refused: an incomplete `archive.s3`, a wrong `prefix`,
+a host log path that is not absolute, a wrong name in a `pii` list, a `dshield_contact` that is no email address, an unknown `response.mode`, a
+`never_block` entry that is no address or CIDR, and an `exclude_apps` entry that is no app slug.
+
+The `security_logs.blocking` keys apply with `security_logs.enabled: false` too. Without
+`archive.s3`, Mooring logs a `config:` warning at start.
+
+## Proxy keys
+
+Two pairs of keys name trusted proxies. They are separate.
+
+| Keys | Used with | Apply to | Rules |
+|---|---|---|---|
+| `trust_proxy`, `trusted_proxies` | `edge.mode: external` (required there) | The dashboard listener: which peer's `X-Forwarded-For` it reads. | Entries `/24` or narrower (IPv6: `/120`). No overlap with `ip_allowlist`. One without the other is refused. |
+| `edge.trusted_proxies`, `edge.client_ip_header` | `edge.mode: managed` only | The edge: the client address apps receive. | CIDRs, IP addresses or `cloudflare`. No entry that covers every address. The header needs the list. |
+
+With `edge.trusted_proxies` set, the edge route of the dashboard hostname still checks the
+connecting address against `ip_allowlist`. Details:
+[Behind a CDN or another proxy](./edge-proxies-and-load-balancing.md#behind-a-cdn-or-another-proxy).
+
+## Reload or restart
+
+| Changed keys | Apply with |
+|---|---|
+| `ip_allowlist`, `trust_proxy`, `trusted_proxies`, `auth`, `users`, `retention` | `sudo systemctl reload mooring` |
+| Every other key | `sudo systemctl restart mooring` |
+
+A restart applies everything. `mooring config check` (run as root) and `mooring config edit` print
+which of the two a change needs. A reload checks the file first and changes nothing when the file
+is refused ([Apply a change: reload or restart](./config-editing.md#apply-a-change-reload-or-restart)).
+
+## What is not in this file
+
+| Setting | Where it is |
+|---|---|
+| An app's services, routes, scaling and scheduled tasks | The app's `mooring.yaml` ([`mooring.yaml` reference](./definition-file.md), [App guide](./app-guide.md)). |
+| Secret values and env values of an app | The dashboard, or `mooring secret import` ([Command-line reference](./cli.md#mooring-secret-import)). |
+| Alert channels and rules | The dashboard ([Alerts](./alerting.md)). |
+| API tokens | `mooring token mint` ([Command-line reference](./cli.md#mooring-token-mint)). |
+
+A definition file with `kind: Host` is not a server configuration. `mooring validate` parses it and
+checks it; Mooring does not read it when it runs, and it has no effect
+([The Host kind](./definition-file.md#the-host-kind)).
+
+## Editor support
+
+A JSON Schema for `config.yaml` is published at
+`https://daboss2003.github.io/mooring/schema/config.schema.json`. An editor with the YAML language
+server uses it for completion and checks when the file's first line is:
+
+```yaml
+# yaml-language-server: $schema=https://daboss2003.github.io/mooring/schema/config.schema.json
+```
+
+`mooring config init` and the shipped example write that line.
+
+| Schema | Printed by | Installed by the packages at |
 |---|---|---|
-| `edge.trusted_proxies` | *(none)* | A list of CIDRs (`198.51.100.0/24`), IP addresses (`192.0.2.7`) and preset names (`cloudflare`: Cloudflare's published IPv4 and IPv6 ranges, shipped with Mooring and refreshed each release). `0.0.0.0/0`, `::/0` and `::ffff:0.0.0.0/96` are refused. `edge.mode: managed` only. |
-| `edge.client_ip_header` | `CF-Connecting-IP` when `trusted_proxies` lists `cloudflare`, else `X-Forwarded-For` | A header name: letters, digits and `-`, at most 64 characters. A value you set always applies. Refused without `trusted_proxies`, and for `Host`, `Forwarded`, `Cookie`, `Authorization`, `Proxy-Authorization`, `Connection`, `Content-Length`, `Transfer-Encoding` and `Upgrade`. |
+| `config.yaml` | `mooring config schema` | `/usr/share/mooring/schema/config.schema.json` |
+| `mooring.yaml` | `mooring config schema mooring` | `/usr/share/mooring/schema/mooring.schema.json` |
+| A `kind: Host` file | `mooring config schema host` | `/usr/share/mooring/schema/host.schema.json` |
 
-A request whose TCP peer is in `trusted_proxies` gets its client address from `client_ip_header`,
-read right to left (the last address not in `trusted_proxies`); apps receive it as
-`X-Forwarded-For`. From any other peer, `X-Forwarded-For` is the peer address. The admin vhost's
-`ip_allowlist` check always uses the TCP peer. With `trusted_proxies` set the edge refuses HTTP/3
-0-RTT (early data). Requires Caddy 2.11 or later; restart Mooring after a change. See
-[Behind a CDN or proxy](./edge-and-tls.md#behind-a-cdn-or-proxy).
+The schema is an editor aid. `mooring config check` decides whether the file is valid. The two
+differ:
 
-These are separate from the top-level `trust_proxy` / `trusted_proxies`, which apply to the
-dashboard listener in external-edge mode.
+- The editor cannot check what `config check` refuses: a missing required key (a key with no value
+  counts as missing), a number or duration outside its range, a name that does not match its
+  pattern (`server.file_roots[].name`), and rules between keys (`edge.catch_all` without
+  `edge.dns01`).
+- The editor flags these, which `config check` accepts:
+  - A fraction under a whole-number key (`memory_mb: 512.5`). Mooring drops the fraction.
+  - A number written with `_` between digits or in binary (`1_024`, `0b1010`). The editor reads it
+    as text.
+  - A `!!binary` value under a key with a fixed set of values or a duration (`edge.mode`,
+    `session.idle_timeout`). Mooring decodes the base64. The editor reads the text as written.
+  - A value with a custom tag (`mode: !custom managed`). Mooring ignores the tag. The editor
+    reports an unresolved tag.
+  - A second YAML document after a `---` line. Mooring reads the first document only. The editor
+    checks every document against the schema.
 
-> **Reload vs. restart.** `sudo systemctl reload mooring` applies `ip_allowlist`, `trust_proxy`, `trusted_proxies`, `auth`, `users` and `retention.*`. `ip_allowlist` is applied to the dashboard and to the edge route of the dashboard hostname; when Caddy refuses the new list the edge keeps the previous one, and while the edge serves the dashboard hostname it refuses a list with an entry that admits every address ([`ip_allowlist` at the edge](./config-editing.md#ip_allowlist-at-the-edge)). Every other setting is read at start and needs `sudo systemctl restart mooring`, including every `alerting.*` setting (quiet hours, intervals, the heartbeat), every `security_logs.*` setting, the GitHub credentials, the bind address, the encryption key, `admin.*`, and the `edge.*` settings such as `dns01`, `base_domains` and `catch_all`. A reload checks the file first and fails, leaving the running service unchanged, when the file is refused. `mooring config check` and `mooring config edit` print which of the two a change needs. See [reload or restart](./config-editing.md#apply-a-change-reload-or-restart).
+The schema accepts a key with no value (`backups:`, `protected_projects: ~`), an unquoted number or
+boolean under a string key (`username: 1234`, `build_cache_keep: 10737418240`), and `yes`, `no`,
+`on` and `off` for a `bool`. A quoted `"true"` or `"false"` is flagged, and `config check` refuses
+it.
 
-### Files in `/etc/mooring`
+## Full example
 
-| File | Owner and mode | What it is |
-|---|---|---|
-| `config.yaml` | `root:mooring`, `0640` | The configuration. |
-| `config.yaml.last-good` | `root`, `0600` | The file `mooring config edit` last replaced. Holds the same secrets as `config.yaml`. |
-| `.config.lock` | `root`, `0600` | The lock of `mooring config edit`. Empty; it stays in place between runs. |
+The example the packages install as `/usr/share/mooring/config.example.yaml`. Lines that start
+with `#` are off; the values in angle brackets are placeholders.
 
-`ip_allowlist` entries are an address or a CIDR. An address without a prefix length is that one address, an IPv4-mapped IPv6 address (`::ffff:198.51.100.7`) is the IPv4 address, and spaces around an entry are ignored. The dashboard and the edge use the same canonical list.
+```yaml
+# yaml-language-server: $schema=https://daboss2003.github.io/mooring/schema/config.schema.json
+# Mooring configuration. `sudo mooring config init` writes /etc/mooring/config.yaml by
+# asking a few questions. To write it by hand, copy this file there (owned root:mooring,
+# mode 0640) and fill in the generated values. See `docs/installation.md`.
+#
+#   mooring gen-key        -> encryption_key
+#   mooring hash-password  -> auth.password_hash
+#   mooring gen-totp       -> auth.totp_secret (optional 2FA)
 
-### Security logs
+bind_addr: "127.0.0.1:9000"          # the dashboard binds loopback; the edge fronts it
 
-`security_logs` is on by default; the keys, their ranges and the `archive.s3` destination are in
-[Security logs](./security-logs.md#configuration). Without `archive.s3`, security logs are kept on
-this server only, and Mooring logs a `config:` warning at startup. The `feeds` downloads connect to
-`download.db-ip.com`, `www.spamhaus.org`, `check.torproject.org` and, with `dshield_contact`,
-`feeds.dshield.org` over HTTPS ([Enrichment](./security-logs.md#outbound-connections)).
+encryption_key: "<from gen-key>"
 
-| Key | Default | Accepted values |
-|---|---|---|
-| `security_logs.detection.patterns.enabled` | `true` | `false` turns [log patterns](./security-patterns.md) off. |
-| `security_logs.detection.patterns.max_cpu_percent` | `5` | `1`–`25`: the miner's share of one CPU core. |
-| `security_logs.detection.patterns.exclude_apps` | `[]` | Up to 256 app slugs whose lines are not mined. |
-| `security_logs.response.mode` | `off` | `off`, `recommend` or `enforce`: see [Automated response](./security-responses.md#turning-it-on). `recommend` and `enforce` need detection on, and Caddy 2.11 or later for automatic blocks. |
-| `security_logs.response.max_blocks_per_hour` | `60` | `1`–`1000`: automatic blocks placed in an hour. |
-| `security_logs.response.max_revokes_per_hour` | `3` | `1`–`100`: automatic sign-outs of Mooring accounts in an hour. |
-| `security_logs.response.max_block_duration` | `24h` | `1h`–`7d`: the longest automatic block. |
-| `security_logs.blocking.max_entries` | `1000` | `1`–`10000`: automatic blocks in force. |
-| `security_logs.blocking.manual_max_duration` | `30d` | `1h`–`30d`: the longest manual block. |
-| `security_logs.blocking.l4` | `false` | `true`: L4 `forward: proxy` listeners refuse new connections from blocked IPv4 addresses. Needs `edge.l4_enabled: true`. |
-| `security_logs.blocking.never_block` | `[]` | Up to 256 IP addresses and CIDRs that are never blocked, besides the [built-in ones](./security-responses.md#addresses-that-are-never-blocked). |
+ip_allowlist:                         # who may reach the dashboard
+  - "127.0.0.1/32"                    # the SSH tunnel arrives from loopback: keep these two
+  - "::1/128"
+  # - "203.0.113.10/32"               # your IP / VPN, only with admin.hostname below
 
-A number or duration outside its range is clamped, with a `config:` warning at startup. Mooring
-also logs a `config:` warning for a `response.mode` of `recommend` or `enforce` with security logs
-or detection off, and for `blocking.l4: true` with `edge.l4_enabled` off. An unknown
-`mode`, a `never_block` entry that is no IP address or CIDR, and an `exclude_apps` entry that is no
-app slug refuse startup. The `blocking` keys apply with `security_logs.enabled: false` too.
+auth:
+  username: "operator"
+  password_hash: "<from hash-password>"
+  # totp_secret: "<from gen-totp>"
 
-## Acknowledging changes
+edge:
+  mode: "managed"                     # Mooring runs the web server + HTTPS for you
+  acme_email: "you@example.com"
+  acme_ca: "https://acme-v02.api.letsencrypt.org/directory"   # required in managed mode
+  # base_domain: "apps.example.com"   # the domain app subdomains are created under
+  # Optional: own a managed L4 (TCP/UDP) load balancer for non-HTTP stream services
+  # (DNS 53, DoT 853, MQTTS 8883) so they can run as an auto-scaled internal replica
+  # pool. Requires nginx and its stream module on the host (sudo mooring setup --l4 --yes).
+  # Off by default.
+  # l4_enabled: true
+  # l4_nginx_digest: ""               # optional SHA-256 pin of the nginx binary
 
-If a setting that *broadens* what an app can do changes (say, opening a new route or raising a limit), Mooring surfaces it for you to acknowledge rather than applying it silently — so an unexpected change in a file you committed can't quietly take effect.
+# admin:
+#   hostname: "admin.example.com"     # Mooring serves the dashboard here over HTTPS, behind
+#                                     # ip_allowlist (add your IP above). Omit to use an SSH tunnel.
+
+data_dir: "/var/lib/mooring"
+
+# The Server tab watches for updates and scans your apps and this server for known
+# vulnerabilities. All are ON by default — uncomment to turn one off. See docs/server-tab.md.
+# server:
+#   version_check_enabled: false      # stop checking GitHub for Mooring updates + advisories
+#   image_scan_enabled: false         # stop the Trivy scan of your apps' images (it's a bit heavy)
+#   host_scan_enabled: false          # stop the Trivy scan of this server's packages and binaries
+#   build_concurrency: serial         # a deploy builds its services one at a time (auto: with 1-2 CPUs)
+
+# Security logs collect app output, the edge's access log, Mooring's audit events and the
+# host's sshd/sudo/su/Fail2Ban logs, with secrets and personal data removed. ON by default:
+# 14 days are kept on this server; set archive.s3 to also keep an encrypted copy off it.
+# Shown with the defaults. See docs/security-logs.md.
+# security_logs:
+#   enabled: true                     # false turns collection off
+#   hot_retention: 14d                # kept and searchable on this server (1d–90d)
+#   hot_max_disk_mb: 10240            # disk for the on-server copy (minimum 256)
+#   archive:
+#     retention: 365d                 # archived hours older than this are deleted (minimum 1d)
+#     s3:                             # no default: without it nothing leaves this server
+#       bucket: "my-security-logs"
+#       endpoint: "s3.eu-west-1.amazonaws.com"
+#       region: "eu-west-1"
+#       access_key_id: "<access key id>"
+#       secret_access_key: "<secret access key>"
+#       prefix: "mooring/"            # optional; letters, digits, / - _ . and a trailing /
+#       path_style: true
+#       insecure: false               # true allows plain http:// (a private MinIO)
+#   pii:
+#     hash_fields: []                 # more field names stored as a keyed hash
+#     drop_fields: []                 # more field names removed
+#     keep_fields: []                 # names taken out of the built-in lists
+#   host_logs:
+#     enabled: true                   # false: no host logs
+#     auth_log: ""                    # "" = /var/log/auth.log, else /var/log/secure
+#     fail2ban_log: ""                # "" = /var/log/fail2ban.log
+#     journal:                        # unset = the journal only when there is no auth log file
+#   detection:
+#     enabled: true                   # false: events are collected but not checked
+#     patterns:
+#       enabled: true                 # false: log lines are not grouped into patterns
+#       max_cpu_percent: 5            # the pattern miner's share of one CPU core (1–25)
+#       exclude_apps: []              # app slugs whose log lines are not mined
+#   response:
+#     mode: "off"                     # "recommend": record what would be done; "enforce": do it
+#     max_blocks_per_hour: 60         # automatic blocks an hour (1–1000)
+#     max_revokes_per_hour: 3         # automatic sign-outs an hour (1–100)
+#     max_block_duration: 24h         # the longest automatic block a repeat reaches (1h–7d)
+#   blocking:
+#     max_entries: 1000               # active automatic blocks (1–10000)
+#     manual_max_duration: 30d        # the longest manual block (1h–30d)
+#     l4: false                       # true: L4 forward: proxy listeners refuse blocked IPv4 addresses
+#     never_block: []                 # addresses and CIDRs never blocked
+```
+
+Every key that is not in the example uses the default in the tables above.

@@ -23,6 +23,7 @@ type edgeRouteView struct {
 	HSTS            bool
 	SecurityHeaders bool
 	Enabled         bool
+	PlainHTTP       bool   // redirect_http: false — http:// is served, not redirected to https://
 	LB              string // replica selection; "least_conn" when the route sets none
 	CatchAll        bool   // a namespace catch-all route (hostname is *.<apex>)
 }
@@ -99,7 +100,7 @@ func (s *Server) handleEdge(w http.ResponseWriter, r *http.Request) {
 				ID: rt.ID(), AppID: rt.AppID, Hostname: rt.Hostname, Upstream: rt.Upstream,
 				UpstreamScheme: rt.UpstreamScheme, PathPrefix: rt.PathPrefix,
 				HSTS: rt.HSTS, SecurityHeaders: rt.SecurityHeaders, Enabled: rt.Enabled, LB: lb,
-				CatchAll: rt.CatchAll,
+				CatchAll: rt.CatchAll, PlainHTTP: rt.PlainHTTP,
 			})
 		}
 	}

@@ -159,8 +159,15 @@ func TestHealthcheckArrayFormByteIdentical(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(canon) != legacyHealthCanonical {
-		t.Fatalf("canonical changed for an array healthcheck:\n--- got\n%s\n--- want\n%s", canon, legacyHealthCanonical)
+	// The file has no redirect_http, so the canonical no longer writes the key (it used to write
+	// redirect_http: false for every route; absent now means the default, redirect). Nothing else
+	// differs from the legacy canonical.
+	want := strings.Replace(legacyHealthCanonical, "        redirect_http: false\n", "", 1)
+	if want == legacyHealthCanonical {
+		t.Fatal("the legacy canonical no longer carries redirect_http: false")
+	}
+	if string(canon) != want {
+		t.Fatalf("canonical changed for an array healthcheck:\n--- got\n%s\n--- want\n%s", canon, want)
 	}
 	// A stored canonical re-parses and re-marshals to itself (the read path is a fixed point).
 	stored, err := Parse([]byte(legacyHealthCanonical))

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"debug/buildinfo"
 	"encoding/hex"
 	"encoding/json"
@@ -57,9 +58,12 @@ const (
 // OwnedCaddyPath is where Mooring installs its own Caddy build: <dataDir>/bin/caddy.
 func OwnedCaddyPath(dataDir string) string { return filepath.Join(dataDir, ownedCaddyRel) }
 
-// ResolveCaddy returns the Caddy binary the edge runs: the Mooring-owned build when it exists and is
-// executable, else the system caddy on PATH (absolute path), else "".
-func ResolveCaddy(dataDir string) string {
+// ResolveCaddyUnverified returns the Mooring-owned build when it exists and is executable, else the
+// system caddy on PATH (absolute path), else "". It does not check the owned build against the record
+// of builds Mooring installed: BinPin.Resolve does, and is what decides the binary the edge runs. For
+// `mooring doctor` and `mooring setup` when config.yaml (and so the record's key) can't be read; the
+// service never calls it.
+func ResolveCaddyUnverified(dataDir string) string {
 	if dataDir != "" {
 		p := OwnedCaddyPath(dataDir)
 		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0 {
@@ -238,7 +242,30 @@ type InstallOptions struct {
 	// returned wrapped in ErrBuildCheckFailed. The service passes `caddy validate` of the config the edge
 	// serves (DNSPluginInstaller.CheckBuild).
 	Check func(ctx context.Context, bin string) error
+	// Pin, when set, records the build: the download's SHA-256 is added to <DataDir>/bin/caddy.sums
+	// before the rename that puts it in place, and the record keeps the digest of the build that becomes
+	// bin/caddy.bak (BinPin.recordInstall). The current bin/caddy is kept as .bak, and compared for
+	// SkipIfSame, only when it is a recorded build. nil = no record is written: a BinPin on this data_dir
+	// then refuses the build unless the installation never had a record (BinPin.Init).
+	Pin *BinPin
+
+	// fault simulates a crash in tests: when it returns true for a stage (the fault* constants) the
+	// install stops there with errInstallInterrupted and cleans nothing up. A test also uses the call
+	// to change files at that exact point and return false.
+	fault func(stage string) bool
 }
+
+const (
+	faultDownloaded = "downloaded" // the download is written and closed; nothing has read it back yet
+	faultCompared   = "compared"   // the file's digest matched the download's; `version` runs next
+	faultVersioned  = "versioned"  // `version` ran; the digest is compared again before `list-modules`
+	faultVerified   = "verified"   // `list-modules` ran; the digest is compared again before Check
+	faultLocking    = "locking"    // the download is checked; the bin lock is not taken yet
+	faultRecorded   = "recorded"   // the record is written; nothing in bin/ has moved
+	faultLinked     = "linked"     // bin/caddy.bak is the current build; the download is not in place yet
+)
+
+var errInstallInterrupted = errors.New("edge: install interrupted (test)")
 
 // ErrBuildUnchanged: with SkipIfSame, the download is the same build as the installed one.
 var ErrBuildUnchanged = errors.New("edge: the downloaded Caddy build is the same as the installed one")
@@ -257,9 +284,10 @@ const staleDownloadAge = time.Hour
 // it the Mooring-owned binary. The swap is safe: the download goes to a uniquely named
 // bin/caddy.new.<random> (size-capped, https only, redirects included), is verified (its `version`
 // runs and is >= MinCaddyVersion, and `list-modules` has every WantModule) and passes opt.Check when
-// set, the current owned binary (if any) is kept as bin/caddy.bak, and the new one is renamed into
-// place, so there is never a moment with no binary at bin/caddy. On any failure the current binary is
-// left untouched. No file capabilities are needed: the edge child gets CAP_NET_BIND_SERVICE as an
+// set (each of those runs only after the file at that path hashed to the digest taken while
+// downloading, see downloadIntact), the current owned binary (if any) is kept as bin/caddy.bak, and
+// the new one is renamed into place, so there is never a moment with no binary at bin/caddy. On any
+// failure the current binary is left untouched. No file capabilities are needed: the edge child gets CAP_NET_BIND_SERVICE as an
 // ambient capability from the mooring unit.
 //
 // Every file operation goes through an os.Root on data_dir: data_dir belongs to the service user, and a
@@ -310,7 +338,8 @@ func InstallPluginBuild(ctx context.Context, opt InstallOptions) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("edge: write the Caddy download: %w", err)
 	}
-	derr := download(ctx, opt.Client, src, f)
+	sum := sha256.New() // of the bytes written, for the record (opt.Pin)
+	derr := download(ctx, opt.Client, src, io.MultiWriter(f, sum))
 	if derr == nil {
 		// Intentional: 0755, not the 0700 OpenFile asks for (the umask strips those bits anyway). The host
 		// vulnerability scan reads the build through a bind mount as a root with no CAP_DAC_OVERRIDE; the
@@ -334,13 +363,59 @@ func InstallPluginBuild(ctx context.Context, opt InstallOptions) (string, error)
 			return "", fmt.Errorf("edge: chown the Caddy download: %w", err)
 		}
 	}
-	v, err := verifyCaddy(ctx, filepath.Join(opt.DataDir, tmp), opt.WantModules)
+	fault := func(stage string) bool { return opt.fault != nil && opt.fault(stage) }
+	if fault(faultDownloaded) {
+		return "", errInstallInterrupted
+	}
+	// Nothing at tmp is run unless it is the download. A process that can rename files in bin/ can put
+	// another file at tmp (the name is random but readable in the directory), also while the download
+	// is still being written; the file is compared with the digest taken while downloading before
+	// every command run from it, and a file that differs is removed without being run.
+	//
+	// Intentional: compare, then run by path, as BinPin.Resolve does (see the comment there). That is
+	// a race the comparisons do not close: a file put at tmp between a comparison and the exec that
+	// follows it is run, as the service user, and a writer that puts the download back before the next
+	// comparison is not noticed. What the comparisons guarantee is narrower: a file that is at tmp
+	// when a comparison runs and is not the download is never run after it, and only the download's
+	// bytes are recorded and renamed to bin/caddy. Keeping other accounts out of bin/ is the job of
+	// the 0700 directory and data_dir.
+	digest := hex.EncodeToString(sum.Sum(nil))
+	intact := func() error {
+		if !downloadIntact(root, tmp, digest) {
+			_ = root.Remove(tmp)
+			return errDownloadChanged
+		}
+		return nil
+	}
+	v, err := verifyCaddy(ctx, filepath.Join(opt.DataDir, tmp), opt.WantModules, func(ran string) error {
+		if ran == "version" && fault(faultVersioned) {
+			return errInstallInterrupted
+		}
+		if err := intact(); err != nil {
+			return err
+		}
+		if ran == "" && fault(faultCompared) {
+			return errInstallInterrupted
+		}
+		return nil
+	})
 	if err != nil {
-		_ = root.Remove(tmp)
+		if !errors.Is(err, errInstallInterrupted) {
+			_ = root.Remove(tmp)
+		}
+		return "", err
+	}
+	if fault(faultVerified) {
+		return "", errInstallInterrupted
+	}
+	// Before the file is read for its build info (SkipIfSame) and before Check runs it.
+	if err := intact(); err != nil {
 		return "", err
 	}
 	if opt.SkipIfSame {
-		if fi, err := root.Lstat(dst); err == nil && fi.Mode().IsRegular() && sameBuild(root, tmp, dst) {
+		// With a record, a file at dst that is not a recorded build is replaced, whatever build info it shows.
+		if fi, err := root.Lstat(dst); err == nil && fi.Mode().IsRegular() && (opt.Pin == nil || opt.Pin.recordedIn(root, dst)) &&
+			sameBuild(root, tmp, dst) {
 			_ = root.Remove(tmp)
 			return "", ErrBuildUnchanged
 		}
@@ -351,7 +426,37 @@ func InstallPluginBuild(ctx context.Context, opt InstallOptions) (string, error)
 			return "", fmt.Errorf("%w (Caddy v%s), keeping the current binary: %w", ErrBuildCheckFailed, v, err)
 		}
 	}
-	if fi, err := root.Lstat(dst); err == nil && fi.Mode().IsRegular() {
+	keepCurrent := false
+	if opt.Pin != nil {
+		// The record first, then the files, under the bin lock: at every moment the file at dst, and the
+		// one at bak when it is recorded, are in the record. A crash after the record is written leaves
+		// the current build in place and still recorded.
+		if fault(faultLocking) {
+			return "", errInstallInterrupted
+		}
+		unlock, err := lockBinDir(ctx, root)
+		if err != nil {
+			_ = root.Remove(tmp)
+			return "", err
+		}
+		defer unlock()
+		if keepCurrent, err = opt.Pin.recordInstall(root, tmp, digest, opt.Owner); err != nil {
+			_ = root.Remove(tmp)
+			return "", err
+		}
+		if fault(faultRecorded) {
+			return "", errInstallInterrupted
+		}
+	} else {
+		// No record to compare under: the last comparison before the file becomes bin/caddy.
+		if err := intact(); err != nil {
+			return "", err
+		}
+		if fi, err := root.Lstat(dst); err == nil && fi.Mode().IsRegular() {
+			keepCurrent = true
+		}
+	}
+	if keepCurrent {
 		// Keep the previous build. A hard link leaves dst in place, so the rename below replaces it
 		// atomically; refuse the swap rather than lose the only known-good binary.
 		_ = root.Remove(bak)
@@ -359,6 +464,9 @@ func InstallPluginBuild(ctx context.Context, opt InstallOptions) (string, error)
 			_ = root.Remove(tmp)
 			return "", fmt.Errorf("edge: keep the previous caddy as %s/%s: %w", opt.DataDir, bak, err)
 		}
+	}
+	if fault(faultLinked) {
+		return "", errInstallInterrupted
 	}
 	if err := root.Rename(tmp, dst); err != nil {
 		_ = root.Remove(tmp)
@@ -463,8 +571,8 @@ func buildFingerprint(bi *debug.BuildInfo) string {
 	return bi.GoVersion + "\n" + mod(&bi.Main) + "\n" + strings.Join(deps, "\n")
 }
 
-// removeStaleDownloads deletes `caddy.new*` files in dir older than staleDownloadAge — what an
-// interrupted install leaves behind.
+// removeStaleDownloads deletes `caddy.new*` and `caddy.sums.tmp.*` files in dir older than
+// staleDownloadAge — what an interrupted install leaves behind.
 func removeStaleDownloads(root *os.Root, dir string) {
 	d, err := root.Open(dir)
 	if err != nil {
@@ -473,7 +581,7 @@ func removeStaleDownloads(root *os.Root, dir string) {
 	entries, _ := d.ReadDir(-1)
 	d.Close()
 	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), "caddy.new") {
+		if !strings.HasPrefix(e.Name(), "caddy.new") && !strings.HasPrefix(e.Name(), "caddy.sums.tmp.") {
 			continue
 		}
 		if fi, err := e.Info(); err == nil && time.Since(fi.ModTime()) > staleDownloadAge {
@@ -535,9 +643,24 @@ func httpsOnlyRedirects(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
+// errDownloadChanged: the file at the download's path is not the bytes that were downloaded.
+var errDownloadChanged = errors.New("edge: the Caddy download changed on disk after it was written; not installing it")
+
+// downloadIntact reports whether the regular file at tmp in root hashes to digest, the SHA-256 taken
+// of the download while it was written.
+func downloadIntact(root *os.Root, tmp, digest string) bool {
+	got, ok := hashInRoot(root, tmp)
+	return ok && got == digest
+}
+
 // verifyCaddy checks a downloaded binary before it can go live: it runs, its version is at least
-// MinCaddyVersion, and it has every wanted module. It returns the version.
-func verifyCaddy(ctx context.Context, bin string, want []string) (Version, error) {
+// MinCaddyVersion, and it has every wanted module. It returns the version. before is called ahead of
+// each of the two commands it runs from bin ("" before `version`, "version" before `list-modules`);
+// its error stops the check with nothing more run.
+func verifyCaddy(ctx context.Context, bin string, want []string, before func(ran string) error) (Version, error) {
+	if err := before(""); err != nil {
+		return Version{}, err
+	}
 	v, err := CaddyVersion(ctx, bin)
 	if err != nil {
 		return Version{}, fmt.Errorf("edge: the downloaded Caddy does not run: %w", err)
@@ -547,6 +670,9 @@ func verifyCaddy(ctx context.Context, bin string, want []string) (Version, error
 	}
 	if v.Major != SupportedCaddyMajor {
 		return v, fmt.Errorf("edge: the downloaded Caddy is %s; this Mooring supports Caddy %d.x — keeping the current binary", v, SupportedCaddyMajor)
+	}
+	if err := before("version"); err != nil {
+		return v, err
 	}
 	mods, err := CaddyModules(ctx, bin)
 	if err != nil {

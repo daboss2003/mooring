@@ -58,7 +58,7 @@ func TestRemediateRestartsOneCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(calls(), " "); got != "restart "+copyB {
+	if got := strings.Join(calls(), " "); got != "restart -- "+copyB {
 		t.Fatalf("argv = %q, want a restart of the one sick copy", got)
 	}
 }
@@ -118,7 +118,7 @@ func TestRemediateRefusesAForeignCopy(t *testing.T) {
 // A scale call names its service, so compose converges only that service (never resetting other
 // scaled services or starting stopped/held ones), and never builds.
 func TestScaleJobIsScopedToTheService(t *testing.T) {
-	j := scaleJob(&monitor.App{Project: "shop", WorkingDir: "/w"}, "/env", "web", 3)
+	j := scaleJob(dockerexec.Job{Project: "shop", Dir: "/w", ConfigFiles: []string{"/c/docker-compose.yml"}, EnvFile: "/env"}, "web", 3)
 	if j.Service != "web" {
 		t.Fatalf("the scale call must name its service, got %q", j.Service)
 	}

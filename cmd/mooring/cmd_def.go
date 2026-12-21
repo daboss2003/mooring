@@ -6,12 +6,15 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/daboss2003/mooring/internal/compose"
 	"github.com/daboss2003/mooring/internal/definition"
+	"github.com/daboss2003/mooring/internal/schemas"
 	"github.com/daboss2003/mooring/internal/yamldiag"
 )
 
@@ -113,7 +116,21 @@ func runValidate(from, runDir string, asJSON bool, stdout, stderr io.Writer) err
 	}
 	// Resolve ${VAR} for an inline compose from a sibling .env, never Mooring's env.
 	env := compose.Env{}
-	if data, derr := os.ReadFile(filepath.Join(filepath.Dir(from), ".env")); derr == nil {
+	envPath := filepath.Join(filepath.Dir(from), ".env")
+	data, derr := readSiblingEnv(envPath)
+	if derr != nil {
+		derr = fmt.Errorf("read %s: %w", envPath, derr)
+		if !asJSON {
+			return &exitError{code: 2, err: derr}
+		}
+		b, jerr := json.Marshal(validateUnreadable{File: envPath, Error: derr.Error()})
+		if jerr != nil {
+			return jerr
+		}
+		fmt.Fprintf(stdout, "%s\n", b)
+		return &exitError{code: 2, err: derr, printed: true}
+	}
+	if data != nil {
 		env = compose.ParseEnvFile(data)
 	}
 	if err := definition.Validate(d, runDir, env, nil); err != nil {
@@ -121,6 +138,44 @@ func runValidate(from, runDir string, asJSON bool, stdout, stderr io.Writer) err
 	}
 	return ok(validateReport{Kind: d.Kind, Slug: d.Metadata.Slug},
 		fmt.Sprintf("OK: %s (kind=%s, compose.source=%s) is valid", d.Metadata.Slug, d.Kind, d.Spec.Compose.Source))
+}
+
+// maxSiblingEnv bounds the .env validate reads next to the definition file: the most Mooring reads of an
+// app's .env.
+const maxSiblingEnv = 1 << 20
+
+// readSiblingEnv reads the .env at path, the one next to the definition file: nil and no error when there
+// is none. It must be a regular file (through a link is fine: it is the operator's own file) of at most
+// maxSiblingEnv bytes. Anything else is an error: a FIFO would hold validate until something writes to
+// it, and a device such as /dev/zero never ends. The open doesn't block, and the file opened must be the
+// regular file checked.
+func readSiblingEnv(path string) ([]byte, error) {
+	fi, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if got, err := f.Stat(); err != nil || !got.Mode().IsRegular() || !os.SameFile(fi, got) {
+		return nil, errors.New("not a regular file (it changed while it was opened)")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxSiblingEnv+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxSiblingEnv {
+		return nil, fmt.Errorf("larger than %d MiB, the most Mooring reads of an app's .env", maxSiblingEnv>>20)
+	}
+	return b, nil
 }
 
 // relPath rejects an absolute or parent-traversing path (a CLI fail-fast guard so a
@@ -131,6 +186,12 @@ func relPath(flag, p string) error {
 		return fmt.Errorf("%s must be a repo-relative path, not absolute or traversing (got %q)", flag, p)
 	}
 	return nil
+}
+
+// schemaModeline is the comment that tells the YAML language server (VS Code and other editors)
+// which published schema describes the file.
+func schemaModeline(name string) string {
+	return "# yaml-language-server: $schema=" + schemas.BaseURL + schemas.File(name)
 }
 
 // cmdInit scaffolds a generated mooring.yaml skeleton (Mooring owns the compose —
@@ -173,10 +234,15 @@ func cmdInit(args []string) error {
 	if _, err := definition.ParseStored(canon); err != nil {
 		return fmt.Errorf("scaffold invalid: %w", err)
 	}
+	// The file starts with the editor's schema line (a YAML comment: the parser reads past it).
+	file := append([]byte(schemaModeline(schemas.NameMooring)+"\n"), canon...)
+	if _, err := definition.ParseStored(file); err != nil {
+		return fmt.Errorf("scaffold invalid: %w", err)
+	}
 	if _, err := os.Stat(*out); err == nil {
 		return fmt.Errorf("%s already exists (refusing to overwrite)", *out)
 	}
-	if err := os.WriteFile(*out, canon, 0o644); err != nil {
+	if err := os.WriteFile(*out, file, 0o644); err != nil {
 		return err
 	}
 	fmt.Printf("wrote %s — edit spec.compose.services (each service's image:/build:, env, ports), spec.secrets, and spec.edge.routes, then `mooring validate`\n", *out)

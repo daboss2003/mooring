@@ -22,22 +22,28 @@ Host setup (Linux; the runtime service is unprivileged, so these are admin-run):
   setup            Print a fix plan for the above; --yes applies it (root, apt).
 
 Host config file (/etc/mooring/config.yaml):
+  config init      Write a first config.yaml by asking a few questions (root, on a
+                   terminal); refuses when the file exists.
   config check     Check config.yaml as serve does at start; exit 0 valid, 78 refused
                    (--quiet prints nothing, --errors-only prints only what is
                    wrong, --json prints the problems as JSON).
   config edit      Edit config.yaml in your editor and install it only when it is
                    valid (root, on a terminal); the previous file is kept.
+  config schema    Print the JSON Schema of config.yaml, mooring.yaml or the Host
+                   file (config schema [config|mooring|host]).
 
 Definition file (mooring.yaml — same validation as the dashboard):
   validate         Parse + validate a mooring.yaml through the §5.6/§6.2 chokepoints
                    (read-only, no DB — safe in CI).
-  init             Scaffold a mooring.yaml from an existing compose (--from-compose).
+  init             Scaffold a mooring.yaml (--slug NAME [--image I] [--port N] [--out F]).
   secret import    Import a .env into an app's encrypted store (§7.9: classify,
                    literal-secret hard stop, by-reference; values from the file).
 
 Disaster recovery:
   restore          Restore Mooring's database from an encrypted backup archive
                    (.mbk). Run with the service stopped; needs the same master key.
+  restore-volume   Restore one app volume from its encrypted backup (--backup ID
+                   --force). Stop the app's containers first; needs the same key.
 
 Security logs (the encrypted S3 archive):
   security-logs    fetch, decrypt and verify archived security-log segments.

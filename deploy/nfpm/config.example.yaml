@@ -1,4 +1,6 @@
-# Mooring configuration. Copy to /etc/mooring/config.yaml (owned root:mooring,
+# yaml-language-server: $schema=https://daboss2003.github.io/mooring/schema/config.schema.json
+# Mooring configuration. `sudo mooring config init` writes /etc/mooring/config.yaml by
+# asking a few questions. To write it by hand, copy this file there (owned root:mooring,
 # mode 0640) and fill in the generated values. See `docs/installation.md`.
 #
 #   mooring gen-key        -> encryption_key
@@ -23,6 +25,7 @@ edge:
   mode: "managed"                     # Mooring runs the web server + HTTPS for you
   acme_email: "you@example.com"
   acme_ca: "https://acme-v02.api.letsencrypt.org/directory"   # required in managed mode
+  # base_domain: "apps.example.com"   # the domain app subdomains are created under
   # Optional: own a managed L4 (TCP/UDP) load balancer for non-HTTP stream services
   # (DNS 53, DoT 853, MQTTS 8883) so they can run as an auto-scaled internal replica
   # pool. Requires nginx and its stream module on the host (sudo mooring setup --l4 --yes).
@@ -42,6 +45,7 @@ data_dir: "/var/lib/mooring"
 #   version_check_enabled: false      # stop checking GitHub for Mooring updates + advisories
 #   image_scan_enabled: false         # stop the Trivy scan of your apps' images (it's a bit heavy)
 #   host_scan_enabled: false          # stop the Trivy scan of this server's packages and binaries
+#   build_concurrency: serial         # a deploy builds its services one at a time (auto: with 1-2 CPUs)
 
 # Security logs collect app output, the edge's access log, Mooring's audit events and the
 # host's sshd/sudo/su/Fail2Ban logs, with secrets and personal data removed. ON by default:

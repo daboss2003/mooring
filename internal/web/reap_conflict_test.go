@@ -1,10 +1,50 @@
 package web
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/daboss2003/mooring/internal/docker"
+	"github.com/daboss2003/mooring/internal/dockerexec"
 )
+
+// A start-guard refusal of the retry after a reap is not "nothing of this up ran": the first up ran and may have
+// created or started containers, so the error carries no *StartRefusal (same text). A refusal of the first up
+// comes back as it is.
+func TestConflictReapRetryRefusalIsNotARefusalOfTheUp(t *testing.T) {
+	ctx := context.Background()
+	g := newGuardEnv(t, "", &fakeCtr{ID: otherID, Name: "shop-web-1", Project: "shop", Service: "web", State: "exited"})
+	g.e.srv.runner = dockerexec.NewRunner(dockerexec.NewSemaphore(), true, "")
+	declared := map[string]bool{"web": true}
+	refusal := &StartRefusal{Msg: "not started: refused for the test"}
+	var removed []string
+	remove := func(_ context.Context, ids []string, _ func(string)) error {
+		removed = append(removed, ids...)
+		return nil
+	}
+	var r *StartRefusal
+
+	err := g.e.srv.runUpWithConflictReap(ctx, "shop", declared, func(context.Context, func(string)) error { return refusal }, remove, nil)
+	if !errors.As(err, &r) || r != refusal {
+		t.Fatalf("a refusal of the first up must come back as it is, got %T %v", err, err)
+	}
+
+	calls := 0
+	err = g.e.srv.runUpWithConflictReap(ctx, "shop", declared, func(_ context.Context, ol func(string)) error {
+		if calls++; calls == 1 {
+			ol(`Error response from daemon: Conflict. The container name "/shop-web-1" is already in use by container "` + otherID + `".`)
+			return errors.New("exit status 1")
+		}
+		return refusal
+	}, remove, nil)
+	if calls != 2 || len(removed) != 1 || removed[0] != otherID {
+		t.Fatalf("want the holder reaped and the up retried: calls %d, removed %q", calls, removed)
+	}
+	if err == nil || errors.As(err, &r) || err.Error() != refusal.Msg {
+		t.Fatalf("the retry's refusal must keep its text and carry no *StartRefusal, got %T %v", err, err)
+	}
+}
 
 func ctr(id, project, service, name, state string) docker.Container {
 	return docker.Container{

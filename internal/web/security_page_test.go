@@ -457,6 +457,46 @@ func TestSecurityStatusPartialEscapes(t *testing.T) {
 	}
 }
 
+// A failing archive shows the sentence and hint it was given, under a label that doesn't claim an
+// upload was tried (the bucket's start-up check sets it too).
+func TestSecurityStatusShowsTheArchiveProblem(t *testing.T) {
+	f := &fakeSecurityLogs{status: siem.Status{
+		Enabled: true, ArchiveOn: true,
+		ArchiveErr: "bucket logs-one doesn't exist. What to do: create the bucket, or fix the name in config.yaml.",
+	}}
+	e := securityEnv(t, f)
+	_, body := e.get(t, "/security/status", e.loginAs(t, "operator"))
+	want := `<div class="error" role="alert">The S3 archive is failing: bucket logs-one doesn&#39;t exist. What to do: create the bucket, or fix the name in config.yaml.</div>`
+	if !strings.Contains(body, want) {
+		t.Errorf("status partial lacks %q:\n%s", want, body)
+	}
+	if !strings.Contains(body, `class="stat-card is-down"`) {
+		t.Error("the archive card isn't marked down")
+	}
+	// The card's value says the state: not "On" drawn as an error.
+	const failing, on = `<div class="stat-value sec-stat-value">Failing</div>`, `<div class="stat-value sec-stat-value">On</div>`
+	if !strings.Contains(body, failing) || strings.Contains(body, on) {
+		t.Errorf("a failing archive's card should read Failing, not On:\n%s", body)
+	}
+	_, page := e.get(t, "/security", e.loginAs(t, "operator"))
+	if !strings.Contains(page, "Collection problem: the S3 archive is failing.") {
+		t.Error("the page's problem banner doesn't name the failing archive")
+	}
+	f.status.ArchiveErr = ""
+	_, body = e.get(t, "/security/status", e.loginAs(t, "operator"))
+	if strings.Contains(body, "The S3 archive is failing") || strings.Contains(body, `class="stat-card is-down"`) {
+		t.Error("a working archive is shown as failing")
+	}
+	if !strings.Contains(body, on) || strings.Contains(body, failing) {
+		t.Error("a working archive's card should read On")
+	}
+	f.status.ArchiveOn = false
+	_, body = e.get(t, "/security/status", e.loginAs(t, "operator"))
+	if !strings.Contains(body, `<div class="stat-value sec-stat-value">Off</div>`) {
+		t.Error("an archive that is not configured should read Off")
+	}
+}
+
 func TestSecurityQueryErrorInline(t *testing.T) {
 	f := &fakeSecurityLogs{}
 	e := securityEnv(t, f)
@@ -633,7 +673,8 @@ func TestSecuritySearchHashesTypedPersonalData(t *testing.T) {
 }
 
 func TestSecurityOlderLink(t *testing.T) {
-	before := time.Date(2026, 11, 23, 9, 14, 7, 123456789, time.UTC)
+	// Inside the 7-day range the test searches, whenever it runs; the nanoseconds check the link keeps them.
+	before := time.Now().UTC().Add(-time.Hour).Truncate(time.Second).Add(123456789 * time.Nanosecond)
 	f := &fakeSecurityLogs{result: store.Result{
 		Events: []siem.Event{{V: 1, TS: before, Src: siem.SrcEdge, Lvl: siem.LvlInfo, Kind: siem.KindHTTPRequest}},
 		More:   true, Before: before, Scanned: 200,

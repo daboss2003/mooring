@@ -14,6 +14,35 @@
     · <a href="/apps/{{pathEscape .App.Project}}/setup">setup</a></p>
   {{end}}
 
+  {{with .AppRules}}
+  {{if .NoComposeFile}}
+  <div class="error" role="alert" id="app-rules">
+    <p><strong>This app can't be started or restarted: {{.Reason}}.</strong></p>
+    {{if .DotEnv}}
+    <p>Its containers keep running. Stop works. Start, restart, scaling, self-healing restarts, recreates and restores, scheduled tasks, certificate renewals and redeploys are refused until the app's <code>.env</code> is fixed: change it as the reason says, or add the app's variables on its <a href="/apps/{{pathEscape $.App.Project}}/env">Environment page</a>. The next start or deploy checks it again.{{if .CheckedAt}} Checked {{template "ts" .CheckedAt}}.{{end}}</p>
+    {{else if .EnvStore}}
+    <p>Its containers keep running. Stop works. Start, restart, scaling, self-healing restarts, recreates and restores, scheduled tasks, certificate renewals and redeploys are refused until Mooring can read the app's stored environment: {{if .StoreTooLarge}}roll it back to an earlier, smaller version on its <a href="/apps/{{pathEscape $.App.Project}}/env">Environment page</a>{{else}}roll it back to an earlier version on its <a href="/apps/{{pathEscape $.App.Project}}/env">Environment page</a>, or check the database and the master key (<code>encryption_key</code>); the reason is in Mooring's log{{end}}. The next start or deploy checks it again.{{if .CheckedAt}} Checked {{template "ts" .CheckedAt}}.{{end}}</p>
+    {{else if .EnvFile}}
+    <p>Its containers keep running. Stop works. Start, restart, scaling, self-healing restarts, recreates and restores, scheduled tasks, certificate renewals and redeploys are refused until the app's env file can be written: fix what the reason names, in the app's <code>.env</code> or in its variables on its <a href="/apps/{{pathEscape $.App.Project}}/env">Environment page</a>. The next start or deploy checks it again.{{if .CheckedAt}} Checked {{template "ts" .CheckedAt}}.{{end}}</p>
+    {{else}}
+    <p>Its containers keep running. Stop works. Start, restart, scaling, self-healing restarts, recreates and restores, scheduled tasks, certificate renewals and redeploys are refused until the app is deployed again: a deploy writes its compose file.{{if .KeyChange}} If the master key (<code>encryption_key</code>) was changed, see <a href="https://github.com/daboss2003/mooring/blob/main/docs/backup-and-recovery.md#the-master-key-and-key-rotation">docs/backup-and-recovery.md</a>.{{end}}{{if .CheckedAt}} Checked {{template "ts" .CheckedAt}}.{{end}}</p>
+    {{end}}
+  </div>
+  {{else if .Blocked}}
+  <div class="error" role="alert" id="app-rules">
+    <p><strong>This app can't be started or restarted.</strong> {{if .Provisioned}}Its stored spec (from before mooring.yaml){{else}}Its deployed {{.File}}{{end}} breaks {{if gt (len .Problems) 1}}rules{{else}}a rule{{end}} this version of Mooring enforces:</p>
+    <ul>{{range .Problems}}<li class="sec-what">{{.Rule}}{{if .Where}} <span class="mono">({{.Where}})</span>{{end}}</li>{{end}}</ul>
+    <p>Its containers keep running. Stop works. Start, restart, scaling, self-healing restarts, recreates and restores, scheduled tasks, certificate renewals and redeploys are refused until {{if .Provisioned}}the app is deployed from a mooring.yaml that passes{{else}}you fix {{.File}}, push the change and deploy the app{{end}}.{{if .CheckedAt}} Checked {{template "ts" .CheckedAt}}.{{end}}</p>
+  </div>
+  {{else}}
+  <div class="notice notice-warn" role="status" id="app-rules">
+    <p><strong>This version of the app can't be deployed again.</strong> {{if .Provisioned}}Its stored spec (from before mooring.yaml){{else}}Its deployed {{.File}}{{if .Commit}} (commit <code>{{.Commit}}</code>){{end}}{{end}} breaks {{if gt (len .Problems) 1}}rules{{else}}a rule{{end}} this version of Mooring enforces:</p>
+    <ul>{{range .Problems}}<li class="sec-what">{{.Rule}}{{if .Where}} <span class="mono">({{.Where}})</span>{{end}}</li>{{end}}</ul>
+    <p>The app keeps running: start, stop, restart, redeploy, scaling, self-healing, scheduled tasks and certificate renewals work. {{if .Provisioned}}A deploy of the stored spec is refused. Deploying the app from a mooring.yaml that passes clears this.{{else}}A deploy of this commit, or a rollback to it, is refused{{if .SetupCaptures}}, and a setup run fails when it captures the file a <code>setup.produces</code> entry names{{end}}. Deploying a commit that fixes {{.File}} clears this.{{end}}{{if .CheckedAt}} Checked {{template "ts" .CheckedAt}}.{{end}}</p>
+  </div>
+  {{end}}
+  {{end}}
+
   {{if .Protected}}
   <section class="panel">
     <h2>Managed by Mooring</h2>

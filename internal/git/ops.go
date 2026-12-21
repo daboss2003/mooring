@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/daboss2003/mooring/internal/safefs"
 )
 
 // Creds carries fetch credentials. They are written to a 0700 PrivateTmp dir and
@@ -263,8 +265,9 @@ var archiveLimit int64 = 1 << 30
 
 // ArchiveTo extracts the commit's tree into destDir by streaming `git archive` through an in-process tar
 // reader that REJECTS symlinks/hardlinks/devices and confines every path under destDir (no worktree, no
-// smudge, no hooks). An entry whose slash-separated path relative to destDir satisfies skip is not written.
-// A commit whose archive is larger than archiveLimit fails with an error naming the limit.
+// smudge, no hooks). A link already in destDir (a container made it) is never followed: the checkout fails
+// with a *safefs.Error naming it. An entry whose slash-separated path relative to destDir satisfies skip is
+// not written. A commit whose archive is larger than archiveLimit fails with an error naming the limit.
 func (r *Repo) ArchiveTo(ctx context.Context, sha, destDir string, skip func(rel string) bool) error {
 	if !isFullSha(sha) {
 		return errors.New("git: archive requires a full commit sha")
@@ -296,14 +299,18 @@ func (r *Repo) ArchiveTo(ctx context.Context, sha, destDir string, skip func(rel
 	switch {
 	case in.tooLarge:
 		return fmt.Errorf("git: the commit's files are larger than %s, the checkout limit", sizeString(archiveLimit))
-	case werr != nil && (xerr == nil || cmd.ProcessState.Exited()):
-		// git failed on its own (a missing object, say): that, not the cut-off stream, is the cause.
+	case werr != nil && (xerr == nil || (cmd.ProcessState.Exited() && !cmd.ProcessState.Success())):
+		// git failed on its own (a missing object, say): that, not the cut-off stream, is the cause. A
+		// git that had already exited 0 when the cancel above came reports the cancel, not a failure.
 		return classifyErr(errb.b.Bytes(), werr)
 	}
 	return xerr
 }
 
 // extractTar writes the regular files and directories of a tar stream under dest (see ArchiveTo).
+// Containers can make links inside the directories they mount from dest, so every write goes through
+// safefs: a link anywhere on an entry's path fails the checkout (naming the path) instead of being
+// followed, and a file is replaced by a new one, never opened and rewritten in place.
 func extractTar(r io.Reader, dest string, skip func(rel string) bool) error {
 	tr := tar.NewReader(r)
 	for {
@@ -320,33 +327,24 @@ func extractTar(r io.Reader, dest string, skip func(rel string) bool) error {
 		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeDir {
 			return fmt.Errorf("git: archive entry %q is not a regular file/dir (symlinks rejected)", h.Name)
 		}
-		target := filepath.Join(dest, filepath.Clean("/"+h.Name))
-		if target != dest && !strings.HasPrefix(target, dest+string(filepath.Separator)) {
-			return fmt.Errorf("git: archive entry %q escapes the checkout dir", h.Name)
+		// Cleaning against "/" keeps every entry inside dest (git never emits "..").
+		rel := strings.TrimPrefix(path.Clean("/"+h.Name), "/")
+		if rel == "" && h.Typeflag == tar.TypeReg {
+			return fmt.Errorf("git: archive entry %q names no file", h.Name)
 		}
-		if skip != nil && skip(strings.TrimPrefix(path.Clean("/"+h.Name), "/")) {
+		if rel == "" || (skip != nil && skip(rel)) {
 			continue
 		}
 		if h.Typeflag == tar.TypeDir {
-			if err := os.MkdirAll(target, 0o750); err != nil {
+			if err := safefs.MkdirAll(dest, rel, 0o750); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
-			return err
-		}
+		// Each file is written whole; the archive as a whole is bounded by limitedArchive. No fsync: a
+		// checkout writes thousands of files and a lost one is rewritten by the next deploy.
 		mode := os.FileMode(h.Mode).Perm() & 0o755
-		f, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|oNoFollow, mode)
-		if err != nil {
-			return err
-		}
-		// Each file is written whole; the archive as a whole is bounded by limitedArchive.
-		_, err = io.Copy(f, tr)
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
+		if err := safefs.WriteFrom(dest, rel, tr, safefs.WriteOptions{Perm: mode, DirPerm: 0o750, NoSync: true}); err != nil {
 			return err
 		}
 	}

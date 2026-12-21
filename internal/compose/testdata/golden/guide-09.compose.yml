@@ -1,0 +1,12 @@
+name: shop
+services:
+    cleanup:
+        image: ghcr.io/example/shop-web:1.4.0
+        command:
+            - python
+            - manage.py
+            - cleanup
+        profiles:
+            - mooring-scheduled
+    web:
+        image: ghcr.io/example/shop-web:1.4.0

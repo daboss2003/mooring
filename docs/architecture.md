@@ -1,341 +1,331 @@
 # Architecture
 
-> **You don't need this page to use Mooring** — [Install it](./installation.md) and [Deploy your first app](./first-steps.md) cover everything for day-to-day use. This is an optional deep-dive for people who want to understand how it works under the hood, or who are evaluating it for security.
+This page describes how a running Mooring install is put together: the processes, the paths on the server, how a deploy runs, the background loops and the code layout. It is not needed to use Mooring.
 
-How Mooring is put together: the processes that make up a running install, where each one sits on the host, how data is split between them, and the small number of choke points every privileged action is forced through.
+Every protection and its mechanism is on [Security and threat model](./security.md). This page links there instead of repeating it.
 
-Mooring is a **single static Go binary** plus a small supporting cast of OS processes it supervises. It is a generic tool an operator points at a Docker host — not tied to any project. The overriding design constraint is stated plainly in the build plan: hosting Mooring *must never become the thing that gets the server hacked*. Almost every structural decision below is subordinate to that requirement.
+## Runtime shape
 
----
+Mooring is one static Go binary, `mooring`. The service is `mooring serve`, run by the systemd unit `mooring.service` as user `mooring`. It is not a container.
 
-## 1. The components
+### Processes
 
-A running install is not one process — it is a small set of cooperating processes, each with a deliberately narrow job and a deliberately narrow blast radius.
-
-| Component | What it is | Runs as | Why it is separate |
-|---|---|---|---|
-| **Mooring core** | The `html/template` + htmx admin UI, the poller, the reconciler, the API. One static Go binary (~12–18 MB, ~10–15 MB idle RSS). | Dedicated low-priv user, member of the `docker` group, its own `systemd` unit. | It is the control plane. It holds the operator session and (in memory) the master key. Everything else is kept *out* of this address space. |
-| **Caddy edge** (child) | A stock, unmodified Caddy binary that owns `:80`/`:443`, runs ACME/Let's Encrypt, terminates TLS, and reverse-proxies each vhost. | A **separate child process** supervised by the core. **Today co-resident** in the core's unit (same low-priv user + cgroup + `MemoryMax`); `CAP_NET_BIND_SERVICE` is granted to the **unit** (so the core holds it too). A dedicated edge user/slice + child-only cap is **planned, not yet implemented**. | The public-facing HTTP/TLS/ACME/x509 stack parses hostile traffic, so it runs as a separate process from the request handlers; full user/cgroup isolation is the next hardening step. |
-| **docker-socket-proxy** | A read-only proxy in front of the real Docker socket, with a deny-by-default verb allowlist (`CONTAINERS`/`INFO`/`VERSION` only). | Loopback-only, internal-only network, `read_only`, `cap_drop: ALL`. | The raw `docker.sock` is root-equivalent. It is mounted **only** into this proxy — **never** into Mooring. The core reads container state *through* this proxy. |
-| **SQLite** | The embedded application database (`modernc.org/sqlite`, pure-Go, CGO-free). | A file owned by the Mooring user, opened with `umask 0077`. | Holds app state and **ciphertext only** — never the key that decrypts it (see §3). |
-| **cert-sync helper** | A small helper that copies the edge's leaf cert + key to a per-consumer `0600` path, watches mtime, and signals the consumer. | Invoked by the core with **static argv only**. | Lets a non-HTTP service (e.g. an MQTT-over-TLS broker) reuse an ACME cert **without** broadening permissions on the proxy's key directory. |
-| **The CLI** (`mooring`) | The same binary, invoked over SSH for key management, config validation (`validate`), `secret import`, and DB `restore`. | The operator's SSH session. | SSH is the highest trust tier. `validate` runs the *same* reconciler the dashboard does, read-only — never a bypass (see §7). Deploys themselves happen in the dashboard. |
-
-The build plan's stack decisions behind this:
-
-- **Go**, `CGO_ENABLED=0 -trimpath -ldflags="-s -w"` → one static binary. Node was a non-starter (~80–150 MB RSS); Rust's win is irrelevant next to the monitored workloads.
-- **`go:embed`** ships templates, CSS, JS, and SQL migrations *inside* the binary. No `node_modules`, no asset pipeline, no build step at deploy time.
-- **Server-rendered `html/template` + htmx + Alpine** (~30 KB JS, embedded). No SPA. The strict CSP needs no `unsafe-inline`. All operator-facing rendering uses `html/template`; `text/template` and `template.HTML` on externally-influenced content are *banned* and enforced by a custom lint rule.
-- **Docker access is hybrid:** **reads** go through the read-only socket-proxy via the Docker Go SDK; **writes** shell out to `docker compose` with **static argv only** — never a shell, never string interpolation, always `--` terminators. Mooring **brings the read-only proxy up itself at boot** (from an embedded, locked-down compose) so the operator never runs a Docker command; set `docker.external_proxy: true` to run your own instead.
-
-> **Why split the binary at all?** The "single binary" promise survives because the edge is a *swappable* stock file, not embedded code. Patch Caddy by replacing one static file and doing a graceful reload — no Mooring rebuild. Mooring stays ~12–18 MB. This is the rare case where adding a process *reduces* total risk: the blast radius of the most-attacked code (TLS termination) is moved out of the address space that holds the crown jewels.
-
----
-
-## 2. Runtime placement
-
-The placement of these processes on the host *is* a security control. Two rules dominate.
-
-### Mooring is its own systemd unit — never a container in a managed project
-
-Mooring does **not** run as a Compose container. It runs as its own `systemd` unit. The consequence is structural and load-bearing:
-
-- It can never appear in a managed project's container list, so its own controls can **never target itself**.
-- A stack `down` can **never** take Mooring down — because Mooring isn't in any stack.
-
-It runs **non-root** under a dedicated low-privilege user that is a member of the `docker` group and, when the host has one, the `adm` group (read-only access to the host's auth and Fail2Ban logs for [security logs](./security-logs.md)). The unit is hardened: `MemoryMax`, `OOMScoreAdjust=-100`, `ProtectSystem=strict`, `NoNewPrivileges`, `PrivateTmp`, and the full sandbox set (`RestrictAddressFamilies`, `RestrictNamespaces`, `MemoryDenyWriteExecute`, `SystemCallFilter=@system-service`, empty `CapabilityBoundingSet`, tight `ReadWritePaths`, and — critically — **network egress allow-listing** via `IPAddressDeny=any` + a narrow `IPAddressAllow`). The egress allowlist is the single highest-leverage control against unknown attacks: even a perfect SSRF or RCE in the core cannot reach cloud metadata or call home, because those destinations are physically unreachable from the cgroup.
-
-### The admin UI binds loopback only
-
-Mooring's admin UI binds `127.0.0.1:9000` and **never** binds a public port itself. In the default (`managed`) mode, it is the *child edge* that owns `:80`/`:443` and reverse-proxies the admin vhost back to `127.0.0.1:9000` (behind an injected IP-allowlist matcher).
-
-### The edge is a supervised child process
-
-The child Caddy is a separate process supervised by the core. **Today it is co-resident** in the core's systemd unit — same low-priv user, same cgroup, sharing the unit's `MemoryMax` (1 GB, sized to cover Mooring and its security-log pipeline + Caddy + nginx + forked compose; `GOMEMLIMIT=600MiB` for the Go process). One consequence holds now, one is planned:
-
-1. **Crash isolation (now)** — Mooring supervises the child with backoff. If the child dies, the admin UI stays up to show *why*. If Mooring dies, the child keeps serving.
-2. **OOM isolation (planned)** — a dedicated edge slice with its own `MemoryMax`, so a public-plane traffic spike can't pressure the control-plane cgroup, is a planned hardening; today they share one cap.
-
-`CAP_NET_BIND_SERVICE` is granted by the **base unit, by default** (the only allowed capability, ambient so the co-resident Caddy/nginx children inherit it) — so a managed edge binds privileged ports non-root out of the box. It is unused in `external` mode. Granting it to the child **alone** — not the core — is the planned per-process split; today it is on the unit.
-
-### Two OOM mechanisms (do not conflate them)
-
-This trips people up, so the plan calls it out explicitly:
-
-- **`MemoryMax`** kills *inside* the cgroup — including any forked `docker` / `docker compose` children. This is the real enforcement.
-- **`OOMScoreAdjust`** only biases the *global* OOM killer. It is a hint, not a guarantee.
-
-A **global semaphore caps concurrent `docker` children at 1** across the poller, the stats sampler, deploys, log streams, and the setup sandbox. See §4.
-
----
-
-## 3. Data residency: what lives where
-
-Mooring deliberately splits its state across three locations with three different owners and three different threat profiles. The split *is* the "two independent secret stores" property of the security model.
-
-```
-┌──────────────────────────────────────────────────────────────────────────────┐
-│  /etc/mooring/config.yaml          0600 root:root   — SSH-edited ONLY         │
-│  ───────────────────────────────────────────────────────────────────────────  │
-│    encryption_key (master key)   ip_allowlist   bind address                   │
-│    edge.mode / edge.acme_email / edge.acme_ca   argon2id admin hash            │
-│    scaling.* / selfheal.* / supervisor.* tuning (caps, gates, reservations)    │
-│                                                                                 │
-│    No web route reads or writes ANY of this. SIGHUP hot-reloads allowlist+auth.│
-└──────────────────────────────────────────────────────────────────────────────┘
-        │  master key held in-memory by the core; never written back, never logged
-        ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│  SQLite (umask 0077)                — app state + CIPHERTEXT only               │
-│  ───────────────────────────────────────────────────────────────────────────  │
-│    apps  app_routes  edge_config_versions  definition_versions  deploys        │
-│    env_blobs(*_enc)  captured_secrets(*_enc)  alert_channels(*_enc)            │
-│    ops_snapshot  host_metrics  container_metrics  sessions  events (audit)      │
-│    (definition_versions = the history of the deployed mooring.yaml — a read    │
-│     record of what was last applied, NOT an editable copy)                      │
-│                                                                                 │
-│    *_enc columns are AES-256-GCM under the master key. Losing the key bricks    │
-│    all ciphertext — back up config and DB SEPARATELY, offsite. Logs are file    │
-│    pointers, never stored in SQLite.                                            │
-└──────────────────────────────────────────────────────────────────────────────┘
-        │
-        ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│  /var/lib/mooring/apps/<slug>/     — per-app working tree (Mooring-owned)     │
-│  ───────────────────────────────────────────────────────────────────────────  │
-│    run_dir/        the GENERATED compose + Dockerfile(s), the 0600 --env-file,  │
-│                    rendered config/secret files, synced certs, bind mounts —    │
-│                    all confined HERE (canonicalize-then-Rel). Regenerated from  │
-│                    the repo's mooring.yaml on every deploy.                     │
-│                                                                                 │
-│  The mooring.yaml ITSELF lives in your Git repo (the source of truth), never   │
-│  here. /var/lib/mooring/git/<slug>.git is the bare object store of fetched     │
-│  commits; the last-deployed YAML is recorded for history/rollback in the SQLite │
-│  definition_versions table — a read record, not an editable file.               │
-└──────────────────────────────────────────────────────────────────────────────┘
-```
-
-The split matters because of the **crown-jewels ranking** in the threat model. The master key (A1) is total compromise; it lives *only* in the root-owned config file that the web plane cannot touch. SQLite holds A4 — the encrypted store — but only as ciphertext. An attacker who exfiltrates the database without the key gets nothing usable. Edge/ACME private keys (A5) live in a *fourth* place entirely: the proxy's own data dir, owned by the proxy user, `0600`, kept out of the core's mount namespace by `ProtectSystem=strict` so a `file_server` directive can never browse them.
-
-The `config.yaml` also holds all the **safety tuning** — the scaling caps, self-healing gates, and host-capacity reservations. This is intentional: those knobs decide whether the box can OOM itself, so they belong in the SSH-only file, never behind a web form.
-
-### The 3-tier config split
-
-Configuration is split across **three tiers** by *security boundary*, not by tidiness:
-
-| Tier | Where | Holds | Source |
-|---|---|---|---|
-| **1 — security / identity** | `/etc/mooring/config.yaml` (`0600 root`) | master key, IP allowlist, bind, `edge.mode`, `acme_email`, the safety tuning | **SSH / root only** |
-| **2 — server-wide ops** | the `kind: Host` `mooring.yaml` (the host definition) | the app registry, global defaults, server-wide alerting, cross-app ordering | the host definition file |
-| **3 — one app** | the app's `mooring.yaml`, in its Git repo | that app's managed surface (services, edge routes, config files, ops) | the repo file |
-
-Tiers 2 and 3 are *structurally incapable of expressing a Tier-1 field* — a
-`master key`/`allowlist`/`bind`/`edge.mode` key anywhere in a host or app spec is an
-`additionalProperties:false` hard reject. So even though they describe what gets deployed, they can
-never reach the root of trust. See [host-file.md](./host-file.md) for the full host definition.
-
-> **The honest trade-off.** This split means there is no web password reset and no web key rotation. If you lose `config.yaml`, every ciphertext column is permanently unreadable — there is no recovery path by design, because a recovery path would be an attack path. Back up the config (the key) and the database **separately and offsite**, and use `mooring verify-key` to catch a key/DB mismatch *before* the next write corrupts data.
-
----
-
-## 4. The read plane and the write plane
-
-Every Mooring capability falls into one of two planes, and the boundary between them is a **safety gate, not a performance one**.
-
-### Read plane (always on, safe on a small VPS)
-
-The read plane is everything that *observes*: container status via the socket-proxy, one-shot CPU/mem stats, host RAM/disk/CPU sampling, log streaming, App Ops Interface polling, git **fetch**, the alert evaluator, the self-healing *watcher* (detection only), and the scaling *controller* (decision only). None of it can write to Docker. All of it runs comfortably below 1 GB of RAM.
-
-### Write plane (gated on ~1 GB of RAM + swap)
-
-The write plane is everything that *changes the host*: `docker compose up/pull/build`, redeploy, on-box image builds, managed config-file materialization, and the setup-script sandbox. **These are gated on a host with roughly 1 GB of addressable memory — RAM plus swap.**
-
-This is a safety gate because of how a small box fails. A `docker compose pull` or a sandbox run that OOMs a tiny host can cascade the *whole* host into a crash-loop — and the proxy/edge dies first, taking the dashboard offline exactly when you need it. On a box below the floor, write-plane operations are disabled **but the edge still serves** its minimum-safe base.
-
-**Swap counts, and the floor is decimal-GB.** The floor is ~900 MiB checked against **RAM + swap**, not a strict 1 GiB against RAM alone — because a VPS sold as "1 GB" reports a little under 1 GiB and would otherwise be locked out. So a 1 GB VPS (with or without swap) can deploy; a 1 GB **+ swap** box has comfortable headroom even for on-box builds (which lean on swap). A genuinely tiny box (≤ 512 MB, no swap) stays gated — but an operator who accepts the risk can lower the floor with `docker.write_plane_min_mb`. Note that on-box image builds still want real headroom regardless; pull-image deploys and lifecycle actions are cheap.
-
-### Three controls keep any plane from OOM-killing the control plane
-
-1. **The §0 resource gate** — the write plane only arms on ≥ 1 GB. Builds default off even then.
-2. **The global one-docker-child semaphore** — at most **one** `docker` child runs at a time, across the poller, stats, deploys, log streams, *and* the sandbox. Remediation and scale-up use a **non-blocking** `TryAcquire`: if the semaphore is held, the action **defers and re-checks next tick** — it is never queued, because queuing docker children *is* the OOM vector.
-3. **Per-process memory caps in distinct cgroups/slices**, plus `GOMEMLIMIT` set under the systemd cap, swap-disabled sandboxes, and one-service-at-a-time deploys.
-
-The self-healing supervisor and the auto-scaler **both** pass the §0 gate, the semaphore, *and* a memory-headroom floor before acting — and the host-capacity guard collapses to a single replica on a near-OOM box. Neither can manufacture an OOM. Worst case, they decline to act and page you.
-
-### The resource gate at a glance
-
-| Capability | Min host | Default |
+| Process | Started by | Role |
 |---|---|---|
-| Security spine + read-only health/monitoring | small VPS ok | **on** |
-| Managed edge (owns `:80`/`:443` + ACME) — **core** | any (child of the core unit) | **on** |
-| Write plane (deploy/redeploy), on-box build | ≥ 1 GB | build **off** |
-| Git auto-fetch (pull new commits) | small VPS ok (read plane) | **on** for repo apps |
-| Git deploy/build (manual promote) | ≥ 1 GB (write plane) | **manual** |
-| Self-healing supervisor (restart/recreate) | small VPS ok (watcher) | **on** (redeploy rung ≥ 1 GB) |
-| Auto-scaling (replica count) | guard funds ≥ 2 replicas | **off**, opt-in |
-| Setup-script execution | ≥ 1 GB | **off** |
+| `mooring serve` | systemd | Dashboard, API, deploys, every background loop. |
+| Caddy | `mooring serve`, as a child | The edge: ports 80 and 443, TLS, certificates, reverse proxy to app containers. Only with `edge.mode: managed`. |
+| `nginx` (stream module) | `mooring serve`, as a child | The L4 load balancer for TCP and UDP routes. Only with `edge.l4_enabled: true`. |
+| `docker`, `docker compose`, `git` | `mooring serve`, per command | Short-lived children for deploys, lifecycle actions, fetches and scans. |
+| `mooring-socket-proxy` | Docker (compose project started by Mooring at boot) | Read-only Docker API for the monitor. Not started with `docker.external_proxy: true`. |
+| `mooring-ntfy` | Docker (compose project) | Only when a Mooring-hosted ntfy alert channel exists. |
+| App containers | Docker | One compose project per app, named after the app's slug. |
 
-Note the asymmetry: the **edge is part of the baseline, not gated**. On an undersized box the default stays `managed` (the edge runs in a reduced `MemoryMax` slice with a persistent banner suggesting a larger host). Only a box that *genuinely cannot* host the child boots `external` mode, with a loud blocking banner. Choosing `external` is always a deliberate operator act — never a silent automatic degrade.
+Caddy and `nginx` restart with backoff when they exit. If `mooring serve` stops, systemd stops them with the unit; app containers keep running.
 
----
+The same binary is the CLI (`mooring doctor`, `setup`, `config`, `validate`, `token`, `restore` and others). See [CLI](./cli.md). Deploys are started from the dashboard, a webhook or the API, never from the CLI.
 
-## 5. How a `docker compose` action flows through the §5.6 chokepoint
+### Ports and sockets
 
-**Everything** that reaches `docker compose` — the compose Mooring *generates* from a `mooring.yaml` (read from your Git repo, or scaffolded for a first deploy), a materialized config file, or a replayed version on rollback — passes through **one** validator. This single chokepoint is the heart of the write-path safety story.
+| Address | Listener | Config key |
+|---|---|---|
+| `127.0.0.1:9000` | Dashboard and API | `bind_addr` |
+| `127.0.0.1:9001` | Dashboard, for requests the edge forwards. Only with a dashboard hostname. | `admin.edge_listen` |
+| `:80`, `:443` (TCP and UDP 443) | Caddy | none |
+| `/run/mooring/caddy-admin.sock` | Caddy admin API | `admin.listen` |
+| `127.0.0.1:2375` | Socket proxy | `docker.proxy_addr` |
+| L4 listen ports | `nginx`, or Docker for `forward: kernel` routes | `edge.l4_routes` in `mooring.yaml` |
 
-```
-   mooring.yaml ──► GENERATED compose ─┐
-   scaffolded default ──────────────────┤
-   materialized config files ───────────┼──►  §5.6 ALLOWLIST VALIDATOR  ──►  docker compose
-   rollback (replayed version) ─────────┘    (the ONE chokepoint)          (static argv,
-                      1. resolve ${VAR} / .env / extends / x-anchors  FIRST          never a shell,
-                      2. reject any UNKNOWN top-level/service key                      never interpolated,
-                      3. reject the dangerous set (privileged, cap_add, host           always -- terminated)
-                         binds of / /var/run/docker.sock /etc /proc, *:host
-                         namespaces, security_opt unconfined, devices, sysctls …)
-                      4. confine every bind mount UNDER the app's run_dir
-                         (canonicalize-then-Rel; reject .. / absolute / symlink escape)
-                      5. EDGE-COLLISION rejections (apps may never grab the edge):
-                         (a) reject any publish of host :80/:443 — every publish form
-                             canonicalized (short, long-form, ranges, 0.0.0.0/[::]/* …)
-                         (b) reject a bundled proxy/TLS/ACME/cert-reload sidecar —
-                             detected STRUCTURALLY (port, edge data-dir by named volume,
-                             socket mount), not bypassable by renaming the image
-                         (c) app_routes.upstream may never target a loopback control port
-                         (d) materialized config files re-run through THIS SAME validator
-```
+### Paths
 
-A few principles make this load-bearing:
+| Path | Contents |
+|---|---|
+| `/usr/local/bin/mooring` | The binary. |
+| `/usr/lib/systemd/system/mooring.service` | The unit (packages). |
+| `/etc/mooring/config.yaml` | Server configuration. `config.yaml.last-good` is the file `mooring config edit` last replaced. |
+| `/var/lib/mooring` | State dir (`data_dir`). See [Data stores](#data-stores). |
+| `/var/lib/mooring/bin/caddy` | Caddy build with DNS provider plugins, downloaded when a base domain uses `dns01`. Used instead of the system `caddy` when present. |
+| `/var/lib/mooring/compose/<slug>/docker-compose.yml` | The app's generated compose file. File `0600`, folders `0700`. Every `docker compose` command for the app uses this file and the app's run dir as project directory, both found from the app's name, never from container labels. |
+| `/var/lib/mooring-apps/<slug>` | One run dir per app: the files of the deployed commit, `.dockerignore` and `.mooring/`. The compose project directory. The apps dir is always `<data_dir>-apps`. |
+| `/var/lib/mooring-apps/<slug>/.mooring` | Generated Dockerfiles (`Dockerfile.<service>`) and their ignore files (`Dockerfile.<service>.dockerignore`), rendered config files, secret files, certificate copies, file digests. |
+| `/var/lib/caddy` | Caddy's data: ACME account and certificates with their private keys. |
+| `/run/mooring` | Runtime dir created by systemd, removed when the unit stops. |
+| `/usr/share/mooring` | `config.example.yaml`, a reference socket proxy compose file and a reference systemd drop-in. |
 
-- **Allowlist, not denylist.** Unknown keys are rejected, not ignored. A new dangerous Compose feature is denied *by default* until Mooring is taught about it.
-- **Resolve interpolation first.** Validating *before* `${VAR}`/`.env` expansion is a known bypass class, so resolution always happens first and validation runs on the *final* document.
-- **Render by marshalling typed structs — never string concatenation.** What Mooring hands to `docker compose` is always the product of its own typed renderer.
-- **The same validation runs on rollbacks and webhooks.** There is no second, weaker path.
+`data_dir` can be changed in `config.yaml`. The unit's `ReadWritePaths` must then list the new state dir and apps dir.
 
-After validation, the action is executed by shelling out to `docker compose` with **static argv** — no `sh -c`, no string interpolation, `--` terminators — and **one service at a time**, holding the one-docker-child semaphore. The app is brought up on its **internal port only**; then Mooring (never the app, never a script) wires the edge by adding the `app_routes` row, rendering the whole proxy document, and atomically `/load`ing the vhost + ACME HTTPS.
+## Configuration sources
 
-The rule is symmetric: **apps can't define the edge, and the edge can't be routed into the control plane.** See [the edge doc](./edge-and-tls.md): the edge dials only discovered container addresses, validated when the config is rendered, never a hostname.
+| Source | Holds | Changed by |
+|---|---|---|
+| `/etc/mooring/config.yaml` | Master key, operators, allowlist, bind address, edge mode and base domains, backups, alerting engine, security logs, server tuning. | Root, with an editor or `mooring config edit`. Applied on restart; some keys on reload. See [config.yaml reference](./host-file.md). |
+| `mooring.yaml` in the app's repository | The app: services, builds, routes, scaling, self-healing, scheduled tasks, ops interface. | A commit, then a deploy. See [Definition file reference](./definition-file.md). |
+| Dashboard | Secret values, env, git connection and `auto_deploy`, alert channels and rules, and edits to an app's stored definition. | Operators, by role. Stored in `mooring.db`. |
 
----
+The last deployed `mooring.yaml` of each app is stored in `mooring.db` (`definition_versions`). A deploy replaces it with the file from the repository.
 
-## 6. One reconciler, one source
+A file with `kind: Host` is parsed and checked by `mooring validate` only. `mooring serve` does not read it and it has no effect on a running server.
 
-The source of an app's structure is its **`mooring.yaml`, in its Git repo** — the single source of truth. A deploy reads that file at a pinned commit, generates the compose + Dockerfile from it, and funnels through **exactly one reconciler.** A deploy is *triggered* from the dashboard (or by a Git push, via fetch→deploy), but the dashboard doesn't author the structure — it deploys the repo file. The `mooring validate` CLI runs that *same* validator read-only, so the chokepoint is identical whether you're deploying or just checking a file in CI. This is a core design principle, not an implementation detail.
+`spec.git` in `mooring.yaml` is parsed but not applied. The repository, branch and `auto_deploy` come from the dashboard's git settings.
 
-```
-   Deploy (reads the repo mooring.yaml)   mooring validate (SSH / CI, read-only)
-        │                                   │
-        │  typed reconcile request          │  same validator, no write
-        └─────────────────┬─────────────────┘
-                          ▼
-        ┌────────────────────────────────────────────────────┐
-        │   THE ONE RECONCILER                                │
-        │   parse → typed DefinitionV1 → resolve ${VAR} first │
-        │   → §5.6 allowlist validator                        │
-        │   → §6.2 edge conflict gate (read-and-render)       │
-        │   → secret-literal lint → required-secret check     │
-        │   → §0 resource gate + host-capacity guard          │
-        │   → diff vs SQLite                                  │
-        │   → gated write-plane apply in dependency order:    │
-        │       env → render configs → cert-sync (block on    │
-        │       required) → compose up → edge route re-render │
-        │   → reconcile the projections (edge/L4 routes,      │
-        │       scaling, self-healing, ops) FROM the file     │
-        │   → auto-rollback the WHOLE app on any step failure │
-        └────────────────────────────────────────────────────┘
-```
+## Read plane and write plane
 
-A deploy and the CLI produce the *same* typed reconcile request from the *same* `mooring.yaml` and pass the *same* chokepoints: §5.6, the §6.2 edge-conflict gate, the secure-by-default baseline, the host-capacity guard, and the fail-closed posture. The **only** thing the CLI skips is the *web transport* gates (IP allowlist, session, CSRF) — because it isn't on the web; it's an SSH session that already holds the master key.
+Mooring separates code that observes from code that changes containers.
 
-The trust model behind this is precise:
+| | Read plane | Write plane |
+|---|---|---|
+| Does | Polls container state and stats, samples the server, probes app ops interfaces, streams logs, fetches git commits. | Runs `docker` and `docker compose`: deploys, builds, start, stop, restart, scaling, self-healing actions, scheduled tasks, volume backups, disk reclaim. |
+| Docker access | Socket proxy on `127.0.0.1:2375` | `docker` CLI through `internal/dockerexec` |
+| Runs when | Always | Only when the memory gate passes |
 
-> SSH is the highest tier. An operator who can edit the root-owned config *already* holds the master key, so `mooring secret import` grants nothing new — which is exactly *why* the CLI may write secrets but **no web route ever reads the key, allowlist, or bind address.** Authority decides *who* may invoke; it never widens *what* a deploy may do. A hostile or typo'd definition is still run through the same fail-closed validation as anything else.
+### The memory gate
 
-The `mooring.yaml` definition file is the authoring surface, and it is a front *door*, never a new trust *path*. It inherits every invariant (run_dir confinement, edge-port denial, secret-never-in-browser, marshalled-from-typed-structs, fail-closed) and adds **zero** new bytes reaching `docker compose`. Its `edge.routes` block is parsed into the typed edge model and re-marshalled — read-and-render, never run verbatim. The dashboard then shows the deployed config read-only; it never edits the file or writes structure back to your repo (Mooring's Git access is fetch-only). See [the definition-file doc](./definition-file.md) for the full field reference and the shared reconciler.
+At start Mooring adds the server's RAM and swap. Below 900 MiB the write plane is disabled: every write action returns an error and the dashboard shows the reason. The read plane, the edge and the dashboard still run.
 
----
+`docker.write_plane_min_mb` sets a different floor. The check runs once at start, so adding swap needs a restart of the service.
 
-## 7. Host-pinned outbound and egress allow-listing
+Two things are exempt from the gate: starting Mooring's own socket proxy and ntfy projects, and the vulnerability scans.
 
-Mooring makes authenticated, secret-bearing outbound calls to apps (the App Ops Interface, §4 of the plan). Because a monitored app is assumed to be *eventually hostile*, the destination of every such call is locked down hard.
+### One Docker command at a time
 
-- **The destination is pinned to the operator-configured `ops_base_url`** — the app's known container endpoint. An app's descriptor may supply capability flags and a *relative* `basePath`/`state_endpoint` (`^/[A-Za-z0-9._/-]{0,128}$`), but it may **never** supply a scheme, host, port, or absolute/`//`-prefixed URL. The relative path is joined onto the pinned base; the descriptor **cannot move the outbound host.**
-- The outbound client is **DNS-rebind-safe** (re-validates the resolved IP on every connection), **redirect-revalidating**, and **blocks** loopback, link-local, private, CGNAT, ULA, `169.254.169.254` (cloud metadata), and ports `2375/2019/9000`.
-- The secret-bearing call is proxied **server-side** — the shared secret never reaches the browser.
+All write-plane commands share one slot. A deploy or a dashboard action waits for it. Background loops (self-healing, scaling, scheduled tasks, backups, disk reclaim, image-update check) try to take it and skip their turn when it is busy.
 
-This is enforced at two layers. The application client refuses bad destinations, and underneath it the systemd **egress allow-listing** (`IPAddressDeny=any` + a narrow `IPAddressAllow` for the edge, the docker-proxy, the internal app net, and the ACME endpoints) makes a forbidden destination *physically unreachable* from the cgroup. Even a perfect SSRF against an unknown 0-day cannot reach cloud metadata or exfiltrate the master key, because the network path does not exist. The plan ships a mandatory abuse test for exactly this — *"the descriptor cannot move the outbound host."* The edge gets the parallel treatment: its slice's egress is limited to the ACME CA/OCSP/CRL plus pinned app hosts, and it dials only container IP addresses discovered from the read plane and validated at render — never a hostname — refusing `9000/2019/2375` and loopback/link-local addresses.
+A second, separate lock covers git: one fetch or deploy runs at a time across all apps. A webhook or API deploy that arrives while it is held is queued, one entry per app.
 
----
+### The start check
 
-## 8. Future direction: v2 Core/Agent split
+Every write-plane command that can create or start a container of an app first reads the app's containers through the read plane, while it holds the slot. It refuses the start when a live container of the app can write a parent folder of a bind source the start mounts (or the reverse), when a bind source path has a symbolic link on it, or when the read plane can't list the app's containers. A live container is one that runs, or a stopped one with a restart policy other than `no`. The check is installed before any background loop starts; until the dashboard server is ready, every start of an app container is refused. See [The start check](./security.md#the-start-check).
 
-Mooring v1 is single-host by design. The build plan reserves a **v2 multi-server** direction — *not to be built now*, but every v1 boundary is deliberately forward-compatible with it:
+### Start pacing
 
-- **Core** — the UI, SQLite, and auth/allowlist.
-- **Agent** — a tiny per-host process that owns *that host's* socket-proxy, `docker compose`, and edge.
+The scaler and self-healing start one container at a time through a shared start gate (`server.start_gate`). A start waits until the previous one is healthy, or past its start-up CPU burst when it has no healthcheck, and until the server's CPU is below `cpu_busy_pct` (default 85). Deploys start services one at a time, dependencies first, unless the operator chooses "all at once".
 
-Core fans the same App Ops Interface out to agents. The v1 boundaries that make this extraction *mechanical* are exactly the ones described above: loopback-only listen, SSH-secured config, SDK-reads-via-proxy + compose-exec-for-writes, and host-pinned outbound. The split also enables a "control plane off-box" deployment for very small hosts — moving the heavy parts elsewhere while a thin agent runs on the constrained box.
+## Deploy pipeline
 
-> **The open risk this addresses.** The single biggest residual risk in v1 is that `docker`-group / `docker.sock` access is root-equivalent — it is the reason a dashboard compromise *could* become a server compromise. v1 *shrinks* that risk with the read-only proxy, allowlist validation, systemd sandboxing, and egress allow-listing — but it does not *eliminate* it. Hard removal needs the v2 split, where the agent's socket access is isolated from the internet-facing Core.
+Every deploy runs the same function, whatever started it.
 
----
+| Trigger | Condition |
+|---|---|
+| Deploy button | Role `deployer` or `owner`. The commit must be the one last fetched. |
+| Rollback | Deploys the commit of an earlier stored version and turns `auto_deploy` off for the app. |
+| Push webhook | Deploys only with `auto_deploy` on and a fast-forward fetch. |
+| API `POST /api/v1/apps/<app>/deploy` | Token with `deploy:write:<app>`. Deploys the branch head. |
+| Pull request webhook | Creates or updates a preview app. Only with previews turned on. |
 
-## 9. Putting it together — the full picture
+The git poller (`git.poll_interval`, default 2m, only while a dashboard tab is focused) fetches and never deploys.
 
-```
-                          INTERNET  (hostile by default)
-                              │  :80 / :443
-                              ▼
-        ┌──────────────────────────────────────────────┐
-        │  CADDY EDGE  (child process; co-resident in    │   dials container IPs
-        │  the core unit today — own user/slice planned) │   only (never names),
-        │  CAP_NET_BIND_SERVICE (on the unit, default)   │   validated at render.
-        │  owns ACME · terminates TLS                    │   cgroup egress filter =
-        │                                                │   opt-in (off by default)
-        └───────┬───────────────────────────┬───────────┘
-                │ admin vhost (IP-allowlist  │ app vhosts → app
-                │ matcher, injected)         │ internal ports only
-                ▼                            ▼
-        ┌────────────────┐            ┌──────────────────────┐
-        │ MOORING CORE  │            │   App containers      │
-        │ 127.0.0.1:9000 │ ── ops ──► │   (internal port)     │
-        │ non-root       │  host-     │   assumed hostile     │
-        │ docker group   │  pinned    └──────────┬───────────┘
-        │ own systemd    │  outbound             │ reads
-        │ unit, hardened │                       ▼
-        │ egress-locked  │            ┌──────────────────────┐
-        │                │ ── reads ─►│ docker-socket-proxy   │
-        │ in-mem: key    │   (SDK)    │ loopback · read_only  │
-        │                │            │ verb allowlist only   │
-        │                │ ── writes ────────────┐ cap_drop ALL
-        │                │  docker compose        │ (raw sock mounted
-        │                │  static argv, ≤1 child │  ONLY here)
-        └───┬────────┬───┘            └───────────┴──────────┘
-            │        │                          ▲
-        SQLite   /var/lib/mooring/      real /var/run/docker.sock
-       (cipher-  apps/<slug>/run_dir     (root-equivalent — never
-        text +   (GENERATED compose,      in Mooring's mount set)
-        YAML      env, configs, certs);
-        history)  git/<slug>.git (commits)
-            ▲
-            │ master key (in-mem only)
-        /etc/mooring/config.yaml  0600 root:root  — SSH only
-        key · allowlist · bind · edge.mode · acme_email · tuning
-            ▲
-            │ SSH (highest trust tier)
-        OPERATOR ── mooring CLI (keys · validate · secret import · restore) ─► root-of-trust + the ONE validator
-                 ── edits config.yaml directly ──► reload (allowlist·auth·totp·tokens) | restart (keys·bind·edge·github·alerting)
-```
+Steps:
 
-Read this diagram as a set of trust boundaries: internet → edge → app; edge → allowlist; app → read-only proxy; operator/SSH → privileged actions. Each arrow crosses a boundary, and at every crossing the receiving side fails closed. That is the whole architecture in one sentence — **a small number of narrow, hardened processes — the most dangerous (the raw-`docker.sock` proxy, the setup sandbox) isolated in their own user and cgroup — funnelling every privileged action through a single validating chokepoint, with the master key kept in a place the web plane can never reach.**
+1. Check that the run dir path is safe and the commit is a full sha. For a normal deploy, check that the fetched commit has not moved since it was reviewed.
+2. Read `mooring.yaml` (or the connected `mooring.<variant>.yaml`) from the commit in the git object store and validate it. A repository with no `mooring.yaml` gets a generated one-service default.
+3. For a preview, rewrite routes onto the base app's base domain. Expand `subdomain:` into full hostnames. Check catch-all and L4 listener conflicts with other apps.
+4. Generate the compose file. Create any missing `generate:` secrets, after checking that they fit in the app's 16 MiB of stored values.
+5. Check the `.env` the deploy will pass to compose (the commit's, or the run dir's when the commit has none) against the [value](./config-files-and-secrets.md#value-limits) and [work limits](./config-files-and-secrets.md#work-limits), as Mooring and as Docker Compose read it. Run the compose validator on the generated file with the app's env. A finding stops the deploy; with `compose_validation.mode: review`, only one that [review mode](./security.md#review-mode) does not waive.
+6. Check that the read plane is up to date and that both planes reach the same Docker daemon.
+7. Mark the app as being deployed: from here until the deploy ends, an operator's start, restart and redeploy of the app are refused (`409`); a stop is not. Stop each live container of the app whose binds conflict with the new release: it can write a parent folder of a bind source of the new release, or the new release can write a parent folder of one of its bind sources. A conflicting container that is stopped but has a restart policy other than `no` is recorded, not stopped. When one is found, self-healing and the scaler leave the app alone until the deploy ends.
+8. Remove files the commit deleted, then extract the commit into the run dir. A repository's `docker-compose.yml`, `.dockerignore` and `.mooring` at the top, and anything under them, are not extracted. `export-ignore` and `export-subst` in the commit's `.gitattributes` have no effect. No file is written, created or removed through a symbolic link.
+9. Take the app's lease, which keeps self-healing, the scaler and scheduled tasks off the app until the deploy ends (renewed every 5 minutes; taken in step 7 already when step 7 stopped a container). Write the generated compose file to `<data_dir>/compose/<slug>/docker-compose.yml`, keeping the file it replaces (or the fact that there was none) for a failure to put back. Write the Dockerfiles, an ignore file per Dockerfile and the root `.dockerignore` (the commit's `.dockerignore`, read from git, with Mooring's lines last), remove other `.mooring/Dockerfile.*` files, and render config files and secret files into `.mooring/`.
+10. Register certificate bindings with the edge, wait for the certificates, copy them into the run dir.
+11. Write the env file (`0600`, removed when the deploy ends): the app's stored env values, or, when it has none, a byte-for-byte copy of the run dir's `.env` (`/dev/null` with no `.env`). Record the deploy in the `deploys` table.
+12. Build every build service with `docker compose build`. On a server with 2 CPUs or fewer, one service at a time (`server.build_concurrency`).
+13. Fix ownership of named volumes used by services that run as uid 10001.
+14. Run the release job, when `spec.release` is set.
+15. Start the new version: remove containers of services no longer defined, then `docker compose up` per service in dependency order. Recreate services whose mounted config, secret or certificate files changed. When the deploy ends, remove each container from step 7 that still exists and is not running.
+16. Store the definition and apply it: edge routes, L4 routes, scaling policy, self-healing policy, ops interface.
+17. Record the deployed commit.
+18. Verify that every route of the app is served by this app's running containers (`edge.apply_probe_window`, default 20s).
+19. Prune the Docker build cache down to `server.build_cache_keep` (default 5GB), when something was built.
 
----
+Every container start in these steps goes through [the start check](#the-start-check).
 
-## See also
+### Deadlines
 
-- [README](../README.md) — what Mooring is and how to install it.
-- [Security model](./security.md) — the middleware pipeline, the IP-allowlist/XFF invariant, secrets at rest.
-- [The managed edge](./edge-and-tls.md) — how Mooring owns Caddy, how routes are dialed, and the secure-by-default baseline.
-- [App provisioning](./gitops.md) — connecting a Git repo, the generated compose, and the §5.6 chokepoint in detail.
-- [The definition file](./definition-file.md) — `mooring.yaml`, the shared reconciler, and the CLI.
-- [Operations](./backup-and-recovery.md) — running on a small host, backups, and recovery.
+| Limit | Value |
+|---|---|
+| Git fetch | 90s |
+| Build | 45 minutes |
+| Whole deploy | 45 minutes for the build, plus `server.start_gate.rollout_budget` (default 45m), plus 10 minutes, plus up to 1 hour for a release job |
+
+When a deadline passes, the running `docker` command and its child processes are killed. The deploy log then shows `signal: killed`.
+
+A deploy started from the dashboard keeps running when the browser tab is closed.
+
+### When a deploy fails
+
+There is no automatic rollback to the previous commit. What happens depends on how far the deploy got.
+
+| Failure | Result |
+|---|---|
+| Steps 1 to 11 | Nothing running is touched, except the containers stopped in step 7, which are started again or removed (below). The app's update state becomes `update_blocked`. |
+| Build (step 12) | The deploy stops before any running container is replaced. The containers stopped in step 7 are started again. With a release job, images tagged by earlier builds of this deploy are restored. |
+| Release job (step 14) | The images are restored, and the containers stopped in step 7 are started again. Services the job started as dependencies stay on the new version. |
+| A service does not start or become healthy (step 15) | The deploy continues with the remaining services. Services that failed keep their old container. The deploy ends as "deployed with problems" and raises an alert. |
+| Nothing could be started in a paced start, the start check refused the `up`, or the deadline cut the paced start off before any service started (step 15) | Old containers keep running. Volume ownership changes are reverted. The containers stopped in step 7 are started again. |
+| `docker compose up` fails (all at once, step 15) | Old containers that were not replaced keep running. Volume ownership changes are reverted. |
+| Route apply or route verification (steps 16 and 18) | The new containers keep running. The deploy is recorded as failed. |
+
+The compose file: until step 15 starts a service of the new version, a failure puts back the file the deploy replaced, byte for byte, or removes the deploy's file when the app had none. A failed first deploy leaves no compose file. When the old file can't be written back (a full disk, or another `docker` command of Mooring does not end in time), the deploy's file is removed instead, and every compose call for the app but a stop fails until a deploy writes one. After a release job ran, a step 15 that started nothing keeps the new file. Once a service of the new version started, the new file stays.
+
+The containers stopped in step 7: each start again goes through the start check, and a stopped container with a restart policy is not started. Each one still stopped after that is removed when its start would be refused next to the app's running containers (a conflict with one of them, its own bind sources inside one another, or a bind source through a symbolic link); containers the deploy stopped are not counted against each other. Once step 15 has started the new version's services, whatever the outcome, each container from step 7 that still exists and is not running is removed instead. For these starts and removals the deploy waits up to 15 minutes for the docker slot, then holds it to the last one; each `docker start` or `docker rm` has 3 minutes. When the slot stays busy for 15 minutes, the containers are left stopped and unchecked. The deploy log has one line for each. See [When a deploy fails](./gitops.md#when-a-deploy-fails).
+
+To return to an earlier version, use Rollback on the app's Versions page. See [Git deploys](./gitops.md).
+
+## Background loops
+
+All loops run inside `mooring serve`. Intervals are defaults.
+
+| Loop | Interval | Does | On by default |
+|---|---|---|---|
+| Monitor | `monitor.poll_interval`, 10s | Reads containers and stats through the socket proxy, samples the server, probes ops interfaces. Produces the snapshot the dashboard, alerts, self-healing and scaler read. | yes |
+| Self-healing | every monitor poll | Restarts, then recreates, a service that stays down or unhealthy. Stops after 3 attempts in 30 minutes and raises an alert. | yes |
+| Scaler | every monitor poll | Adds or removes one copy of a service with a scaling policy. | idle without policies |
+| Start gate observer | every monitor poll | Tracks which recent starts have settled. | yes |
+| Edge reconcile | 15s | Renders the edge config with current container addresses and loads it when it changed. | with a managed edge |
+| L4 reconcile | 15s | Same for the L4 load balancer. | with `edge.l4_enabled` |
+| Git poller | `git.poll_interval`, 2m | Fetches connected repositories while a dashboard tab is focused. | yes |
+| Queued deploys | 5s | Runs webhook and API deploys that waited for the git lock. | yes |
+| Scheduled tasks | 1m | Runs due `scheduled_tasks` with `docker compose run --rm`. | yes |
+| App ops alerts | 30s | Evaluates `ops_interface.alerts`. | yes |
+| Alert engine | `alerting.eval_interval`, 30s | Evaluates rules, sends notifications, sends the heartbeat (`alerting.dead_mans_interval`, 5m). | `alerting.enabled` |
+| Certificate watcher | 1h | Copies renewed certificates into run dirs and recreates the services that mount them. | with a managed edge |
+| Catch-all watch | periodic | Alerts while a catch-all route has no wildcard certificate. | with a managed edge |
+| Stale process watch | 1m | Restarts Caddy or `nginx` when a package upgrade replaced the files they run. | yes |
+| Docker daemon check | 5m | Compares the daemon seen by the socket proxy and by the `docker` CLI. A mismatch blocks deploys. | yes |
+| Volume backups | `backups.schedule`, 24h | Snapshots app volumes, encrypts them, uploads to S3 when set. | `backups.enabled` |
+| State backup | daily | Encrypted copy of `mooring.db`, uploaded to S3. | with `backups.s3` |
+| Image and host scan | `server.image_scan_interval`, 24h | Trivy scans of app images, build checkouts and the server. | yes |
+| Image update check | `server.image_update_interval`, 24h | Compares pulled image digests with the registry. | yes |
+| Update check | `server.version_check_interval`, 6h | Looks for new Mooring releases and advisories. | yes |
+| Disk reclaim | 15m | Above `server.disk_gc_threshold` (75%), prunes dangling images and build cache. | yes |
+| Audit retention | `retention.interval`, 6h | Prunes the `events` table. | yes |
+| Service log capture | 15s re-attach | Follows each container's output and keeps it for search. | `server.service_log_enabled` |
+| Security logs | continuous; prune every 5m | Collects, redacts and stores security events, runs detection, archives to S3 when set. | `security_logs.enabled` |
+| Block list | on change and expiry | Publishes blocked addresses to the edge. | with a managed edge |
+| File flush | 30s | Writes the Activity and Errors stores to disk. | yes |
+| Preview cleanup | 6h | Removes previews older than 14 days. | yes |
+
+See [Scaling and self-healing](./scaling-and-self-healing.md), [Alerting](./alerting.md), [Backup and recovery](./backup-and-recovery.md) and [Security monitoring overview](./security-overview.md).
+
+Reload (`systemctl reload mooring`) re-reads `config.yaml` and applies the allowlist, operators and retention settings. Loops are not restarted.
+
+## Data stores
+
+Everything is under the state dir (`/var/lib/mooring`), owned by `mooring`, mode `0700`.
+
+| Path | Format | Contents |
+|---|---|---|
+| `mooring.db` | SQLite (WAL) | Apps, git settings, stored definitions, deploys, routes, scaling and self-healing state, sessions, audit events, API tokens, alert channels and rules, backup catalog, metrics history, block list. Secret columns are encrypted. |
+| `security-logs/security.db` | SQLite | Index of security events. |
+| `security-logs/detect.db` | SQLite | Detection state: baselines and incidents. |
+| `security-logs/` segments | gzip NDJSON, one file per hour | Security events. `feeds/` holds GeoIP and threat lists. |
+| `events.jsonl` | JSONL | Activity tab: Mooring's own warnings and errors. |
+| `edge-errors.jsonl` | JSONL | Errors tab: 4xx and 5xx responses per route. |
+| `events-archive.ndjson` | NDJSON | Security-level audit rows removed from `mooring.db` by retention. |
+| `service-logs/` | Segment files | Captured container output. |
+| `git/<slug>.git` | Bare git repository | Fetched commits of each app. |
+| `backups/` | `.mbk` and snapshot archives | Encrypted backups. |
+| `envfiles/` | Text, `0600` | Env file of a running `docker compose` command (`<slug>-<digits>.env`): the app's stored env values, or a copy of its `.env`. Removed afterwards, and at start the files a killed Mooring left. |
+| `compose/<slug>/docker-compose.yml` | YAML, `0600` | Each app's generated compose file. Removed when the app is deleted. |
+| `compose/<slug>/problems.json` | JSON, `0600` | The rules a deploy checks that the app's deployed `mooring.yaml` breaks, and whether the app is blocked by them, or why the app can't be started (no usable compose file, a refused `.env`). Written at start and after each deploy; absent when there is no problem. Read by the app's page and `mooring doctor`. |
+| `socket-proxy/`, `ntfy/`, `l4/` | Generated config | Compose files of Mooring's own projects and the `nginx` config. |
+| `bin/caddy` | Binary | See [Paths](#paths). |
+
+`mooring.db` is opened with one connection. Schema changes are numbered SQL migrations embedded in the binary and applied at start. A database written by a newer Mooring version is refused.
+
+What is encrypted and with which key is listed under [Secrets and encryption](./security.md#secrets-and-encryption).
+
+## Package map
+
+Code is under `internal/`. `cmd/mooring` holds the CLI and `serve`.
+
+### Control plane
+
+| Package | Purpose |
+|---|---|
+| `web` | HTTP server: middleware, dashboard pages, API, git connect, fetch and deploy, lifecycle actions, scheduled tasks, previews, app delete. |
+| `config` | Loads and validates `config.yaml`. |
+| `yamldiag` | Explains why a YAML file was refused: line, column, hint. |
+| `session` | Server-side sessions. |
+| `crypto` | argon2id, TOTP, random tokens, constant-time comparison. |
+| `secret` | The redacted secret type and the AES-256-GCM cipher. |
+| `apitoken` | API tokens: scopes, CIDRs, expiry. |
+| `audit` | Writes audit events. |
+| `retention` | Prunes and archives audit events. |
+| `clockskew` | Detects wall-clock jumps. |
+| `security` | Tests only: static checks on the rest of the code. |
+
+### Definition and build
+
+| Package | Purpose |
+|---|---|
+| `definition` | `mooring.yaml` schema, parsing, validation and the stored versions. |
+| `provision` | Generates the compose file from the definition. |
+| `compose` | Validator for the generated compose file. |
+| `builder` | Generates Dockerfiles per language. |
+| `cfgfile` | Renders managed config files (`{{hm.KEY}}` tokens). |
+| `secretgen` | Creates `generate:` secrets. |
+| `envimport` | `.env` import. |
+| `sandbox` | Setup script container. |
+
+### Stores
+
+| Package | Purpose |
+|---|---|
+| `store` | Opens SQLite and runs migrations. |
+| `envstore` | App env, versioned and encrypted. |
+| `cfgstore` | Config file templates and certificate bindings. |
+| `gitstore` | Repository settings, fetch and deploy state, credentials, webhook tokens. |
+| `provstore` | Registry of apps created before git deploys existed. |
+| `setupstore` | Setup scripts and their run history. |
+| `alertstore` | Alert channels, rules, state and outbox. |
+| `cronstore` | Last run of each scheduled task. |
+| `backupstore` | State backups and the backup catalog. |
+
+### Docker and git
+
+| Package | Purpose |
+|---|---|
+| `docker` | Read-only Docker API client for the socket proxy. |
+| `dockerexec` | Runs `docker` and `docker compose` commands; the memory gate and the one-command slot. |
+| `socketproxy` | Compose file of the socket proxy and its start. |
+| `git` | Hardened `git` commands: fetch, read file, diff, archive. |
+| `github` | GitHub OAuth for connecting repositories. |
+
+### Traffic
+
+| Package | Purpose |
+|---|---|
+| `edge` | Caddy: route store, config renderer, admin API client, process supervisor, DNS plugin install. |
+| `l4` | L4 load balancer: route store, `nginx` config renderer, supervisor. |
+| `blocklist` | Addresses the edge refuses. |
+| `edgemetrics` | Latency and request rate per service from the edge access log. |
+| `edgeerr` | 4xx and 5xx log per route. |
+
+### Health, scaling and alerts
+
+| Package | Purpose |
+|---|---|
+| `monitor` | The poller and its snapshot. |
+| `hostmon` | CPU, memory, swap and disk of the server. |
+| `hostproc` | Finds supervised processes running replaced files. |
+| `ops`, `opsclient` | App ops interface: parsing, adapters, the outbound client. |
+| `opsalert` | Conditions on values an app's ops interface reports. |
+| `selfheal` | Self-healing state machine and store. |
+| `scale` | Scaling controller, capacity guard and store. |
+| `startgate` | Paces container starts. |
+| `alert`, `alertengine` | Alert rules, channels, evaluator and notifier. |
+| `ntfy` | Mooring-hosted ntfy server. |
+
+### Observability and maintenance
+
+| Package | Purpose |
+|---|---|
+| `eventlog` | Activity tab store. |
+| `servicelog` | Captured container output. |
+| `siem` | Security logs: parse, redact, enrich, store, query, detect, respond, archive. |
+| `imagescan` | Trivy scans of images, checkouts and the server. |
+| `imageupdate` | Image update check. |
+| `updatecheck` | Mooring release and advisory check. |
+| `diskgc` | Disk reclaim. |
+| `serverinfo` | Server tab: disk footprint, file viewer, `.deb` cleanup. |
+| `backup`, `appbackup`, `backupsched` | Encrypted stream format, volume snapshots, backup schedule. |
+| `s3` | S3 client. |

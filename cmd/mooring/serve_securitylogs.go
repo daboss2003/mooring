@@ -64,6 +64,9 @@ type securityLogs struct {
 	red        *redact.Redactor
 	follower   *hostlog.Follower
 	arch       *archive.Archiver
+	archS3     *s3Health        // the archive bucket's check, upload outcomes and alert (nil without an archive)
+	archOff    string           // why security_logs.archive.s3 is set and can't be used ("": it can, or it isn't set)
+	archSink   *outageSink      // records the archiver's own alert (nil without an alert store)
 	enr        *enrich.Enricher // GeoIP + threat-intel enrichment (filled by feeds)
 	feeds      *feeds.Manager   // nil when it couldn't start
 	det        *detect.Engine   // nil when detection is off or didn't start
@@ -92,6 +95,7 @@ func openSecurityLogs(ctx context.Context, cfg *config.Config, alerts *alertstor
 		resolveInfra(alerts, kindSecLogsNotRunning, "security-logs:not-running", "Security logs are turned off.")
 		resolveInfra(alerts, kindDetectionNotRunning, "security-logs:detection-not-running", "Security logs, and with them security detection, are turned off.")
 		resolveInfra(alerts, kindFeedsNotRunning, "security-logs:feeds-not-running", "Security logs, and with them the enrichment feeds, are turned off.")
+		endArchiveAlerts(infraAlertsOf(alerts), "Security logs, and with them the S3 archive, are turned off.", log)
 		return nil
 	}
 	s, err := startSecurityLogs(ctx, cfg, alerts, db, log, more...)
@@ -255,13 +259,36 @@ func startSecurityLogs(ctx context.Context, cfg *config.Config, alerts *alertsto
 		cl, cerr := s3ClientFor(sc)
 		if cerr != nil {
 			log.Error("security logs: the S3 archive is off", "err", cerr)
+			// The Security page shows the archive as failing, with the reason, not as "Off".
+			s.archOff = s3Text(archiveS3InvalidSentence, backupS3ConfigHint)
+			// No check will ever run for this block, so nothing would end an alert an earlier start
+			// left open, and nothing else says the archive is off: one alert with the reason, kept if
+			// it is open already.
+			if _, aerr := fireInfraOnce(infraAlertsOf(alerts), alert.Outbox{Target: "security-logs", Kind: kindSecLogsArchiveFailed,
+				Level: alert.LevelWarning, DedupeKey: archiveS3CheckDedupe,
+				Summary: archiveS3FailingText + ": " + s3Text(archiveS3InvalidSentence, backupS3ConfigHint)}); aerr != nil {
+				log.Warn("security logs: the alert for an unusable security_logs.archive.s3 could not be recorded", "err", aerr)
+			}
+			// No archiver runs, so its own alert has nothing left to end it.
+			endInfraAlert(infraAlertsOf(alerts), "security-logs", kindSecLogsArchiveFailed, archiveUploadsDedupe, "The security-log archive is not running.", log)
 		} else {
 			var al archive.Alerter
+			var sink *outageSink
 			if alerts != nil {
-				al = securityLogAlerts{alerts}
+				sink = newOutageSink(infraAlertsOf(alerts), log)
+				al = securityLogAlerts{store: alerts, sink: sink}
 			}
+			// The bucket's follower: it checks the bucket shortly after start, in the background, is told
+			// the outcome of every upload, and raises the one alert for every failed S3 request. The
+			// archiver's own alert is for causes on this host.
+			s.archS3 = newArchiveS3Health(cl, sc.Prefix, infraAlertsOf(alerts), log)
+			s.archS3.start(wctx, &s.workers)
+			s.archSink = sink
 			s.arch = archive.New(archive.Options{Store: st, Up: cl, Key: master, Prefix: sc.Prefix, Box: box,
 				Retention: cfg.SecurityLogs.Archive.RetentionOrDefault(), Alerts: al, Log: log,
+				// The Security page and the archive's own events carry the explained sentence; the log
+				// keeps the technical error.
+				Explain: s3ExplainFor(cl.Target()), Result: s.archiveResult, Local: func(error) { sink.retry() },
 				// A seal left in the bucket from before a key rotation still counts as this server's.
 				PreviousKey: func() []byte {
 					if cfg.EncryptionKeyPrevious == "" {
@@ -277,6 +304,9 @@ func startSecurityLogs(ctx context.Context, cfg *config.Config, alerts *alertsto
 			s.workers.Add(1)
 			go func() { defer s.workers.Done(); s.arch.Run(wctx) }()
 		}
+	} else {
+		// The archive was removed from the config: a check that was failing no longer runs.
+		endArchiveAlerts(infraAlertsOf(alerts), "security_logs.archive.s3 is no longer set.", log)
 	}
 
 	s.workers.Add(1)
@@ -297,6 +327,13 @@ func startSecurityLogs(ctx context.Context, cfg *config.Config, alerts *alertsto
 	}()
 	log.Info("security logs enabled", "dir", dir, "box", box, "archive", s.arch != nil, "feeds", s.feeds != nil, "detection", s.det != nil)
 	return s, nil
+}
+
+// endArchiveAlerts ends the archive's alerts when no archiver runs any more (the bucket's and the
+// archiver's own): nothing else would.
+func endArchiveAlerts(alerts infraAlerts, summary string, log *slog.Logger) {
+	endInfraAlert(alerts, "security-logs", kindSecLogsArchiveFailed, archiveS3CheckDedupe, summary, log)
+	endInfraAlert(alerts, "security-logs", kindSecLogsArchiveFailed, archiveUploadsDedupe, summary, log)
 }
 
 // resolveInfra closes an open "didn't start" alert of kind after a start that worked, or when what
@@ -841,25 +878,80 @@ func (a securityLogsSource) Status() siem.Status {
 	st := siem.Status{Enabled: true, Sources: append(s.pipe.Sources(), s.follower.Status()...)}
 	st.Queue, st.QueueCap = s.pipe.Queue()
 	st.DiskBytes, st.Segments, st.Oldest = s.store.DiskBytes(), s.store.Segments(), s.store.Oldest()
-	if s.arch != nil {
-		st.ArchiveOn = true
-		st.LastArchived, st.ArchiveBehind, st.ArchiveErr = s.arch.LastArchived(), s.arch.Behind(), s.arch.Err()
+	switch {
+	case s.arch != nil:
+		archiveStatus(&st, s.arch, s.archS3.problem())
+	case s.archOff != "":
+		// Intentional: "On" and failing, not "Off": the block is set, and nothing is archived.
+		st.ArchiveOn, st.ArchiveErr = true, s.archOff
 	}
 	return st
 }
 
-// securityLogAlerts raises the archive's alerts as Mooring infra alerts.
-type securityLogAlerts struct{ store *alertstore.Store }
+// archiveReporter is what the Security page's archive status is read from (*archive.Archiver).
+type archiveReporter interface {
+	LastArchived() time.Time
+	Behind() int
+	Failing() (reason string, ok bool)
+	Waiting() string
+}
 
+// archiveStatus fills the archive fields of st. The page shows "Failing" for any ArchiveErr, so it
+// is set only while uploads are not happening: the archiver says so (a.Failing: a refused or
+// unanswered S3 request, or a cause on this host), or the bucket's follower does (checkProblem,
+// s3Health.problem). ArchiveNote is a.Waiting, why a segment stays behind while
+// uploads work, and is left empty while the archive is failing.
+func archiveStatus(st *siem.Status, a archiveReporter, checkProblem string) {
+	st.ArchiveOn = true
+	st.LastArchived, st.ArchiveBehind = a.LastArchived(), a.Behind()
+	reason, failing := a.Failing()
+	st.ArchiveErr = archiveErrText(failing, reason, checkProblem)
+	if st.ArchiveErr == "" {
+		st.ArchiveNote = a.Waiting()
+	}
+}
+
+// archiveResult receives the outcome of each of the archiver's upload attempts that reached S3
+// (nil: uploaded). Each is also when the sink hands over an alert the store did not take.
+func (s *securityLogs) archiveResult(err error) {
+	s.archS3.uploadResult(err)
+	s.archSink.retry()
+}
+
+// archiveErrText is siem.Status.ArchiveErr: "" while the archive works, else why it is failing:
+// the archiver's own reason while its uploads are not happening (failing, archErr), else the
+// bucket's (checkProblem).
+func archiveErrText(failing bool, archErr, checkProblem string) string {
+	switch {
+	case failing && archErr != "":
+		return archErr
+	case checkProblem != "":
+		return checkProblem
+	case failing:
+		return "the last upload to S3 failed"
+	}
+	return ""
+}
+
+// securityLogAlerts raises the archive's alerts as Mooring infra alerts.
+type securityLogAlerts struct {
+	store *alertstore.Store
+	sink  *outageSink // the archiver's own alert: one per outage, across restarts
+}
+
+// ArchiveFailing records the archiver's alert: uploads are not happening for a cause on this host.
+// The archiver reports "works" for its first working upload after every start, so an alert an
+// earlier process left open is ended; the sink records a "resolved" only for an alert that is
+// open, and no second "firing" for one that is.
 func (a securityLogAlerts) ArchiveFailing(ctx context.Context, failing bool, detail string) {
 	o := alert.Outbox{Target: "security-logs", Kind: kindSecLogsArchiveFailed, Level: alert.LevelWarning,
-		DedupeKey: "security-logs:archive"}
+		DedupeKey: archiveUploadsDedupe}
 	if failing {
-		o.Transition, o.Summary = "firing", "Security-log uploads to S3 are failing, so the off-host copy is behind: "+detail
+		o.Transition, o.Summary = "firing", "Security logs can't be uploaded to S3 for a reason on this server, so the off-host copy is behind: "+detail
 	} else {
 		o.Transition, o.Summary = "resolved", "Security-log uploads to S3 work again."
 	}
-	_ = a.store.EnqueueInfra(ctx, o)
+	a.sink.record(o)
 }
 
 func (a securityLogAlerts) SegmentChanged(ctx context.Context, segment, detail string) {

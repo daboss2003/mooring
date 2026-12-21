@@ -1,0 +1,22 @@
+apiVersion: mooring/v1
+kind: App
+metadata:
+  slug: shop-api
+spec:
+  compose:
+    services:
+      api:
+        build:
+          language: node
+          build: npm run build
+          start: [node, dist/main.js]
+        ports:
+          - internal: 3000
+        env:
+          DATABASE_URL: { secret: DATABASE_URL }
+  secrets:
+    - name: DATABASE_URL
+  release:
+    service: api
+    command: [node, dist/migrate.js]
+    timeout: 5m

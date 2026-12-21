@@ -18,6 +18,7 @@ import (
 	"github.com/daboss2003/mooring/internal/definition"
 	"github.com/daboss2003/mooring/internal/dockerexec"
 	"github.com/daboss2003/mooring/internal/envstore"
+	"github.com/daboss2003/mooring/internal/git"
 	"github.com/daboss2003/mooring/internal/gitstore"
 	"github.com/daboss2003/mooring/internal/secret"
 )
@@ -176,9 +177,12 @@ func TestDeployIgnoresRepoComposeUsesMooringYAML(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "up failed") {
 		t.Fatalf("expected up to fail (write plane disabled) AFTER generation, got %v", err)
 	}
-	out, rerr := os.ReadFile(filepath.Join(e.srv.appRunDir(slug), "docker-compose.yml"))
+	out, rerr := os.ReadFile(appComposeFile(e.srv, slug))
 	if rerr != nil {
-		t.Fatalf("generated compose missing from run dir: %v", rerr)
+		t.Fatalf("generated compose missing: %v", rerr)
+	}
+	if _, err := os.Lstat(filepath.Join(e.srv.appRunDir(slug), "docker-compose.yml")); !os.IsNotExist(err) {
+		t.Errorf("the repo's docker-compose.yml must not be extracted into the run dir: %v", err)
 	}
 	if strings.Contains(string(out), "privileged") {
 		t.Errorf("the repo's dangerous docker-compose.yml must be IGNORED (Mooring generates from mooring.yaml):\n%s", out)
@@ -204,10 +208,10 @@ func TestDeployArchivesBeforeUp(t *testing.T) {
 		t.Fatalf("expected up to fail (write plane disabled), got %v", err)
 	}
 	// The pinned tree must have been checked out AND the generated compose written
-	// into the run dir before `up`.
-	out, rerr := os.ReadFile(filepath.Join(e.srv.appRunDir(slug), "docker-compose.yml"))
+	// before `up`.
+	out, rerr := os.ReadFile(appComposeFile(e.srv, slug))
 	if rerr != nil || !strings.Contains(string(out), "image: nginx") {
-		t.Errorf("generated compose not written into run dir: %v %q", rerr, out)
+		t.Errorf("generated compose not written: %v %q", rerr, out)
 	}
 }
 
@@ -224,7 +228,13 @@ func TestDeployBuildServiceGeneratesDockerfile(t *testing.T) {
 		"main.go":      "package main\nfunc main(){}\n",
 	})
 	cfg := configureRepo(t, e, slug, sha)
-	_, err := e.srv.deployRepoApp(context.Background(), cfg, sha, "manual", "operator", false, false, func(string) {})
+	// The compose file as the build reads it (a failed first deploy removes it again: none was there before).
+	var cmp []byte
+	_, err := e.srv.deployRepoApp(context.Background(), cfg, sha, "manual", "operator", false, false, func(l string) {
+		if strings.HasPrefix(l, "$ docker compose build") {
+			cmp, _ = os.ReadFile(appComposeFile(e.srv, slug))
+		}
+	})
 	// A build service is built explicitly before `up`, so a write-disabled runner fails at the build.
 	if err == nil || !strings.Contains(err.Error(), "build failed") {
 		t.Fatalf("expected the build to fail (write disabled) after generation, got %v", err)
@@ -233,7 +243,6 @@ func TestDeployBuildServiceGeneratesDockerfile(t *testing.T) {
 	if rerr != nil || !strings.Contains(string(df), "golang:") {
 		t.Errorf("generated Dockerfile missing/wrong: %v\n%s", rerr, df)
 	}
-	cmp, _ := os.ReadFile(filepath.Join(e.srv.appRunDir(slug), "docker-compose.yml"))
 	if !strings.Contains(string(cmp), "build:") || !strings.Contains(string(cmp), ".mooring/Dockerfile.api") {
 		t.Errorf("compose must reference the generated Dockerfile:\n%s", cmp)
 	}
@@ -267,7 +276,7 @@ func TestDeployReadsConfiguredMooringVariant(t *testing.T) {
 	cfg, _, _ := e.srv.gitStore.Get(slug)
 
 	_, _ = e.srv.deployRepoApp(context.Background(), cfg, sha, "manual", "operator", false, false, func(string) {})
-	cmp, rerr := os.ReadFile(filepath.Join(e.srv.appRunDir(slug), "docker-compose.yml"))
+	cmp, rerr := os.ReadFile(appComposeFile(e.srv, slug))
 	if rerr != nil {
 		t.Fatalf("generated compose missing: %v", rerr)
 	}
@@ -300,7 +309,7 @@ func TestDeployMissingVariantFailsClosed(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "missing") {
 		t.Fatalf("expected a fail-closed 'missing' error for the absent variant, got %v", err)
 	}
-	if _, rerr := os.ReadFile(filepath.Join(e.srv.appRunDir(slug), "docker-compose.yml")); rerr == nil {
+	if _, rerr := os.ReadFile(appComposeFile(e.srv, slug)); rerr == nil {
 		t.Error("a missing variant must NOT scaffold a generic app (no compose should be generated)")
 	}
 }
@@ -466,7 +475,7 @@ func TestDeployMaterializesConfigAndSecretFiles(t *testing.T) {
 	if fi, _ := os.Stat(sf); fi != nil && fi.Mode().Perm() != 0o644 {
 		t.Errorf("secret file mode = %v, want 0644 (container-readable; confined by the 0700 run dir)", fi.Mode().Perm())
 	}
-	cmp, _ := os.ReadFile(filepath.Join(rd, "docker-compose.yml"))
+	cmp, _ := os.ReadFile(appComposeFile(e.srv, slug))
 	for _, want := range []string{"/etc/app.conf:ro", "/run/secrets/jwt:ro"} {
 		if !strings.Contains(string(cmp), want) {
 			t.Errorf("generated compose missing managed mount %q:\n%s", want, cmp)
@@ -553,7 +562,7 @@ func TestDeploySyncsCertBinding(t *testing.T) {
 	if fi, _ := os.Stat(filepath.Dir(keyP)); fi == nil || fi.Mode().Perm()&0o001 == 0 {
 		t.Errorf("cert dir must be traversable by others (o+x) for the dir bind mount, got %v", fi)
 	}
-	cmp, _ := os.ReadFile(filepath.Join(rd, "docker-compose.yml"))
+	cmp, _ := os.ReadFile(appComposeFile(e.srv, slug))
 	if !strings.Contains(string(cmp), "/etc/certs:ro") {
 		t.Errorf("compose must mount the cert dir:\n%s", cmp)
 	}
@@ -709,7 +718,7 @@ func TestWebhookHTTPAuthAndReplay(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	token, err := e.srv.gitStore.RotateWebhook(ctx, slug)
+	token, _, err := e.srv.gitStore.RotateWebhook(ctx, slug)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -767,28 +776,71 @@ func TestWebhookHTTPAuthAndReplay(t *testing.T) {
 
 func TestTokenFlashSingleUseAndBound(t *testing.T) {
 	f := newTokenFlash(time.Minute)
-	h := f.put("shop", "secret-token")
+	h := f.put("shop", "sess-a", "url-token", "signing-value")
 	// Wrong project never resolves (and consumes the handle).
-	if _, ok := f.take(h, "other"); ok {
+	if _, _, ok := f.take(h, "other", "sess-a"); ok {
 		t.Error("flash resolved for the wrong project")
 	}
 	// And now the handle is gone (single-use, even on a mismatch).
-	if _, ok := f.take(h, "shop"); ok {
+	if _, _, ok := f.take(h, "shop", "sess-a"); ok {
 		t.Error("handle survived a prior take")
 	}
 
-	// Correct project resolves exactly once.
-	h2 := f.put("shop", "secret-token")
-	tok, ok := f.take(h2, "shop")
-	if !ok || tok != "secret-token" {
-		t.Fatalf("flash take: ok=%v tok=%q", ok, tok)
+	// Correct project and session resolve exactly once, with both values.
+	h2 := f.put("shop", "sess-a", "url-token", "signing-value")
+	tok, sec, ok := f.take(h2, "shop", "sess-a")
+	if !ok || tok != "url-token" || sec != "signing-value" {
+		t.Fatalf("flash take: ok=%v tok=%q sec=%q", ok, tok, sec)
 	}
-	if _, ok := f.take(h2, "shop"); ok {
+	if _, _, ok := f.take(h2, "shop", "sess-a"); ok {
 		t.Error("flash resolved twice (must be single-use)")
 	}
 	// An unknown handle never resolves.
-	if _, ok := f.take("nope", "shop"); ok {
+	if _, _, ok := f.take("nope", "shop", "sess-a"); ok {
 		t.Error("unknown handle resolved")
+	}
+
+	// Another session never resolves it, and its attempt consumes the handle.
+	h3 := f.put("shop", "sess-a", "url-token", "signing-value")
+	if tok, sec, ok := f.take(h3, "shop", "sess-b"); ok || tok != "" || sec != "" {
+		t.Error("flash resolved for another session")
+	}
+	if _, _, ok := f.take(h3, "shop", "sess-a"); ok {
+		t.Error("handle survived another session's take")
+	}
+	// A request with no session binding never resolves, even against an entry stored without one.
+	h4 := f.put("shop", "", "url-token", "signing-value")
+	if _, _, ok := f.take(h4, "shop", ""); ok {
+		t.Error("flash resolved without a session binding")
+	}
+}
+
+func TestTokenFlashExpiresAndIsBounded(t *testing.T) {
+	f := newTokenFlash(30 * time.Millisecond)
+	h := f.put("shop", "sess-a", "url-token", "signing-value")
+	time.Sleep(60 * time.Millisecond)
+	if tok, sec, ok := f.take(h, "shop", "sess-a"); ok || tok != "" || sec != "" {
+		t.Error("an expired flash resolved")
+	}
+	// An expired entry is dropped by the next put, and the map never grows past the backstop.
+	stale := f.put("shop", "sess-a", "url-token", "signing-value")
+	time.Sleep(60 * time.Millisecond)
+	f.put("shop", "sess-a", "url-token", "signing-value")
+	f.mu.Lock()
+	_, kept := f.m[stale]
+	f.mu.Unlock()
+	if kept {
+		t.Error("an expired entry survived the sweep")
+	}
+	long := newTokenFlash(time.Hour)
+	for i := 0; i < 3000; i++ {
+		long.put("shop", "sess-a", "url-token", "signing-value")
+	}
+	long.mu.Lock()
+	n := len(long.m)
+	long.mu.Unlock()
+	if n > 1026 {
+		t.Errorf("flash holds %d entries, want it bounded", n)
 	}
 }
 
@@ -839,12 +891,14 @@ spec:
 
 // The generated compose and .mooring/ belong to Mooring: never extracted over, never pruned.
 func TestMooringOwnedPath(t *testing.T) {
-	for _, p := range []string{"docker-compose.yml", "./docker-compose.yml", ".mooring", ".mooring/certs/tls.key", "/.mooring/x"} {
+	for _, p := range []string{"docker-compose.yml", "./docker-compose.yml", ".mooring", ".mooring/certs/tls.key", "/.mooring/x", ".dockerignore", "./.dockerignore",
+		".dockerignore/x", "./.dockerignore/a/b", "docker-compose.yml/x", "docker-compose.yml/a/b"} {
 		if !mooringOwnedPath(p) {
 			t.Errorf("mooringOwnedPath(%q) = false", p)
 		}
 	}
-	for _, p := range []string{"sub/docker-compose.yml", "docker-compose.yaml", ".mooringx", "app/.mooring/x", "compose.yml"} {
+	for _, p := range []string{"sub/docker-compose.yml", "docker-compose.yaml", ".mooringx", "app/.mooring/x", "compose.yml", "sub/.dockerignore", ".dockerignorex",
+		".dockerignorex/y", "docker-compose.ymlx/y", "sub/.dockerignore/x", "sub/docker-compose.yml/x"} {
 		if mooringOwnedPath(p) {
 			t.Errorf("mooringOwnedPath(%q) = true", p)
 		}
@@ -854,19 +908,49 @@ func TestMooringOwnedPath(t *testing.T) {
 	os.MkdirAll(filepath.Join(rd, ".mooring"), 0o700)
 	os.WriteFile(filepath.Join(rd, ".mooring", "f"), []byte("managed\n"), 0o600)
 	os.WriteFile(filepath.Join(rd, "old.js"), []byte("x\n"), 0o644)
-	n := removeDeletedTrackedFiles([]string{"docker-compose.yml", ".mooring/f", "old.js"}, nil, rd)
-	if n != 1 {
-		t.Errorf("removed %d files, want 1 (only old.js)", n)
+	os.WriteFile(filepath.Join(rd, ".dockerignore"), []byte("mooring's\n"), 0o644)
+	n, err := git.RemoveDeleted(rd, []string{"docker-compose.yml", ".mooring/f", "old.js", ".dockerignore"}, nil, mooringOwnedPath)
+	if err != nil || n != 1 {
+		t.Errorf("removed %d files (%v), want 1 (only old.js)", n, err)
 	}
-	for _, f := range []string{"docker-compose.yml", ".mooring/f"} {
+	for _, f := range []string{"docker-compose.yml", ".mooring/f", ".dockerignore"} {
 		if _, err := os.Stat(filepath.Join(rd, f)); err != nil {
 			t.Errorf("%s was pruned: %v", f, err)
 		}
 	}
 }
 
+// A commit with a .dockerignore or docker-compose.yml DIRECTORY puts nothing there: Mooring owns those names and
+// everything under them, so the checkout leaves them out and Mooring's own root .dockerignore can still be
+// written (a directory left there would fail every later deploy of a build app).
+func TestCheckoutLeavesOutEverythingUnderMooringsNames(t *testing.T) {
+	m := newMountDeploy(t)
+	m.sha = gitObjStoreFixtureFiles(t, m.e.srv.gitObjectDir("shop"), map[string]string{
+		"mooring.yaml":           mountReleaseYAML("          - {source: data, target: /data}\n"),
+		".dockerignore/x":        "planted\n",
+		"docker-compose.yml/a/y": "planted\n",
+		"app.txt":                "kept\n",
+	})
+	m.cfg = configureRepo(t, m.e, "shop", m.sha)
+	if _, err := m.e.srv.deployRepoApp(context.Background(), m.cfg, m.sha, "manual", "operator", false, true, m.onLine); err != nil {
+		t.Fatalf("deploy: %v\n%s", err, m.output())
+	}
+	for _, p := range []string{".dockerignore", "docker-compose.yml"} {
+		if _, err := os.Lstat(filepath.Join(m.rd, p)); !os.IsNotExist(err) {
+			t.Errorf("%s must not exist in the run dir: %v\n%s", p, err, m.output())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(m.rd, "app.txt")); err != nil {
+		t.Fatalf("the commit's other files are checked out: %v", err)
+	}
+	if err := writeRootDockerignore(m.rd, withMooringIgnoreLines(nil), nil); err != nil {
+		t.Fatalf("Mooring's root .dockerignore must still be writable: %v", err)
+	}
+}
+
 // A repo shipping its own docker-compose.yml must never become the file Mooring runs: here the checkout
-// fails on a later entry, and the run dir still holds the previously generated compose.
+// fails on a later entry, the app's compose file is still the previously generated one, and the repo's
+// file never lands in the run dir.
 func TestFailedCheckoutKeepsTheGeneratedCompose(t *testing.T) {
 	p := newPacedServer(t, map[string]string{"api": "nginx:1.27", "cache": "redis:7", "db": "postgres:16", "web": "caddy:2"}, nil)
 	p.sha = gitObjStoreFixtureFiles(t, p.e.srv.gitObjectDir("shop"), map[string]string{
@@ -880,13 +964,16 @@ func TestFailedCheckoutKeepsTheGeneratedCompose(t *testing.T) {
 		t.Fatal(err)
 	}
 	const generated = "name: shop\nservices: {}\n"
-	if err := os.WriteFile(filepath.Join(rd, "docker-compose.yml"), []byte(generated), 0o644); err != nil {
+	if err := p.e.srv.writeComposeFile("shop", []byte(generated)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := p.deploy(false); err == nil || !strings.Contains(err.Error(), "checkout") {
 		t.Fatalf("deploy should fail at the checkout, got %v", err)
 	}
-	if b, _ := os.ReadFile(filepath.Join(rd, "docker-compose.yml")); string(b) != generated {
-		t.Fatalf("the repo's docker-compose.yml replaced the generated one:\n%s", b)
+	if b, _ := os.ReadFile(appComposeFile(p.e.srv, "shop")); string(b) != generated {
+		t.Fatalf("the app's compose file changed:\n%s", b)
+	}
+	if b, err := os.ReadFile(filepath.Join(rd, "docker-compose.yml")); err == nil {
+		t.Fatalf("the repo's docker-compose.yml landed in the run dir:\n%s", b)
 	}
 }

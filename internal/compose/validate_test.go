@@ -125,11 +125,10 @@ func TestInterpolationResolvedBeforeValidation(t *testing.T) {
 	mustReject(t, y3, Env{"DATADIR": "/opt/elsewhere"}, "escapes the app directory")
 }
 
+// env_file is not a key the generator writes, so it is refused; its path is still judged.
 func TestEnvFileConfinement(t *testing.T) {
-	mustReject(t, "services:\n  web:\n    image: x\n    env_file: /etc/shadow\n", nil, "env_file")
-	if r := validate(t, "services:\n  web:\n    image: x\n    env_file: ./.env\n", nil); !r.OK() {
-		t.Errorf("env_file under run_dir rejected: %s", r.Error())
-	}
+	mustReject(t, "services:\n  web:\n    image: x\n    env_file: /etc/shadow\n", nil, "env_file bind source \"/etc/shadow\" resolves to a forbidden host path")
+	mustReject(t, "services:\n  web:\n    image: x\n    env_file: ./.env\n", nil, "env_file is not allowed")
 }
 
 func TestInvalidYAMLRejected(t *testing.T) {
@@ -224,8 +223,9 @@ func TestRejectsReservedHostPortsIPv6(t *testing.T) {
 func TestBuildContextConfinement(t *testing.T) {
 	ok := []string{
 		"services:\n  web:\n    build:\n      context: .\n      dockerfile: .mooring/Dockerfile.web\n",
-		"services:\n  web:\n    build: ./sub\n",
 	}
+	// The short form is not what Mooring writes (refused since the build allowlist).
+	mustReject(t, "services:\n  web:\n    build: ./sub\n", nil, "build must be the form Mooring writes")
 	for _, y := range ok {
 		if r := ValidateBytes([]byte(y), Env{}, "/srv/app", Options{}); !r.OK() {
 			t.Errorf("a confined build context must pass: %v\n%s", r.Violations, y)

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/daboss2003/mooring/internal/audit"
@@ -25,6 +26,90 @@ type backupRow struct {
 	Location string // "local" | "local+s3"
 }
 
+// BackupS3Status is the state of the backups.s3 destination, for the Backups page's status line.
+// Sentence and Hint are plain operator text (s3.Explain's): never a provider's response, a
+// credential or an object key.
+type BackupS3Status struct {
+	Configured bool // backups.s3 is set
+	Bucket     string
+	Endpoint   string
+	Checked    bool      // a check has finished since Mooring started, or the uploads have shown the bucket's state
+	OK         bool      // the bucket can be used
+	At         time.Time // when that was last learned
+	Sentence   string    // not OK: what is wrong. OK: a warning that doesn't stop uploads, or ""
+	Hint       string    // what to do about Sentence
+	// The last upload failed and none has worked since (zero and "" otherwise). One failed upload
+	// does not make the bucket not OK.
+	UploadFailedAt time.Time
+	UploadProblem  string
+}
+
+// backupS3View is the status line as the template renders it. State is one of "off" (backups.s3
+// not set), "pending" (not checked yet), "ok" and "failing".
+type backupS3View struct {
+	State    string
+	Detail   bool // the viewer may see the bucket, the endpoint and the problem's text (see summary)
+	Bucket   string
+	Endpoint string
+	At       int64  // unix seconds; the "ts" template renders it localised
+	Problem  string // failing: what is wrong; ok: a warning, or ""
+	Hint     string
+	// The last upload failed and none has worked since. Not set while failing: Problem says it.
+	UploadFailed   bool
+	UploadFailedAt int64  // unix seconds
+	UploadProblem  string // what went wrong; "" for a viewer without Detail
+}
+
+func backupS3ViewOf(src func() BackupS3Status) backupS3View {
+	if src == nil {
+		return backupS3View{State: "off"}
+	}
+	st := src()
+	if !st.Configured {
+		return backupS3View{State: "off"}
+	}
+	v := backupS3View{State: "pending", Detail: true, Bucket: st.Bucket, Endpoint: st.Endpoint}
+	if !st.UploadFailedAt.IsZero() && (!st.Checked || st.OK) {
+		v.UploadFailed, v.UploadFailedAt = true, st.UploadFailedAt.Unix()
+		if v.UploadProblem = endSentence(st.UploadProblem); v.UploadProblem == "" {
+			v.UploadProblem = "the request to the bucket failed."
+		}
+	}
+	if !st.Checked {
+		return v
+	}
+	v.At = st.At.Unix()
+	v.Problem, v.Hint = endSentence(st.Sentence), endSentence(st.Hint)
+	v.State = "ok"
+	if !st.OK {
+		v.State = "failing"
+		if v.Problem == "" {
+			v.Problem = "the last request to the bucket failed."
+		}
+	}
+	return v
+}
+
+// summary is v for a role without "admin": the state only, and that the last upload failed. The
+// bucket, the endpoint and the problems' texts (they name the bucket) are what the admin-only Security page shows for the
+// archive bucket, so the Backups page, which every role can open, shows them to the same roles.
+func (v backupS3View) summary() backupS3View {
+	out := backupS3View{State: v.State, At: v.At, UploadFailed: v.UploadFailed}
+	if v.Problem != "" {
+		out.Problem = "a problem" // the template shows only that there is one
+	}
+	return out
+}
+
+// endSentence is s ending in a full stop (or its own closing punctuation).
+func endSentence(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.HasSuffix(s, ".") || strings.HasSuffix(s, "!") || strings.HasSuffix(s, "?") {
+		return s
+	}
+	return s + "."
+}
+
 func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 	if s.backups == nil {
 		notFound(w)
@@ -35,7 +120,11 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 		CSRFToken:     CSRFToken(r.Context()),
 		Username:      sessionUser(r),
 		BackupEnabled: s.backups.Available(),
+		BackupS3:      backupS3ViewOf(s.backupS3),
 		Error:         r.URL.Query().Get("err"),
+	}
+	if !s.canAdmin(data.Username) {
+		data.BackupS3 = data.BackupS3.summary()
 	}
 	recs, err := s.backups.List(r.Context())
 	if err != nil {

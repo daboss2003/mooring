@@ -2,50 +2,161 @@
 
 Mooring evaluates detection rules over every [security log](./security-logs.md) event as it is
 collected. A rule that matches records a **detection**; high and critical detections are also sent
-to your [alert channels](./alerting.md). A built-in pack of rules covers SSH, sudo and su, host
-account changes, Fail2Ban, Mooring's own sign-ins and API tokens, the edge, and the security events
-your app writes. Each built-in rule is tagged with the MITRE ATT&CK® techniques it detects. You can
-switch rules off, tune them, snooze them, and add your own. Only an **owner** can see detections
-and change rules.
+to your [alert channels](./alerting.md). This page covers reviewing detections, tuning and
+snoozing the 49 built-in rules, writing your own rules, and the reference for rule types, the rule
+pack and the alerts.
 
-Detection runs whenever security logs are on. It is **on by default**.
+Detection is on by default. Only an **owner** can see detections and change rules; every change
+on the Rules page is recorded in Mooring's audit log.
 
-See also: [Security logs](./security-logs.md) · [Security incidents](./security-incidents.md) · [Log patterns](./security-patterns.md) · [Automated response](./security-responses.md) · [Alerts](./alerting.md) · [App Ops Interface alerts](./app-ops-interface.md#alerts)
+Before you start: security logs are collecting (see
+[Check that collection works](./security-logs.md#check-that-collection-works)). To receive alerts,
+at least one alert channel is enabled.
 
 ---
 
+## Review a detection
+
+1. Open **Security logs** in the sidebar, then the **Detections** tab (`/security/detections`).
+   Detections are listed most recently seen first, 50 a page. The first page updates every 30
+   seconds.
+2. Narrow the list with **Severity**, **Rule**, **App**, **From (UTC)** and **To (UTC)**, then
+   select **Filter**.
+3. Select a detection. Its page shows the **Summary** (severity, rule, MITRE ATT&CK® techniques,
+   key, app, first and last time, event count) and the **Evidence**: up to 10 of the events behind
+   it.
+4. Select **Find related events** to search the Security logs for the rule's events of that key,
+   from a minute before the first to a minute after the last. **Find in Security logs** on an
+   evidence row opens that one event.
+5. Read **Responses** for what [automated response](./security-responses.md) did or recommends
+   about the detection (its 50 newest responses).
+
+What the page shows:
+
+| You see | Meaning |
+|---|---|
+| `No detections` | None of the rules has fired. |
+| The badge **Snoozed** | The rule was snoozed: the detection is recorded, not sent to the alert channels. |
+| The badge **Muted** | A [false-positive mute](./security-incidents.md#mark-a-false-positive) covers the rule and key: no alert and no incident. |
+| `browser` or `browser-like agent` on an evidence event | See [Requests sent by a browser](./security-responses.md#requests-sent-by-a-browser). |
+| **View the log pattern** in place of **Find related events** | A [log pattern](./security-patterns.md) detection. |
+| **Detection is off** | Set `security_logs.detection.enabled: true`, with security logs on, and restart Mooring. If it is already on, Mooring's startup log says why detection did not start. |
+
+A detection that concerns an account or an address is also part of an
+[incident](./security-incidents.md).
+
+## Tune a built-in rule
+
+1. Open the **Rules** tab (`/security/rules`) and select **Edit** on the rule under **Built-in
+   rules**.
+2. Under **Settings**, change what the rule has: **Enabled**, **Severity**, **Count**, **Window**,
+   **Factor**, **Learning period**, **Speed**. The ranges are in [Rule types](#rule-types); for
+   the `baseline.*` rules in [Baselines](#baselines); for the `pattern.*` rules in
+   [Log patterns](./security-patterns.md#rules).
+3. Select **Save rule**. The Rules page shows `Saved <name>.` and the change takes effect at once.
+4. To undo, select **Reset** on the rule's row: `Reset <name> to its built-in values.` Reset also
+   puts the rule's default response back.
+
+When the rule is not saved, the page says why, for example
+`The rule was not saved: the count must be between 1 and 100000`.
+
+- A built-in rule's query, type, group-by and field can't be changed.
+- Tuning keeps what a rule has counted and learned.
+- A stored setting of a built-in rule that is no longer valid (for example after an upgrade
+  changed a range) is not used: that setting has its default value, and the rule's other stored
+  settings are kept.
+- The **Automated response** section of the Edit page is described in
+  [Set the response of a rule](./security-responses.md#set-the-response-of-a-rule).
+
+## Snooze a rule
+
+A snoozed rule keeps recording detections, marked **Snoozed**, and sends no alert for them.
+
+1. On the **Rules** tab, select **Snooze** on the rule's row, then `1 h`, `24 h` or `7 d`. The
+   page shows `<name> is snoozed until <time> UTC: its detections are recorded, not sent to the
+   alert channels.`
+2. To end it early, select **Clear**: `Cleared the snooze on <name>.`
+
+## Add a custom rule
+
+1. Run the rule's search on the **Security logs** page first, to see which events it matches.
+2. Open the **Rules** tab and select **New custom rule**.
+3. Fill in the form. Example: **ID** `admin-probe`, **Name** `Admin path probing`, **Type**
+   `Threshold: at least N events in a window`, **Search** `src:edge f.path:/admin*`, **Group by**
+   `ip`, **Count** `20`, **Window** `10m`, **Severity** `Medium`.
+4. Select **Create rule**. The rule is listed under **Custom rules** as **On** and is evaluated
+   from then on.
+5. To give it a response, open its **Edit** page afterwards (see
+   [Set the response of a rule](./security-responses.md#set-the-response-of-a-rule)). The new-rule form has
+   no response setting.
+
+To remove a custom rule, select **Delete** on its row: `Deleted the custom rule.`
+
+| Field | Limits |
+|---|---|
+| ID | Saved as `custom.` and a slug: lowercase letters, digits and `-`, starting with a letter or digit, at most 48 characters (`custom.admin-probe`). |
+| Name | Required, plain text, at most 80 bytes. |
+| Description | At most 500 bytes. |
+| Type and parameters | Any type except `baseline`. See [Rule types](#rule-types). |
+| Search, Then | The [search syntax](./security-logs.md#search): at most 2 KiB and 32 terms each. A value for a personal-data field is typed in clear (`actor:alice@example.com`) and matched against its hash. |
+| Group by, Field | `ip`, `actor`, `app`, `kind`, `geo.cc`, `geo.asn`, `f.<name>`; group-by may be empty. |
+| Severity | `low`, `medium`, `high` or `critical`. |
+| MITRE ATT&CK® techniques | Up to 8 technique IDs (`T1110`, `T1110.001`). |
+
+- At most 100 custom rules. A rule that doesn't validate is refused:
+  `The rule was not saved: <reason>`. An ID in use is refused:
+  `A rule with the ID <id> already exists. Pick another ID, or edit that rule.`
+- Changing a custom rule's type, query, closing query, group-by or field starts its counts again.
+- A stored custom rule that no longer validates (for example a query field a later release
+  renamed) is listed switched off, with its description replaced by
+  `stored rule is invalid: <reason>`. It is not evaluated, counts toward the 100, and can be
+  edited or deleted.
+
 ## How rules are evaluated
 
-- Every event is evaluated after redaction: the actor, emails, phone numbers and other personal data
-  are keyed hashes, as stored. A rule's query is written with clear values and matches the hashes,
-  as on the Security logs page (see [Search](./security-logs.md#search)).
+- Every event is evaluated after redaction: the actor, emails, phone numbers and other personal
+  data are keyed hashes, as stored. A rule's query is written with clear values and matches the
+  hashes, as on the Security logs page.
 - Windows use each event's own timestamp (`ts`). Events older than 24 hours or more than 5 minutes
   ahead of the server clock are stored and searchable but not evaluated (for example a backlog of
   host log lines read after Mooring was stopped).
-- A host log line `message repeated N times: [ … ]` counts as N events (at most 1000). In app and
-  edge events, an `f.repeated` field counts as one event.
+- A host log line `message repeated N times: [ … ]` counts as N events (at most 1000) for a
+  `threshold`, `anomaly` or `sequence` rule. In app and edge events, an `f.repeated` field counts
+  as one event.
 - A `sudo`, `su` or `passwd` line from the systemd journal that its sender couldn't have written
-  (`f.sender_mismatch: true`, see [Host log access](./security-logs.md#host-log-access)) counts for no host rule except
-  `host.forged_log_line`.
-- `siem.*` events (detections, dropped events, archive failures) are never evaluated.
+  (`f.sender_mismatch: true`, see [Host log access](./security-logs.md#host-log-access)) counts
+  for no host rule except `host.forged_log_line`.
+- Events with `src` `siem` (detections, incidents, responses, dropped events) are never evaluated.
 - Rules that use a location or a threat-intelligence list (`geo.cc`, the travel rules, `list:`)
-  need the enrichment feeds; without them, an event has no `geo` and those rules don't match it.
+  need the [enrichment feeds](./security-logs.md#enrichment); without them, an event has no `geo`
+  and those rules don't match it.
 
 ## Rule types
 
-Every rule has a query (the events it counts, in the [search syntax](./security-logs.md#search))
-and a group-by field: state is kept, and detections are recorded, per value of that field (per
-address, per actor, …). An event without the group-by field is skipped.
+Every rule has a query (the events it counts) and a group-by field: state is kept, and detections
+are recorded, per value of that field (per address, per actor, …). An event without the group-by
+field is skipped.
 
 | Type | Fires when | Parameters |
 |---|---|---|
 | `threshold` | At least `count` matching events for one key within `window`. | `count` 1–100000, `window` 1m–7d |
 | `distinct` | At least `count` different values of `field` for one key within `window`. | `field`, `count` 1–1000, `window` 1m–7d |
-| `new_value` | An event for a known key has a value of `field` not seen for that key before. A key seen for the first time is learned without firing. Values are learned for `learn` after the rule's first matching event before any fires. | `field`, `learn` 0–30d |
-| `anomaly` | At least `count` matching events for one key within `window`, and more than `factor` times the key's usual count per `window`. The usual count is the key's average per hour over its last 7 days (before the current window), scaled to the window; a key without earlier events has a usual count of 0. The rule fires only once `learn` has passed since its first matching event. | `count` 1–100000, `window` 1m–24h, `factor` 1.5–1000, `learn` 0–30d |
-| `travel` | Two consecutive matching events of one key come from IP locations more than 500 km apart, at a speed above `speed_kmh` for the time between them. Events without a location are skipped. | `speed_kmh` 100–20000 |
-| `sequence` | At least `count` events matching the query, then one matching the closing query (`then`), for one key within `window`. A closing event starts the key's count again from zero, whether or not the rule fired. | `then`, `count` 1–1000, `window` 1m–7d |
-| `baseline` | Built-in rules only. Learns each key's usual behaviour and fires on a departure from it; see [Baselines](#baselines) and, for the `pattern.*` rules, [Log patterns](#log-patterns). | per rule, see [Baselines](#baselines) and [Log patterns](./security-patterns.md#rules) |
+| `new_value` | An event for a known key has a value of `field` not seen for that key before. | `field`, `learn` 0–30d |
+| `anomaly` | At least `count` matching events for one key within `window`, and more than `factor` times the key's usual count per `window`. | `count` 1–100000, `window` 1m–24h, `factor` 1.5–1000, `learn` 0–30d |
+| `travel` | Two consecutive matching events of one key come from IP locations more than 500 km apart, at a speed above `speed_kmh` for the time between them. | `speed_kmh` 100–20000 |
+| `sequence` | At least `count` events matching the query, then one matching the closing query (`then`), for one key within `window`. | `then`, `count` 1–1000, `window` 1m–7d |
+| `baseline` | Built-in rules only: learns each key's usual behaviour and fires on a departure from it. | per rule, see [Baselines](#baselines) |
+
+- `new_value`: a key seen for the first time is learned without firing. Values are learned for
+  `learn` after the rule's first matching event before any fires.
+- `anomaly`: the usual count is the key's average per hour over its last 7 days (before the
+  current window), scaled to the window; a key without earlier events has a usual count of 0. The
+  rule fires only once `learn` has passed since its first matching event.
+- `travel`: events without a location are skipped.
+- `sequence`: a closing event starts the key's count again from zero, whether or not the rule
+  fired. An event that matches both queries is the closing event.
+- After a `threshold`, `distinct`, `anomaly` or `sequence` rule fires for a key, its count for
+  that key starts again from zero.
 
 Group-by and field names: `ip`, `actor`, `app`, `kind`, `geo.cc`, `geo.asn`, `f.<name>` (a key of
 `f`), or empty for the whole rule (group-by only).
@@ -55,10 +166,10 @@ Group-by and field names: `ip`, `actor`, `app`, `kind`, `geo.cc`, `geo.asn`, `f.
 - `f.host`: the value is lowercased, without a port or a trailing dot (`Shop.Example.com:443` is
   `shop.example.com`).
 
-After a `threshold`, `distinct`, `anomaly` or `sequence` rule fires for a key, its count for that
-key starts again from zero.
-
 ## Built-in rules
+
+All built-in rules are on by default. The default responses of the rules that have one are in
+[Default responses](./security-responses.md#default-responses).
 
 | ID | Detects | Type | Default | Severity | MITRE ATT&CK |
 |---|---|---|---|---|---|
@@ -112,17 +223,17 @@ key starts again from zero.
 | `pattern.spike` | Far more lines of a known log template in a short time than usual at that time of day on the previous days. | `baseline` | 100 lines in 10m and 5× usual per template; the template is 3d old | medium | |
 | `pattern.churn` | An app service's (or the host's) logs make new templates faster than the limits allow. | `baseline` | 1 line past the limits per app service | medium | |
 
-All built-in rules are on by default. The `app.*` rules match the event names in
-[Security events from your app](./security-logs.md#security-events-from-your-app): `auth.login`,
-`admin.login`, `auth.mfa_failed`, `admin.mfa_failed`, `user.role_changed`, `admin.role_changed`,
-`apikey.created`, `device.auth_failed` and `device.shell_opened`, with `outcome`, `ip` and the
-account (`actor_id`, else `account`).
+The `app.*` rules need the events described in
+[Log security events from your app](./security-logs.md#log-security-events-from-your-app), with
+`outcome`, `ip` and the account (`actor_id`, else `account`). Their queries match any app kind
+that contains `.login`, `.mfa_failed` or `.role_changed`, and the kinds `auth.login`,
+`admin.login`, `apikey.created`, `device.auth_failed` and `device.shell_opened`.
 
 Each attempt is counted once:
 
 - An SSH login that fails with a password (`f.method` `password` or `keyboard-interactive`) is one
-  attempt. A failure with `publickey`, `none`, `hostbased` or GSSAPI is not counted: a client tries
-  each key it has, and `none` is the first request of every login.
+  attempt. A failure with `publickey`, `none`, `hostbased` or GSSAPI is not counted: a client
+  tries each key it has, and `none` is the first request of every login.
 - An SSH attempt for a user name that doesn't exist logs `ssh.invalid_user`, `ssh.login` failures
   (`f.invalid: true`; `none`, then the password) and `ssh.disconnect`. `ssh.bruteforce` counts the
   `ssh.invalid_user` event, once per connection. `ssh.spray` counts the names on
@@ -131,13 +242,14 @@ Each attempt is counted once:
   own line. `sudo.failures` counts only the second. `sudo -n` without a cached password
   (`a password is required`) is not counted.
 
-Threat-intelligence lists: each list has its own rules (`list:spamhaus-drop`, `list:dshield`), and
-an address on several lists fires the rules of each. An address on the Tor exit list
-(`list:tor-exit`) fires only the sign-in rules: `ssh.login_tor` and `mooring.login_tor` (medium),
-and `app.admin_tor_login` (high). An address that is a Tor exit and on the Spamhaus DROP or DShield
-list fires those lists' rules too.
+Threat-intelligence lists:
 
-The queries:
+- Each list has its own rules (`list:spamhaus-drop`, `list:dshield`), and an address on several
+  lists fires the rules of each.
+- An address on the Tor exit list (`list:tor-exit`) fires only the sign-in rules: `ssh.login_tor`
+  and `mooring.login_tor` (medium), and `app.admin_tor_login` (high).
+
+### Rule queries
 
 | ID | Query | Closing query (`then`) |
 |---|---|---|
@@ -192,30 +304,31 @@ The queries:
 | `pattern.churn` | `-src:edge -src:mooring` |  |
 
 The `pattern.*` rules are evaluated on the lines the log-pattern miner takes, not on their query
-(see [Log patterns](#log-patterns)); the query is what **Related events** searches.
+(see [Log patterns](./security-patterns.md#rules)).
 
 ## Baselines
 
 The `baseline.*` rules learn what is usual for each key and fire when an event, or an hour,
-departs from it. Type `baseline` is for the built-in rules only: a custom rule can't use it. Like
-the other built-in rules they can be switched off, snoozed and tuned (the parameters below).
+departs from it. A custom rule can't use type `baseline`. Like the other built-in rules they can
+be switched off, snoozed and tuned (the parameters below).
 
+- Nothing fires while a key is learning.
 - Hours are in the server's local time zone. The sign-in and sudo/su baselines learn the hour of
   the day, weekdays (Monday to Friday) and weekend days (Saturday and Sunday) apart; the traffic
   baselines learn the hour of the week, Sunday to Saturday. `03:00 Tue` is Tuesday 03:00–04:00.
 - When the server's time zone changes, what was learned per hour is cleared and learned again; the
   countries, networks, clients, programs and target users learned are kept. Zones with the same
   UTC offsets from 2025 to 2035 (`Europe/Berlin` and `Europe/Paris`) count as one zone.
-- Nothing fires while a key is learning.
-- What the rules have learned survives a restart (see [Storage and retention](#storage-and-retention)).
-  After an upgrade that changes how a baseline reads events (for example how client families are
-  named), what that baseline learned is discarded and learned again.
+- What the rules have learned survives a restart. After an upgrade that changes how a baseline
+  reads events (for example how client families are named), what that baseline learned is
+  discarded and learned again.
 
 ### Unusual sign-in
 
 `baseline.signin_unusual` learns per account from its successful sign-ins: SSH logins, Mooring
 sign-ins and an app's `auth.login` and `admin.login` events (any kind containing `.login`, except
 kinds containing `.login_` such as `mooring.login_lockout`).
+
 Accounts of different systems are learned apart: the server user `alice` (SSH), the Mooring user
 `alice` and an app's account `alice` each have their own pattern, an app's accounts per app.
 
@@ -223,29 +336,42 @@ Each sign-in is compared with the account's pattern in three ways:
 
 | Departure | When |
 |---|---|
-| new place | The address's country (`geo.cc`), its network (`geo.asn`), or both, were not seen for the account. A new country and a new network in one sign-in are one departure; the reasons name both (`new country NG, new network AS37148`). |
+| new place | The address's country (`geo.cc`), its network (`geo.asn`), or both, were not seen for the account. A new country and a new network in one sign-in are one departure. |
 | new client | The client family of the event's `ua` field was not seen for the account. |
-| unusual hour | The account has at least 20 sign-ins counted by hour, and the local hour before, the hour and the hour after hold together less than 1 in 50 of the sign-ins, each hour's counted as a share of its own kind of day's: weekdays' or weekend days'. While a kind of day has fewer than 20 sign-ins, its hour counts as the same hour on both kinds of day, as a share of all sign-ins: a 10:00 habit on weekdays is usual on a Saturday until the weekend has 20 sign-ins of its own. At midnight the next or previous hour can be of the other kind of day: Friday 23:00 is next to Saturday 00:00, Sunday 23:00 to Monday 00:00. An hour that a clock change repeats has the same neighbours both times. |
+| unusual hour | The local hour, the hour before and the hour after hold together less than 1 in 50 of the account's sign-ins. |
 
-The rule fires when a sign-in departs in at least `count` ways, once the account has signed in
-at least 3 times and its first sign-in is `learn` ago or more. A country, network or client is
-compared only when the account has one learned: a sign-in without a location (no GeoIP database)
-or without a `ua` field departs in none of those ways, and an account's first country, network or
-client never departs. The 20 sign-ins for the hour are counted again from 0 after a time-zone
-change. Every sign-in is learned, including the ones that fire. When an app is deleted, what the
-rule learned of the app's accounts is deleted with it, and the app's sign-ins are not learned for
-10 minutes after. After a start, what it learned of apps that no longer exist is deleted, as for
-[mutes](./security-incidents.md#false-positives-and-mutes).
-
-The client family is the User-Agent's client and system, without versions: `Chrome on Windows`,
-`Firefox on Linux`, `Safari on iOS`, `okhttp on Android`, `curl`, `Python`, `Go`; any other client
-is its first product name (`myapp on iOS`), or `other`. Mooring's sign-ins carry the browser's
-User-Agent; SSH logins have none. An app can log a `ua` field with the User-Agent on its
-`auth.login` and `admin.login` events.
+The rule fires when a sign-in departs in at least `count` ways, once the account has signed in at
+least 3 times and its first sign-in is `learn` ago or more.
 
 ```
 alice — unusual sign-in: new country NG, new network AS37148 (Example ISP), unusual hour (03:00 Tue)
 ```
+
+- A country, network or client is compared only when the account has one learned: a sign-in
+  without a location (no GeoIP database) or without a `ua` field departs in none of those ways,
+  and an account's first country, network or client never departs.
+- Every sign-in is learned, including the ones that fire.
+- The client family is the User-Agent's client and system, without versions: `Chrome on Windows`,
+  `Firefox on Linux`, `Safari on iOS`, `okhttp on Android`, `curl`, `Python`, `Go`; any other
+  client is its first product name (`myapp on iOS`), or `other`.
+- Mooring's sign-ins carry the browser's User-Agent; SSH logins have none. An app can log a `ua`
+  field with the User-Agent on its `auth.login` and `admin.login` events.
+- When an app is deleted, what the rule learned of the app's accounts is deleted with it, and the
+  app's sign-ins are not learned for 10 minutes after. After a start, what it learned of apps that
+  no longer exist is deleted.
+
+The unusual hour:
+
+- It needs at least 20 sign-ins of the account counted by hour. The count starts again from 0
+  after a time-zone change.
+- Each hour's sign-ins are counted as a share of its own kind of day's: weekdays' or weekend
+  days'.
+- While a kind of day has fewer than 20 sign-ins, its hour counts as the same hour on both kinds
+  of day, as a share of all sign-ins: a 10:00 habit on weekdays is usual on a Saturday until the
+  weekend has 20 sign-ins of its own.
+- At midnight the next or previous hour can be of the other kind of day: Friday 23:00 is next to
+  Saturday 00:00, Sunday 23:00 to Monday 00:00. An hour that a clock change repeats has the same
+  neighbours both times.
 
 | Parameter | Default | Range |
 |---|---|---|
@@ -258,40 +384,45 @@ so app accounts never take the places of Mooring's or the server's; per account 
 
 ### Traffic surge and drop
 
-`baseline.traffic_surge` and `baseline.traffic_drop` learn per host name an edge route serves
-(`f.host`; requests with any other `Host` header are not counted) the requests and the server
-errors (status 500 and above) in each hour. Every host name a catch-all route (`subdomain: "*"`)
-serves counts as one, `*.<apex>`: `a.example.com` and `b.example.com` under a catch-all route for
-`example.com` are both counted as `*.example.com`. For each hour of the week, the counts of the
-last 4 weeks are kept. When an hour has ended (2 minutes after, so late access log lines still
-count), its counts are compared with the median of the earlier weeks' counts for the same hour of
-the week; of an even number of weeks (2 or 4), `baseline.traffic_drop` compares with the lower of
-the two middle counts and `baseline.traffic_surge` with the higher:
+`baseline.traffic_surge` and `baseline.traffic_drop` learn, per host name an edge route serves
+(`f.host`), the requests and the server errors (status 500 and above) in each hour. For each hour
+of the week, the counts of the last 4 weeks are kept.
+
+When an hour has ended (2 minutes after, so late access log lines still count), its counts are
+compared with the median of the earlier weeks' counts for the same hour of the week:
 
 - `baseline.traffic_surge` fires when the hour had at least `count` requests and at least
   `factor` times the usual requests, or at least `count` ÷ 4 server errors (at least 1) and at
   least `factor` times the usual server errors.
 - `baseline.traffic_drop` fires when the usual requests are at least `count` and the hour had at
   most the usual requests ÷ `factor`.
-
-An hour of the week is compared once it has counts for `learn` ÷ 7 days earlier weeks (rounded
-up; 2 by default). Only hours Mooring watched whole are counted: not the hour Mooring started in
-or the hour a host name was first seen in, not hours Mooring was stopped, not hours before
-the edge's routes were first read after a start, and not hours both rules were switched off. In
-an hour in which events were dropped before the rules saw them (the detection queue was full),
-the counts are a lower bound: `baseline.traffic_surge` still compares it, `baseline.traffic_drop`
-doesn't, and it is not learned. A host name is forgotten when the next hour ends after its route
-is removed or a catch-all route serves it instead, and after 672 watched hours (4 weeks) in a row
-without a request; until the edge's routes are read after a start, none is forgotten. A
-departure in consecutive hours updates one detection. Both rules count the same requests.
-
-Hours are counted from UTC and shown in the server's local time with their start and end:
-`10:00–11:00 Tue`, or `09:30–10:30 Tue` in a zone half an hour off UTC.
+- Of an even number of weeks (2 or 4), `baseline.traffic_drop` compares with the lower of the two
+  middle counts and `baseline.traffic_surge` with the higher.
+- An hour of the week is compared once it has counts for `learn` ÷ 7 days earlier weeks (rounded
+  up; 2 by default).
+- A departure in consecutive hours updates one detection. Both rules count the same requests.
 
 ```
 host shop.example.com — 2400 requests (usually about 300) and 180 server errors (usually about 2) in the hour 10:00–11:00 Tue
 host shop.example.com — 12 requests (usually about 900) in the hour 10:00–11:00 Tue
 ```
+
+Which requests and hours count:
+
+- Requests with a `Host` header no route serves are not counted. Every host name a catch-all route
+  (`subdomain: "*"`) serves counts as one, `*.<apex>`: `a.example.com` and `b.example.com` under
+  a catch-all route for `example.com` are both counted as `*.example.com`.
+- Only hours Mooring watched whole are counted: not the hour Mooring started in or the hour a host
+  name was first seen in, not hours Mooring was stopped, not hours before the edge's routes were
+  first read after a start, and not hours both rules were switched off.
+- In an hour in which events were dropped before the rules saw them (the detection queue was
+  full), the counts are a lower bound: `baseline.traffic_surge` still compares it,
+  `baseline.traffic_drop` doesn't, and it is not learned.
+- A host name is forgotten when the next hour ends after its route is removed or a catch-all route
+  serves it instead, and after 672 watched hours (4 weeks) in a row without a request. Until the
+  edge's routes are read after a start, none is forgotten.
+- Hours are counted from UTC and shown in the server's local time with their start and end:
+  `10:00–11:00 Tue`, or `09:30–10:30 Tue` in a zone half an hour off UTC.
 
 | Parameter | Default | Range |
 |---|---|---|
@@ -299,33 +430,36 @@ host shop.example.com — 12 requests (usually about 900) in the hour 10:00–11
 | `factor` | 5 | 1.5–1000 |
 | `learn` | 14d | 7d–28d |
 
-Limits: 1,000 host names (about 7 KB each).
+Limits: 1,000 host names.
 
 ### Unusual sudo or su
 
 `baseline.admin_unusual` learns per server user from their successful `sudo` commands and `su`
-sessions in the host logs (lines with `f.sender_mismatch: true` are left out): the hours of the
-day, weekdays and weekend days apart, the programs (the command's first word without its
-directory: `/usr/bin/systemctl restart web` is `systemctl`) and the target users. Once the user
-has run sudo or su at least 3 times and the first is `learn` ago or more, a sudo or su fires when:
+sessions in the host logs (lines with `f.sender_mismatch: true` are left out):
 
-- its program was not seen for the user (`new program nc`);
-- its target user was not seen for the user (`new target user postgres`).
+- the hours of the day, weekdays and weekend days apart;
+- the programs: the command's first word without its directory (`/usr/bin/systemctl restart web`
+  is `systemctl`);
+- the target users.
 
-When it fires and its target user is `root`, `root at an unusual hour (03:00 Tue)` is added to
-the reasons if the user has at least 20 sudo and su counted by hour and the hour is unusual for
-them as an unusual hour is for a sign-in (see [Unusual sign-in](#unusual-sign-in)). Root at an
-unusual hour never fires alone.
-
-A program or target user is compared only when the user has one learned. An `su` session has no
-program; a sudo line whose fields can't be told apart (`f.ambiguous: true`) has neither a program
-nor a target user. Every sudo and su is learned, including the ones that fire. A program or user
-name with characters other than letters, digits, `.`, `_`, `+` and `-` (or longer than 32 bytes)
-is not shown in the summary (`new program`).
+Once the user has run sudo or su at least 3 times and the first is `learn` ago or more, a sudo or
+su fires when its program was not seen for the user (`new program nc`) or its target user was not
+seen for the user (`new target user postgres`).
 
 ```
 server user alice — unusual sudo or su: new program nc, root at an unusual hour (03:00 Tue)
 ```
+
+- When it fires and its target user is `root`, `root at an unusual hour (03:00 Tue)` is added to
+  the reasons if the user has at least 20 sudo and su counted by hour and the hour is unusual for
+  them, as for a sign-in (see [Unusual sign-in](#unusual-sign-in)). Root at an unusual hour never
+  fires alone.
+- A program or target user is compared only when the user has one learned. An `su` session has no
+  program; a sudo line whose fields can't be told apart (`f.ambiguous: true`) has neither a
+  program nor a target user.
+- Every sudo and su is learned, including the ones that fire.
+- A program or user name with characters other than letters, digits, `.`, `_`, `+` and `-` (or
+  longer than 32 bytes) is not shown in the summary (`new program`).
 
 | Parameter | Default | Range |
 |---|---|---|
@@ -345,17 +479,17 @@ request's path is split at `/`, and each part lowercased, without a trailing `.e
 | admin | A part contains `admin`, or is `manager`, `console` or `actuator`. |
 | error | The status is 400 or above. |
 
-The rule fires when, in the last `window`, the address made at least `count` requests and half
-or more of them were of one kind, at least `factor` times that kind's usual share. The usual share
-is the kind's share of the address's requests before the window. An address fires only once its
-first request is `learn` ago or more and at least `count` of its requests are before the window.
-After it fires, the window's requests are added to the usual mix and the window starts again.
+- The rule fires when, in the last `window`, the address made at least `count` requests and half
+  or more of them were of one kind, at least `factor` times that kind's usual share.
+- The usual share is the kind's share of the address's requests before the window.
+- An address fires only once its first request is `learn` ago or more and at least `count` of its
+  requests are before the window.
+- After it fires, the window's requests are added to the usual mix and the window starts again.
+- Many clients behind one address (a mobile carrier's, an office's) share one mix.
 
 ```
 203.0.113.7 (Lagos, NG; AS37148 Example) — 41 of 50 requests in 10m to sign-in endpoints (usually 2%)
 ```
-
-Many clients behind one address (a mobile carrier's, an office's) share one mix.
 
 | Parameter | Default | Range |
 |---|---|---|
@@ -374,97 +508,20 @@ account or server user with 3 events over a day or more, a host name with a coun
 address with 10 requests before its window, the first an hour ago or more. A dropped key learns
 again from the start.
 
-## Log patterns
-
-The `pattern.*` rules report on the templates that each app service's log lines, and the host's
-unclassified lines, fall into: a template first seen after its source's learning period
-(`pattern.new`, `pattern.new_error`), a spike of a known template (`pattern.spike`), and a source
-that makes new templates faster than the limits allow (`pattern.churn`). They are baseline rules of
-kind `pattern`. What is mined, the templates, the parameters and their ranges, the pattern states
-and the Patterns page are in [Log patterns](./security-patterns.md).
-
-A pattern detection's key is the pattern's ID (for `pattern.churn`, the source). Its summary holds
-no template text. Pattern detections join no incident, and with the default severities send no
-alert.
-
-## Changing a built-in rule
-
-On a built-in rule's **Edit** page it can be switched off and on, and its severity, `count`,
-`window`, `factor`, `learn` and `speed_kmh` changed (within the ranges in [Rule types](#rule-types);
-for the baseline rules, in [Baselines](#baselines); for the `pattern.*` rules, in
-[Log patterns](./security-patterns.md#rules)).
-Its query, type, group-by and field can't be changed. **Reset** puts it back to the defaults above.
-
-**Automated response** sets what [automated response](./security-responses.md) does about the
-rule's detections when `security_logs.response.mode` is `recommend` or `enforce`: nothing, block
-the detection's address at the edge for a length (5m–7d), or sign the Mooring account out of every
-session. The section offers only what the rule's query and group-by allow, and says why when they
-allow nothing. A block is automatic only when the rule's query lets through edge events only, and
-a sign-out needs a query that lets through Mooring's events only, and successful ones only. The
-default responses and the conditions are in
-[Which detections get a response](./security-responses.md#which-detections-get-a-response).
-**Reset** puts the default response back.
-
-**Snooze** (1 hour, 24 hours or 7 days; at most 30 days) keeps a rule's detections recorded but
-sends no alert for them until the snooze ends.
-
-A stored setting of a built-in rule that is no longer valid (for example after an upgrade changed a
-range) is not used: that setting has its default value, and the rule's other stored settings are
-kept.
-
-A change takes effect at once. Tuning keeps what a rule has counted and learned; changing a custom
-rule's type, query, closing query, group-by or field starts it again.
-
-## Custom rules
-
-**New custom rule** on the Rules page creates a rule of any type with your own query.
-
-| Field | Limits |
-|---|---|
-| ID | `custom.` and a slug: lowercase letters, digits and `-`, starting with a letter or digit, at most 48 characters (`custom.admin-from-new-asn`). |
-| Name | Required, plain text, at most 80 bytes. |
-| Description | At most 500 bytes. |
-| Type and parameters | See [Rule types](#rule-types). |
-| Query, closing query | The [search syntax](./security-logs.md#search): at most 2 KiB and 32 terms each. A value for a personal-data field is typed in clear (`actor:alice@example.com`) and matched against its hash. |
-| Group-by, field | `ip`, `actor`, `app`, `kind`, `geo.cc`, `geo.asn`, `f.<name>`; group-by may be empty. |
-| Severity | `low`, `medium`, `high` or `critical`. |
-| MITRE ATT&CK | Up to 8 technique IDs (`T1110`, `T1110.001`). |
-| Automated response | Set on the rule's **Edit** page after the rule is saved; the **New custom rule** form has no response setting. A block (group-by `ip`, a query that matches only `src:edge` or `src:app` events; automatic only with `src:edge` alone) or a sign-out (group-by `actor` or `ip`, a query that matches only Mooring's events, `src:mooring`, and only `out:success`; for a `sequence` rule both queries match only Mooring's events). See [Automated response](./security-responses.md#which-detections-get-a-response). |
-
-At most 100 custom rules. A rule that doesn't validate is refused with the reason.
-
-A stored custom rule that no longer validates (for example a query field a later release renamed)
-is listed on the Rules page switched off, with its description replaced by `stored rule is
-invalid: <reason>`. It is not evaluated, counts toward the 100, and can be edited or deleted.
-
 ## Detections
 
-A detection is one rule firing for one key. While the rule keeps firing for that key, the same
-detection is updated: a firing within the rule's `window` (or 1 hour, when that is longer) after the
-detection's last event adds its events to the count, moves its last time, and adds to its evidence
-(the 10 newest events behind it). A later firing starts a new detection.
+A detection is one rule firing for one key.
 
-A rule whose query lets several sources through (for example Mooring's and the host's events)
-records one detection per source for the same account name: the Mooring user `alice`, the server
-user `alice` and an app's `alice` are different accounts (the
-[scope](./security-incidents.md#entities)). These detections have the same key. Each source's detection has its own alert (one per hour, see
-[Severities and alerts](#severities-and-alerts)); the rule's hourly alert cap covers them together. Detections keyed by an
-address are not split.
-
-A rule records at most 50 new detections per hour of the server clock. Past that, the hour's other
-keys are counted in one detection of the rule with key `*`, whose count is the number of those keys
-(each counted once) and whose summary is:
-
-```
-and 37 more keys this hour (at most 50 new detections per rule an hour)
-```
-
-A key recorded in the hour keeps updating its own detection. The next hour starts again at 0. The
-limit holds across a restart of Mooring within the hour: the hour's count of new detections is
-kept, and the same rollup detection goes on counting, each key still once. At most 100,000 keys
-are remembered for the rollups of all rules in an hour; past that a key is counted at each firing.
-The rollup detection is stored as such: a detection whose key is the value `*` (for example an
-actor named `*`) is a detection of its own and never updates the rollup.
+- While the rule keeps firing for that key, the same detection is updated: a firing within the
+  rule's `window` (or 1 hour, when that is longer) after the detection's last event adds its
+  events to the count, moves its last time, and adds to its evidence (the 10 newest events behind
+  it). A later firing starts a new detection.
+- Updates of a detection show on the page within 10 seconds.
+- A rule whose query lets several sources through (for example Mooring's and the host's events)
+  records one detection per source for the same account name: the Mooring user `alice`, the server
+  user `alice` and an app's `alice` are different accounts (the
+  [scope](./security-incidents.md#entities)). These detections have the same key. Detections
+  keyed by an address are not split.
 
 Each detection has a one-line summary with the key, its location when known, and what happened:
 
@@ -473,8 +530,25 @@ Each detection has a one-line summary with the key, its location when known, and
 ```
 
 The summary holds no message text. Text from events (user names, host names) has control
-characters and `<`, `>`, `@` and `` ` `` removed. Updates of a detection show on the page within 10
-seconds.
+characters and `<`, `>`, `@` and `` ` `` removed.
+
+### Many keys in one hour
+
+A rule records at most 50 new detections per clock hour (UTC). Past that, the hour's other keys
+are counted in one rollup detection of the rule with key `*`, whose count is the number of those
+keys (each counted once) and whose summary is:
+
+```
+and 37 more keys this hour (at most 50 new detections per rule an hour)
+```
+
+- A key recorded in the hour keeps updating its own detection. The next hour starts again at 0.
+- The limit holds across a restart of Mooring within the hour: the hour's count of new detections
+  is kept, and the same rollup detection goes on counting, each key still once.
+- At most 100,000 keys are remembered for the rollups of all rules in an hour; past that a key is
+  counted at each firing.
+- A detection whose key is the value `*` (for example an actor named `*`) is a detection of its
+  own and never updates the rollup.
 
 ### Severities and alerts
 
@@ -485,52 +559,54 @@ seconds.
 | `high` | yes | `warning` |
 | `critical` | yes | `critical` |
 
-A high or critical detection sends a `security_detection` alert to every enabled channel (see
-[Alerts](./alerting.md#host-and-edge-maintenance-alerts)):
+A high or critical detection that is in no [incident](./security-incidents.md) sends a
+`security_detection` alert to every enabled channel (see [Alerts](./alerting.md)). A detection in
+an incident sends none: the incident alerts instead. These join no incident and alert on their
+own: a rollup detection, an [app alert](#app-alerts), and a detection whose key is no account or
+address.
 
-- Target `security-logs`; for an [App Ops Interface alert](./app-ops-interface.md#alerts),
-  `<app>/<service>`.
-- The message is `<rule name>: <summary>`, at most 300 bytes. The dedupe key is
-  `siem:<rule ID>:<key>`; for the rollup detection (key `*`, see [Detections](#detections)) it is
-  `siem-rollup:<rule ID>`; for an account's detection of a rule that lets several sources through
-  it is `siem-acct:<rule ID>:<scope>|<key>`, and the one alert an hour is per rule, key and source.
-- At most one alert per rule and key per hour of the server clock, also when several detections of
-  the key are made at once (a backlog of host log lines read after Mooring was stopped) and across
-  a restart of Mooring. The alert is not resolved.
+| Property | Value |
+|---|---|
+| Target | `security-logs`; for an app alert, `<app>/<service>`. |
+| Message | `<rule name>: <summary>`, at most 300 bytes. |
+| Dedupe key | `siem:<rule ID>:<key>`. |
+| Dedupe key, rollup detection | `siem-rollup:<rule ID>`. |
+| Dedupe key, account of a rule over several sources | `siem-acct:<rule ID>:<scope>\|<key>`; the alert limit is per rule, key and source. |
+| Resolved | Never. |
+
+Limits on alerts:
+
+- At most one alert per rule and key in an hour, counted from the last alert sent. This also holds
+  when several detections of the key are made at once (a backlog of host log lines read after
+  Mooring was stopped) and across a restart of Mooring.
 - A critical detection is always sent at once, within that limit.
-- A rule sends at most 5 alerts for high detections per hour of the server clock (`:00` to `:59`).
-  Its further high detections in that hour are not sent on their own: when the hour ends, one
-  `warning` alert for the rule counts them, with the dedupe key `siem-cap:<rule ID>` and the
-  message `<rule name>: <N> more detections this hour — see the Detections page`
-  (`1 more detection` for one). A detection sent on its own later in the hour (an earlier alert
-  failed and gave back its place) is not counted. When Mooring stops, the current hour's is sent
-  at once.
-- The 5 alerts and the summary's count hold across a restart of Mooring within the hour: the rule
-  sends no more than 5 alerts for high detections in the hour in all, and the summary when the hour
-  ends counts each detection once, without those in a summary sent when Mooring stopped. A summary
-  that couldn't be recorded when Mooring stopped is counted in the one at the end of the hour.
-- When Mooring was killed (not stopped) before an hour's summary was sent, and starts again in the
-  next hour, the summary is sent then, once, with the same dedupe key and the message
-  `<rule name>: <N> more detections in the previous hour (<YYYY-MM-DD HH:00>–<HH:00> UTC) — see the Detections page`
-  (`1 more detection` for one). It counts what the last save before the kill held. None is sent for
-  a rule switched off, deleted or snoozed by then, and none for an earlier hour.
-- No summary alert is sent for a rule that is switched off, deleted or snoozed when the hour ends.
-  Its detections stay on the Detections page.
-- A `warning` is held during [quiet hours](./alerting.md#quiet-hours); a `critical` is sent at once.
-- Detections of a snoozed rule are recorded and marked snoozed, and not sent.
+- A rule sends at most 5 alerts for high detections per clock hour (UTC), also across a restart
+  within the hour. Its further high detections in that hour are counted in one summary alert.
+- A `warning` is held during quiet hours; a `critical` is sent at once.
+- Detections of a snoozed rule are recorded and marked snoozed, and not sent. A detection muted as
+  a false positive is recorded, marked muted, and not sent.
 - An alert that can't be recorded (Mooring's database busy) is tried 3 times in about a minute;
   then it is given up, and the next firing of the same rule and key sends its alert.
 - At most 256 alerts wait to be recorded; when more are raised at once, the extra ones are dropped
   and the next firing of the same rule and key sends its alert.
 
-### Incidents
+The summary alert of a rule past its 5 alerts:
 
-Detections that concern the same account or address within 24 hours are grouped in one
-[incident](./security-incidents.md), with a timeline, a workflow state and one
-`security_incident` alert in place of the detections' own alerts. A rollup detection, an App Ops
-Interface alert and a detection whose key is no account or address join no incident and keep the
-alerts above. A detection muted as a [false positive](./security-incidents.md#false-positives-and-mutes)
-is recorded, marked muted, and sends no alert.
+- When the hour ends, one `warning` alert counts the rule's further high detections, with the
+  dedupe key `siem-cap:<rule ID>` and the message
+  `<rule name>: <N> more detections this hour — see the Detections page` (`1 more detection` for
+  one). When Mooring stops, the current hour's is sent at once.
+- A detection sent on its own later in the hour (an earlier alert failed and gave back its place)
+  is not counted.
+- The summary counts each detection once across a restart within the hour, without those in a
+  summary sent when Mooring stopped. A summary that couldn't be recorded when Mooring stopped is
+  counted in the one at the end of the hour.
+- When Mooring was killed (not stopped) before an hour's summary was sent, and starts again in the
+  next hour, the summary is sent then, once, with the message
+  `<rule name>: <N> more detections in the previous hour (<YYYY-MM-DD HH:00>–<HH:00> UTC) — see the Detections page`.
+  It counts what the last save before the kill held. None is sent for an earlier hour.
+- No summary alert is sent for a rule that is switched off, deleted or snoozed when the hour ends.
+  Its detections stay on the Detections page.
 
 ### Detections as security events
 
@@ -544,70 +620,46 @@ every 10 seconds.
 | `src`, `kind` | `siem`, `siem.detection` |
 | `lvl` | `info` (low), `warn` (medium), `error` (high), `critical` (critical) |
 | `ip` | The key, for a rule grouped by `ip`; for an IPv6 /64 key, the newest address behind the detection. |
-| `actor` | The key, for a rule grouped by `actor`. |
-| `app`, `svc` | The app (and service, for an App Ops Interface alert) the detection concerns. |
+| `actor` | The key, for a rule grouped by `actor` or `f.account`. |
+| `app`, `svc` | The app (and service, for an app alert) the detection concerns. |
 | `geo` | The location of the last event's address, when known. |
 | `msg` | The summary. |
-| `f` | `rule`, `severity`, `count`, `mitre` (comma-separated technique IDs), `key` (an IPv6 key is the /64, a rollup's is `*`), `detection_id`; `incident_id` when it is part of an [incident](./security-incidents.md); `muted` (`true`) when a false-positive mute covers its rule and key |
+| `f` | `rule`, `severity`, `count`, `mitre` (comma-separated technique IDs), `key` (an IPv6 key is the /64, a rollup's is `*`), `detection_id`; `incident_id` when it is part of an incident; `muted` (`true`) when a false-positive mute covers it |
 
 ```
 kind:siem.detection f.severity:critical
 kind:siem.detection f.rule:ssh.bruteforce
 ```
 
-## Dashboard pages
-
-Both pages are for owners only. Every change on the Rules page
-is recorded in Mooring's audit log.
-
-- **Detections** (`/security/detections`): detections, most recently seen first (by their last
-  event), filtered by minimum severity, rule, app and the time of the last event. A detection's page shows its summary, key, location, MITRE ATT&CK techniques,
-  first and last time, count and evidence; each evidence event links to the matching events on the
-  Security logs page. An evidence event of the edge is marked `browser` (the request had a
-  `Sec-Fetch-Site` header with a value browsers send) or `browser-like agent` (a browser's or mail client's User-Agent):
-  see [Requests sent by a browser](./security-responses.md#requests-sent-by-a-browser).
-  **Related events** searches the rule's events for the detection's key
-  (an address or /64, an account, a host name with or without a port; a roll-up or a rule without a
-  group-by searches all the rule's events). The search used is shown on the Security logs page.
-  A log-pattern detection has **View the log pattern** instead (no link with
-  `detection.patterns.enabled: false`). The
-  [responses](./security-responses.md) about the detection, among the 200 newest, are listed.
-- **Rules** (`/security/rules`): every rule with whether it is on, its settings, **Edit** (switch it
-  on or off and change its settings), **Snooze** (1 hour, 24 hours, 7 days) and **Reset** for
-  built-in rules or **Delete** for custom ones, **New custom rule**, and the state of the enrichment
-  feeds (GeoIP and threat-intelligence lists).
-
 ## App alerts
 
-An app can declare its own alerts on its [App Ops Interface](./app-ops-interface.md#alerts)
-metrics in `mooring.yaml`. Mooring evaluates them and records each one as a detection (source
-`ops`, rule ID `ops:<app>/<service>/<alert name>`), with the same pages, events and alerts as above.
-A report within an hour of the detection's last one updates it.
+An app can declare its own alerts on its [App Ops Interface](./app-ops-interface.md) metrics in
+`mooring.yaml`. Mooring evaluates them and records each one as a detection (source `ops`, rule ID
+`ops:<app>/<service>/<alert name>`), with the same pages, events and alerts as above. A report
+within an hour of the detection's last one updates it.
 
 ## Storage and retention
 
-- `<data_dir>/security-logs/detect.db` (mode `0600`) holds the detections, what the `new_value`
-  and `anomaly` rules have learned, and each rule's counts for the current hour (new detections,
-  the keys counted in its rollup detection, alerts for high detections, see
-  [Detections](#detections) and [Severities and alerts](#severities-and-alerts)). The rollup's
-  keys are stored as 8-byte keyed hashes (HMAC-SHA256), not as the keys: at most 100,000 of them,
-  800 KB, in all. Detections are kept for 400 days after their last event; older ones are removed
-  once a day. Learned state and the hour's counts are saved every 10 minutes, within a second after
-  a summary alert is sent or dropped, and when Mooring stops; after Mooring was killed, the counts are those
-  of the last save. Counts saved in an earlier hour are not used, except a summary alert owed for
-  the previous hour.
-- `detect.db` also holds the [log patterns](./security-patterns.md#storage): templates, their
-  states and counts, the states an owner set, and each scope's last line time.
-- `detect.db` also holds what the [baseline rules](#baselines) have learned, one row per key.
-  Changed keys are saved every second (at most 128 a second), and all of them every 10 minutes
-  and when Mooring stops; after Mooring was killed, a key is as it was at its last save. A row
-  that can't be read is dropped. A key dropped from memory (see [Keys kept](#keys-kept)) is
-  deleted with the next save.
-- `detect.db` holds at most 512 MiB of data (checked every 10 minutes). Past it, the detections
-  with the oldest last event are removed, low and medium ones first and then any, until it holds
-  at most 90% of that. The file itself doesn't shrink; the space freed is used again. A detection
-  removed while it is still being updated is stored again with a new ID, and written to the
-  security logs again with that `detection_id`.
+`<data_dir>/security-logs/detect.db` (mode `0600`) holds the detections, what the rules have
+learned, each rule's counts for the current hour, the [incidents](./security-incidents.md#storage-and-retention)
+and the [log patterns](./security-patterns.md#storage).
+
+- Detections are kept for 400 days after their last event; older ones are removed once a day.
+- What the `new_value` and `anomaly` rules learned and the hour's counts are saved every 10
+  minutes and when Mooring stops. The hour's counts are also saved within a second after a summary
+  alert is sent or dropped. After Mooring was killed, they are those of the last save. Counts
+  saved in an earlier hour are not used, except a summary alert owed for the previous hour.
+- What the [baseline rules](#baselines) learned is stored one row per key. Changed keys are saved
+  every second (at most 128 a second), and all of them every 10 minutes and when Mooring stops. A
+  row that can't be read is dropped. A key dropped from memory is deleted with the next save.
+- The rollup's keys are stored as 8-byte keyed hashes (HMAC-SHA256), not as the keys: at most
+  100,000 of them, 800 KB, in all.
+- `detect.db` holds at most 512 MiB of data (checked every 10 minutes). Past it, the oldest
+  detections and then incidents are removed, in the order given in
+  [Security incidents](./security-incidents.md#storage-and-retention), until it holds at most 90%
+  of that. The file itself doesn't shrink; the space freed is used again.
+- A detection removed while it is still being updated is stored again with a new ID, and written
+  to the security logs again with that `detection_id`.
 - When `detect.db` can't be written (a full disk), detections are kept in memory and written when
   it can be again: at most 20,000 detections that left the in-memory set unwritten; past that the
   oldest are dropped.
@@ -617,33 +669,39 @@ A report within an hour of the detection's last one updates it.
 - Rule settings and custom rules are stored in Mooring's database (table `security_rules`), so the
   [Mooring-state backup](./backup-and-recovery.md) and `mooring restore` include them.
 
-Limits:
-
 | What | Limit |
 |---|---|
 | Keys per rule | 10,000; the key used least recently is dropped. |
 | Keys per `anomaly` rule | 1,139 (each holds 7 days of hourly counts). Keys with counts in two or more hours take at most three quarters and are dropped only after every other key. |
 | Window entries per rule (all keys) | 262,144 (events in the same second share one entry). |
 | Values per key of a `distinct` rule | 1,000 |
-| Learned values of a `new_value` rule | 100,000 (key and value pairs, and keys), and 1,000 values per key. A key past 1,000 values drops its own values seen least recently until it holds 900; a dropped value fires again when it comes back. When the rule is full, the keys seen least recently are dropped with all their values until a tenth is free. A dropped key is learned again without firing. |
-| History of an `anomaly` key | 7 days of hourly counts. |
-| Keys of a baseline rule | 2,000 Mooring and SSH accounts, 20,000 app accounts, 1,000 host names, 2,000 server users, 50,000 addresses; see [Baselines](#baselines). |
+| Learned values of a `new_value` rule | 100,000 key and value pairs, and 1,000 values per key (below). |
+| Keys of a baseline rule | See [Baselines](#baselines). |
 | Events waiting to be evaluated | 8,192; more are not evaluated (they are still stored). |
 | App alerts waiting to be recorded | 256 |
-| New detections per rule per hour | 50, then one detection with key `*`; also across a restart within the hour |
-| Keys counted once in rollup detections | 100,000 an hour, all rules together; past that a key is counted at each firing |
-| Alerts per rule per hour | 5 for high detections, then one summary alert when the hour ends; also across a restart within the hour. Critical detections are not limited (one per rule and key per hour) |
+| New detections per rule per hour | 50, then one detection with key `*`. |
+| Alerts per rule per hour | 5 for high detections, then one summary alert. Critical detections: one per rule and key per hour. |
 
-## Turning it off
+A `new_value` rule past its limits: a key past 1,000 values drops its own values seen least
+recently until it holds 900; a dropped value fires again when it comes back. When the rule is
+full, the keys seen least recently are dropped with all their values until a tenth is free. A
+dropped key is learned again without firing.
+
+## Configuration
 
 ```yaml
 security_logs:
   detection:
-    enabled: false
+    enabled: true                     # false: no detection rules run
 ```
 
+| Key | Default | Meaning |
+|---|---|---|
+| `security_logs.detection.enabled` | `true` | `false`: no detection rules run, no incidents are opened, no log patterns are mined and automated response is off. |
+
 The key is read at startup: restart Mooring after a change (`sudo systemctl restart mooring`).
-Turning security logs off (`security_logs.enabled: false`) also turns detection off.
+`security_logs.enabled: false` also turns detection off. The
+`security_logs.detection.patterns` keys are in [Log patterns](./security-patterns.md#configuration).
 
 ---
 

@@ -1,121 +1,439 @@
-# Backups & recovery
+# Backup and recovery
 
-Mooring makes your setup reproducible, but two things deserve real backups: **Mooring's own configuration** (every app's settings, secrets, routes, and definitions) and your **apps' data** (their databases and uploaded files). This page covers both, and how to recover onto a fresh server.
+How to back up Mooring's own state and your apps' data volumes, keep copies in an S3 bucket, and
+restore them.
 
-See also: [Alerts](./alerting.md) · [Deploy from a Git repo](./gitops.md)
+See also: [Alerts](./alerting.md) · [`config.yaml` reference](./host-file.md) ·
+[Command line](./cli.md)
 
 ---
 
-## Backing up Mooring
+## What is backed up
 
-This is the "get everything back on a new server" backup. It captures Mooring's entire state — all your apps' config, definitions, edge routes, and secrets (which stay encrypted) — in one encrypted file.
+| Backup | Contents | Taken |
+|---|---|---|
+| Mooring state | Mooring's database: every app's settings, definitions, routes and secrets (the secrets stay encrypted). | When you click **Back up state now**, and daily when `backups.s3` is set. |
+| App data volume | The contents of one Docker volume of an app. | On a schedule, when `backups.enabled` is `true`. |
 
-Open **System → Backups** in the dashboard:
+- Every backup is one encrypted `.mbk` file under `<data_dir>/backups/`, encrypted with
+  `encryption_key` from `config.yaml` (AES-256-GCM).
+- A backup can only be restored with the `encryption_key` it was made with. Keep that key in a
+  place that is not the server and not the bucket.
+- `config.yaml` is not part of any backup.
+- A Mooring-state backup holds the whole of Mooring's state. One app cannot be restored from it
+  separately.
+- Redeploying an app from its `mooring.yaml` recreates the app with empty volumes. Its data comes
+  back only from a volume backup.
 
-- **Back up now** takes a snapshot. It appears in the list with its date, size, and a checksum.
-- **Download** saves the encrypted archive so you can keep it off-site. It's locked with your master key, so it's safe to store anywhere — only someone with that key can read it.
-- **Delete** removes a snapshot you no longer need.
+## Back up Mooring's state
 
-> **Keep your master key.** A backup is encrypted with the same master key you generated at install. Store that key somewhere safe and separate from the backups — restoring needs it.
+Needs the `owner` role.
 
-### Restoring Mooring onto a fresh server
+1. Open **Backups**.
+2. Click **Back up state now**. A row with **What** `Mooring state` appears.
+3. Click **download** on the row to save the file (`mooring-backup-<id>.mbk`).
 
-Restoring replaces Mooring's database, so it's a deliberate command-line step rather than a dashboard button:
+**delete** removes a backup from the server.
 
-1. Install Mooring on the new server with the **same `encryption_key`** as the original.
-2. Stop the service: `systemctl stop mooring`.
-3. Restore from your archive:
+## Restore Mooring on a new server
+
+1. Install Mooring on the new server with the same `encryption_key` in `config.yaml`.
+2. Stop the service:
 
    ```bash
-   mooring restore --from mooring-backup-<id>.mbk --force
+   sudo systemctl stop mooring
    ```
 
-   Mooring decrypts and verifies the archive before swapping it in, and keeps the existing database aside (as a `.pre-restore-*` copy) just in case.
-4. Start it again: `systemctl start mooring`.
+3. Restore the file:
 
-Your apps' definitions and settings are back; redeploy them and Mooring rebuilds their files and re-issues certificates.
+   ```bash
+   sudo mooring restore --from mooring-backup-<id>.mbk --force
+   ```
 
-### Daily copies in S3
+   The output ends with `restored <data_dir>/mooring.db from <file>`.
 
-When `backups.s3` is set in `config.yaml` (with or without `backups.enabled`), Mooring takes a
-Mooring-state backup once a day and uploads it to that bucket as
-`<prefix>mooring-state/<YYYYMMDD>T<HHMMSS>Z-<id>.mbk` (UTC). It is the same encrypted archive
-**Back up now** makes, so `mooring restore --from <file>.mbk --force` restores it. Only the archive
-is uploaded: `config.yaml` and the encryption key stay on the server. Keep `encryption_key`
-somewhere else too, or a copy in S3 can't be restored.
+4. Start the service:
 
-- One is taken each day at 03:00 server time (the first hourly check after it). When that day's
-  backup was missed (Mooring was stopped, or this is the first start), it is taken a few minutes
-  after Mooring starts. A restart doesn't add one.
-- At most 10 are kept in the bucket and 10 on the server. In the bucket, the oldest objects under
-  `<prefix>mooring-state/` are deleted; other objects there are never touched. On the server, the
-  newest 10 Mooring-state backups are kept, **Back up now** ones included.
-- A failed upload is kept on the server and retried every hour with the same archive; Mooring
-  raises a `backup` alert once per outage. An upload that stalls is stopped after an hour (plus a
-  minute per 64 MiB of archive) and counts as failed.
-- With versioning on, a deleted object stays in the bucket as a noncurrent version, so the bucket
-  holds more than 10 copies. Add a lifecycle rule that expires noncurrent versions under
-  `<prefix>mooring-state/` to keep it at 10.
-- An incomplete `backups.s3` block (missing bucket, region, endpoint or keys) turns the daily
-  backup off and is reported at startup and by `sudo mooring doctor`; with `backups.enabled` it
-  refuses to start, as before.
+   ```bash
+   sudo systemctl start mooring
+   ```
 
-The `backups.s3` credentials need `s3:PutObject`, `s3:ListBucket` and `s3:DeleteObject` on the
-bucket, and `s3:GetObject` to restore from it.
+5. Deploy each app. Mooring writes their files again and requests their certificates.
 
-To restore from S3, follow the steps above with step 3 replaced by:
+- The file is decrypted and checked before anything is replaced. A wrong key or a damaged file
+  fails with `decrypt archive (wrong master key, or corrupt/tampered backup)`.
+- Without `--force` the command checks the file, changes nothing and prints
+  `this REPLACES the current database at <path>. Stop the service first, then re-run with --force`.
+- The database that was there is kept next to it as `mooring.db.pre-restore-<time>`.
+- The restore does not bring back app data volumes; see
+  [Restore a data volume](#restore-a-data-volume).
+
+## Set up the S3 bucket
+
+With `backups.s3` set, Mooring uploads the daily Mooring-state backup and every volume backup to
+an S3-compatible bucket.
+
+1. Create the bucket with your S3 provider. Mooring never creates a bucket: it must exist first.
+2. Create an access key that may do the following on that bucket:
+
+   | Permission | Used for |
+   |---|---|
+   | `s3:ListBucket` | The check at start, deleting old copies, `mooring restore --from-s3`. |
+   | `s3:PutObject` | Uploading backups. |
+   | `s3:DeleteObject` | Deleting old copies. |
+   | `s3:GetObject` | `mooring restore --from-s3` only. |
+
+   Backups run with the first three. A key without `s3:GetObject` uploads, and the Backups page
+   shows `The S3 bucket works, with one problem`: a warning, no alert.
+
+3. Run `sudo mooring config edit` and add:
+
+   ```yaml
+   backups:
+     s3:
+       bucket: <your-bucket>
+       endpoint: s3.us-east-1.amazonaws.com
+       region: us-east-1
+       access_key_id: "<access key id>"
+       secret_access_key: "<secret access key>"
+       prefix: "mooring/"
+   ```
+
+4. Restart Mooring: `sudo systemctl restart mooring`.
+5. Run `sudo mooring doctor`. The `backups bucket` line reads
+   `bucket <your-bucket> at <endpoint> is reachable and writable`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `bucket` | required | The bucket's name. |
+| `endpoint` | required | Host and optional port of the S3 service, without a scheme. |
+| `region` | required | The bucket's region. |
+| `access_key_id`, `secret_access_key` | required | The access key. |
+| `prefix` | none | Prefix of every object key, for example `mooring/`. |
+| `path_style` | `true` | `false` puts the bucket name in the host name instead of the path. |
+| `insecure` | `false` | `true` uses `http://`. Only for a private store on a trusted network. |
+
+- An incomplete `backups.s3` block turns the S3 copies off. It is reported at start and by
+  `sudo mooring doctor`. With `backups.enabled: true`, Mooring refuses to start on it.
+- A `backups.s3` block that is set and can't be used raises one `backup` alert, and the Backups
+  page shows the reason:
+  `backups.s3 in config.yaml is incomplete or not valid, so nothing is uploaded`. What to do:
+  `run mooring config check, fix what it reports, then restart Mooring`.
+- When `encryption_key` is not a usable key, the alert reads
+  `backups can't be encrypted on this server (encryption_key is not a usable key), so nothing is uploaded to backups.s3`.
+- The access key is read from `config.yaml` only. That file is owned by `root:mooring` with mode
+  `0640`.
+
+### The bucket check at start
+
+About 15 seconds after start, Mooring checks the bucket:
+
+1. One list request under `prefix`.
+2. A zero-byte object `<prefix>mooring-check/write-test` is written.
+3. The object is read back. When it is not there, it is read once more after 1 second.
+4. The object is deleted. The delete is sent also when the read failed.
+
+A failed write ends the check. A failed list ends it too, with one exception: after a list the
+provider denies (`403` with the code `AccessDenied` or with no code), the write test still runs.
+The check never delays the start. One check takes at most 30 seconds.
+
+| Result | State on the Backups page | Alert |
+|---|---|---|
+| All four steps work | OK | None. An open one resolves. |
+| The list or the write fails | Failing | The `backup` alert; see [S3 bucket alerts](./alerting.md#s3-bucket-alerts). |
+| The list is denied and the write test works | OK with a warning | None. A `WARN` line in the log. An open one resolves. |
+| The read fails | OK with a warning | None. A `WARN` line in the log. An open one resolves. |
+| The delete fails | OK with a warning | None. A `WARN` line in the log. An open one resolves. |
+
+- With a key that can write and can't list, uploads work. The old Mooring-state backups in the
+  bucket are not removed, and `mooring restore --from-s3` can't list them.
+- When the list is denied and the delete of the test object fails too, the warning names both:
+  `the key can write to bucket X but can't list it. Also: the key can't delete in bucket X: old
+  copies won't be removed.`
+- When the list is denied and the read fails too, the warning is the read's. When the provider
+  did not refuse the read (a timeout, a `5xx`), the re-check that reads the object shows the
+  list's.
+- A key that may write the backups and neither list nor write the test object fails the check at
+  each start. The first upload that works resolves the alert and leaves the warning
+  `the key can write to bucket X but can't list it`.
+
+When it is checked again:
+
+- A bucket that works is not checked again; its uploads report on it.
+- While the check fails at the list or the write, it runs again every 10 minutes.
+- A read or delete problem that the provider did not refuse (a timeout, a `5xx`) is checked
+  again, 10 minutes apart, at most 2 times per start.
+- A read, a delete or a list that the provider refused is not checked again. The warning stays
+  until Mooring restarts.
+- Every check is the whole check, with the write test.
+
+What uploads change:
+
+- An upload that works sets the state to OK and resolves the bucket's alert.
+- An upload that works after a check whose list was denied sets the state to OK with the warning
+  `the key can write to bucket X but can't list it`, and resolves the bucket's alert. The bucket
+  is then checked once more: when the list works, the warning is removed; when it is denied again,
+  the warning stays and no alert is raised.
+- An upload the provider refuses (wrong key, missing bucket, wrong region) sets the state to
+  Failing and raises the bucket's alert, at the first refusal.
+- An upload that fails for another reason (a provider error, a timeout) shows on the page as
+  `The last upload failed`. The third such failure in a row, with no working upload in between,
+  sets the state to Failing and raises the bucket's alert.
+- A bucket that is Failing because of its uploads is not checked again. The next upload that
+  works sets it to OK. The Mooring-state upload is retried every hour.
+
+When the test object is written:
+
+- Every check writes it: the check at start, and each re-check.
+- Once a write test has worked, at most 2 more are made before the next restart.
+- `sudo mooring doctor` writes it on every run.
+- On a bucket with versioning or object lock, each write test that works leaves one noncurrent
+  version of the test object and one delete marker.
+
+### The status line on the Backups page
+
+| State | Text |
+|---|---|
+| `backups.s3` not set | `Copies are kept on this server only. Set backups.s3 in config.yaml to also keep them in an S3 bucket.` |
+| Not checked yet | `Copies are kept on this server and in the S3 bucket <bucket> at <endpoint>.` `Not checked yet.` |
+| OK | The same sentence, then `OK`, `checked <time>`. |
+| OK with a warning | As OK, and the box `The S3 bucket works, with one problem: <problem> What to do: <what to do>` |
+| Failing | `Copies should also go to the S3 bucket <bucket> at <endpoint>.` `Not working`, `checked <time>`, and the box below. |
+
+- Failing: the check failed, the provider refused an upload, or 3 uploads in a row failed. The
+  `backup` alert of the bucket is open in this state.
+- The warnings: the test object can't be read back, the test object can't be deleted, or the key
+  can't list the bucket.
+- `checked <time>` is the time of the last check or upload that set the state.
+
+The box of a failing bucket:
+
+```text
+New copies stay on this server only until the S3 bucket works. Reason: <problem> What to do: <what to do>
+```
+
+The last failed upload. From the first upload that fails until the next one that works, in every
+state except Failing, the page also shows:
+
+```text
+The last upload failed (<time>): <problem> It is tried again at the next backup.
+```
+
+One or two failed uploads do not change the state. With one volume that fails among others that
+work, the box shows until the next volume's upload works.
+
+A user without the `owner` role sees the state only:
+
+| Part | Text for other roles |
+|---|---|
+| Bucket and endpoint | `an S3 bucket` |
+| Box, failing | `New copies stay on this server only until the S3 bucket works. Ask an owner: they see the reason on this page.` |
+| Box, warning | `The S3 bucket works, with one problem. An owner sees what it is on this page.` |
+| Box, last failed upload | `The last upload failed. An owner sees the reason on this page.` |
+| Snapshots, none yet | `No backups yet. An owner can take one.` |
+
+**Back up state now**, **download** and **delete** are shown to the `owner` role only.
+
+The line is not shown when backups are unavailable (no usable `encryption_key`).
+
+### What doctor reports
+
+`sudo mooring doctor` runs the same check: a list, a zero-byte write, a read and a delete, within
+15 seconds.
+
+| Line | Result | Text |
+|---|---|---|
+| `backups` | ok | `app data volumes are backed up (schedule: …, N kept) and uploaded to <endpoint>/<bucket>/<prefix>` |
+| `backups` | warning | `backups are kept only on this server: backups.s3 isn't set` |
+| `backups` | warning | `backups.enabled is false: app data volumes are not backed up (Mooring's own state is uploaded to … once a day)` |
+| `backups` | warning | `backups are off and backups.s3 is incomplete: app data volumes and Mooring's own state are not backed up` |
+| `backups` | warning | `backups are off: app data volumes and Mooring's own state are not backed up` |
+| `backups bucket` | ok | `bucket <bucket> at <endpoint> is reachable and writable` |
+| `backups bucket` | failed | The provider answered the list or the write with an error, a refusal or a `5xx`: one of the sentences below, with what to do. |
+| `backups bucket` | warning | The test object could not be read back or deleted, or the list is denied and the write test works. The bucket takes uploads. |
+| `backups bucket` | warning | The provider did not answer (DNS, connection, certificate, timeout). The text ends with `doctor's view of the network can differ from the service's …`. |
+| `backups bucket` | warning | `backups.s3 can't be used: <reason>`: the block's own values are wrong. |
+
+The `archive bucket` line reports the same for `security_logs.archive.s3`, with one difference: a
+read the provider answers with an error is `failed`.
+
+### S3 problems and what to do
+
+These sentences appear in the alert, on the Backups page, in `sudo mooring doctor` and in the log.
+`bucket X` is your bucket's name and `<endpoint>` your endpoint.
+
+| Sentence | What to do |
+|---|---|
+| `the backup is larger than 5 GiB, the most one S3 upload can hold` | `keep less data in the volume, or split it across volumes; the copy on this server is kept` |
+| `bucket X doesn't exist` (with `in <region>` when a region is set) | `create the bucket, or fix the name in config.yaml` |
+| `the provider doesn't know this access_key_id` | `check access_key_id and endpoint in config.yaml` |
+| `secret_access_key doesn't match the access key` | `check secret_access_key in config.yaml; if it is right, switch path_style (true or false)` |
+| `this server's clock is off` | `fix time sync on this server (NTP)` |
+| `bucket X is in region R, but config.yaml says <region>` | `set region to R in config.yaml, and endpoint to the one for R` |
+| `the region or endpoint doesn't match bucket X` | `check region and endpoint in config.yaml against the bucket's region` |
+| `the access key can't use bucket X, or the bucket doesn't exist` | `check the key's policy and the bucket name in config.yaml` |
+| `the key can read bucket X but can't write to it` | `allow the key to write (s3:PutObject) under the configured prefix` |
+| `the key can write to bucket X but can't read from it` | `allow the key to read (s3:GetObject) under the configured prefix` |
+| `the key can't delete in bucket X: old copies won't be removed` | `allow the key to delete (s3:DeleteObject) under the configured prefix` |
+| `the key can write to bucket X but can't list it` | `allow the key to list the bucket (s3:ListBucket) under the configured prefix` |
+| `the test object written to bucket X can't be read back` | `check that the key can read (s3:GetObject) under the configured prefix` |
+| `the storage provider is failing or throttling requests` | `usually temporary; the request is retried` |
+| `<endpoint> didn't answer like an S3 service` | `check endpoint in config.yaml` |
+| `<endpoint> speaks plain HTTP, but config.yaml expects HTTPS` | `use the endpoint's HTTPS port; for a private store on a trusted network, set insecure: true` |
+| `<endpoint> expects HTTPS, but config.yaml has insecure: true` | `remove insecure from config.yaml, or use the endpoint's plain-HTTP port` |
+| `can't resolve <endpoint>` | `check endpoint in config.yaml, and this server's DNS` |
+| `can't verify <endpoint>'s certificate` | `check endpoint in config.yaml; insecure: true is only for a private store on a trusted network` |
+| `<endpoint> didn't answer in time` | `check endpoint in config.yaml and the network between this server and it` |
+| `can't connect to <endpoint>` | `check endpoint (and its port) in config.yaml, and that this server can reach it` |
+| `the storage provider answered <status>` (with the provider's code when it sent one) | None given. See the log: `sudo journalctl -u mooring`. |
+| `the object isn't in bucket X` | None given. |
+| `the S3 request failed`, `the S3 request was cancelled` | None given. See the log: `sudo journalctl -u mooring`. |
+
+- `bucket X` reads `the bucket`, and `<endpoint>` reads `the storage endpoint`, when the value is
+  not known.
+- `<endpoint> didn't answer like an S3 service` is also given for a `404` without an S3 error
+  code, such as the page of a web server, a proxy or a CDN at that address, and for a port that
+  answers the TLS handshake with something that is neither TLS nor HTTP (an SSH or a mail server).
+- `<endpoint> speaks plain HTTP, but config.yaml expects HTTPS` is given only when the port
+  answered the TLS handshake with an HTTP response.
+- A `404` for an object with no body, or with only white space for a body, is a missing object.
+- A volume backup over 5 GiB is not uploaded. It is kept on the server and alerted with the first
+  sentence, as its own alert, once per volume. It does not count as a failed upload and does not
+  change the bucket's state.
+- A `404` without an S3 error code counts as a refusal of the bucket for an upload or a list. For
+  the read or the delete of one object it counts as one failed request.
+
+## Daily copies in S3
+
+With `backups.s3` set, with or without `backups.enabled`, Mooring takes a Mooring-state backup once
+a day and uploads it as `<prefix>mooring-state/<YYYYMMDD>T<HHMMSS>Z-<id>.mbk` (UTC). It is the same
+file **Back up state now** makes.
+
+- It is taken at the first hourly check after 03:00 server time. When that day's backup was missed
+  (Mooring was stopped, or this is the first start), it is taken a few minutes after start. A
+  restart does not add a second one.
+- 10 are kept in the bucket and 10 on the server. In the bucket, the oldest objects under
+  `<prefix>mooring-state/` are deleted; other objects are not touched. On the server, the newest 10
+  Mooring-state backups are kept, **Back up state now** ones included.
+- A failed upload is kept on the server and retried every hour. A failed request to S3 counts
+  toward the bucket's alert: [S3 bucket alerts](./alerting.md#s3-bucket-alerts).
+- When the upload has failed 3 times in a row and the bucket's alert is not open (the volume
+  uploads work), Mooring raises `Mooring state backup upload keeps failing`, once. It resolves when
+  an upload works.
+- An upload that stalls is stopped after an hour, plus a minute per 64 MiB of file, and counts as
+  failed.
+- With versioning on, a deleted object stays in the bucket as a noncurrent version. Add a
+  lifecycle rule that expires noncurrent versions under `<prefix>mooring-state/`.
+
+Restore from the bucket: follow [Restore Mooring on a new server](#restore-mooring-on-a-new-server)
+with the same `backups.s3` block in `config.yaml`, and in step 3 run:
 
 ```bash
-mooring restore --from-s3 latest --force
+sudo mooring restore --from-s3 latest --force
 ```
 
-`config.yaml` on the new server needs the same `encryption_key` and the same `backups.s3` block.
-`mooring restore --from-s3 list` prints the backups in the bucket, newest first; pass one of those
-names (or the start of one, such as `20261124`) instead of `latest` to restore an older one. The
-data dir needs about twice the backup's size free (the download plus the decrypted database);
-the restore checks this before downloading.
+| Command | Result |
+|---|---|
+| `sudo mooring restore --from-s3 list` | Prints the backups in the bucket, newest first. |
+| `sudo mooring restore --from-s3 latest --force` | Restores the newest one. |
+| `sudo mooring restore --from-s3 <name> --force` | Restores the one with that name. The start of a name is enough, for example `20261124`. |
 
----
+The data directory needs about twice the backup's size free. The command checks this before it
+downloads.
 
-## Backing up your apps' data
+## Back up app data volumes
 
-Mooring's own backup brings back *configuration*, but not the data **inside** your apps — a database's contents, a volume of uploaded files. Those live in Docker volumes. Turn on scheduled, encrypted snapshots of them in `config.yaml`:
+1. Run `sudo mooring config edit` and add:
 
-```yaml
-backups:
-  enabled: true
-  schedule: 24h        # how often (default 24h; 1h floor)
-  retention: 7         # keep the newest N snapshots per volume
-  helper_image: busybox:1.36   # optional: the small image (with `tar`) used to read a volume
-  # optional: also ship each snapshot off-box to any S3-compatible store
-  s3:
-    bucket: my-mooring-backups
-    endpoint: s3.us-east-1.amazonaws.com   # or a MinIO / R2 / B2 endpoint
-    region: us-east-1
-    access_key_id: "…"
-    secret_access_key: "…"
-    prefix: "mooring/"                       # optional key prefix
-    path_style: true                         # default true; needed by most S3-compatible endpoints (MinIO/R2/B2)
-    insecure: false                          # allow plain http:// (e.g. a private MinIO on the LAN); default https
-```
+   ```yaml
+   backups:
+     enabled: true
+     schedule: 24h
+     retention: 7
+   ```
 
-Once enabled, Mooring discovers every app's Docker **data volumes** and, on the schedule, snapshots each one: a read-only `tar` of the volume streamed through **gzip + AES-256-GCM** into a `.mbk` file under `<data_dir>/backups/`, kept to your retention count, and — when `s3` is set — uploaded off-box too. It rides the same one-docker-child slot as deploys and *skips* (never queues) when a deploy is running, so backups never slow a deploy. A failed backup raises an alert. The snapshots appear on the **Backups** page alongside your Mooring-state backups.
+2. Restart Mooring: `sudo systemctl restart mooring`.
+3. After the first run, open **Backups**. Each volume has a row with **What** `<app> / <volume>`.
+   **Where** is `local`, or `local+s3` when the copy is also in the bucket.
 
-Credentials for S3 live only in `config.yaml` (root-owned, `0600`) — never in an app repo — so a repository can never name an exfiltration bucket or hold your keys.
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Turn scheduled volume backups on. |
+| `schedule` | `24h` | Time between two runs. At least `1h`. |
+| `retention` | `7` | Backups kept per volume. Older ones are deleted, in the bucket first, then on the server. |
+| `helper_image` | `busybox:1.36` | Image (with `tar`) of the container that reads or writes a volume. |
+| `s3` | none | See [Set up the S3 bucket](#set-up-the-s3-bucket). |
 
-### Restoring an app's data volume
+- A run backs up every Docker volume of every app: a `tar` of the volume, read from a container
+  that mounts it read-only, compressed with gzip and encrypted.
+- A run is skipped while a deploy or another Docker command of Mooring is running.
+- A volume backup that fails raises the `backup` alert (level `critical`). It resolves when that
+  volume's next backup works (`Backup works again`).
+- An upload that fails leaves the file on the server; the run goes on with the next volume. A
+  failed request to S3 counts toward the bucket's alert, one alert for all volumes:
+  [S3 bucket alerts](./alerting.md#s3-bucket-alerts).
+- An upload that stalls is stopped after an hour, plus a minute per 64 MiB of file, and counts as
+  a failed upload.
+- A volume whose upload failed in 3 runs in a row, while the bucket's alert is not open, raises
+  `Backup off-box upload keeps failing` (level `warning`), once. It resolves when that volume's
+  next upload works.
+- A backup over 5 GiB, and a backup file that can't be opened for the upload, each raise their
+  own `backup` alert (level `warning`), once per volume.
+- When an old copy in the bucket can't be deleted, that snapshot stays in the list and on the
+  server, and the delete is retried at the next backup. At most `retention` extra snapshots per
+  volume wait like this; beyond that the oldest are removed from the server and their copies stay
+  in the bucket.
+- The volume is copied while the app runs. For a database, a dump made by the database's own tool
+  (`pg_dump`) is consistent where a copy of its files may not be.
 
-Restoring **overwrites** the live volume, so — like the Mooring-state restore — it's a deliberate CLI step. Stop the app's containers first, then restore a snapshot by its id (from the Backups page):
+### Restore a data volume
 
-```
-mooring restore-volume --backup <id> --force
-```
+Restoring replaces the contents of the volume.
 
-Mooring decrypts the snapshot (a wrong key or a tampered/corrupt file fails *before* anything is written — the archive is authenticated), gunzips it, and extracts it into the volume via a throwaway container. Start the app again from the dashboard afterward.
+1. Find the backup's id: it is the `id` in the row's **download** link and in the downloaded
+   file's name, `mooring-backup-<id>.mbk`.
+2. Stop the app from its page (**Stop**).
+3. Run:
 
-Worth remembering:
+   ```bash
+   sudo mooring restore-volume --backup <id> --force
+   ```
 
-- **A definition file recreates the app, not its data.** Redeploying gives you a fresh, empty volume — so a database still needs these snapshots.
-- **Keep backups off the server** (use the `s3` destination) so losing the box doesn't lose the backups too.
-- **Test a restore occasionally.** A backup you've never restored is a hope, not a plan.
-- **A volume snapshot is crash-consistent.** For a busy database it's usually fine, but the cleanest possible dump is a logical one (`pg_dump`) — per-service logical DB dumps are the next refinement on top of this.
+   The output ends with `restored volume "<volume>". Start the app again from the dashboard.`
+
+4. Start the app (**Start**).
+
+| Flag | Meaning |
+|---|---|
+| `--backup <id>` | The backup to restore. Required. It must be a volume backup whose file is on this server. |
+| `--volume <name>` | Restore into this Docker volume instead of the one the backup was made from. |
+| `--force` | Required to restore. Without it the command names the volume and changes nothing. |
+| `--config <path>` | The config file. Default `/etc/mooring/config.yaml`. |
+
+The file is decrypted and checked in full before the volume is written. A wrong key or a damaged
+file changes nothing.
+
+## The master key and key rotation
+
+`encryption_key` in `config.yaml` is the master key: 32 bytes, base64. `encryption_key_previous`
+is an optional second key of the same form.
+
+| What | Key used |
+|---|---|
+| Values Mooring stores encrypted (secrets, credentials) | Written with `encryption_key`. Read with `encryption_key`, then with `encryption_key_previous` when it is set. |
+| The key check at start | Passes when the stored check value opens with either key. It is then stored again under `encryption_key`. |
+| `.mbk` backups | Written and read with `encryption_key` only. |
+| Security-log archive objects | `mooring security-logs decrypt` tries `encryption_key`, then `encryption_key_previous`. |
+
+- When neither key opens the stored check value, Mooring does not start:
+  `KEY MISMATCH: the configured encryption_key does not match this DB`.
+- `sudo mooring verify-key` runs the key check and prints `verify-key: OK — key matches the DB`.
+- A backup made before a key change restores only with the key it was made with as
+  `encryption_key`. Take a new Mooring-state backup after changing the key.
+- `sudo mooring config check` refuses an `encryption_key_previous` that is not 32 bytes of base64.
+- Each stored `mooring.yaml` version carries an HMAC keyed from `encryption_key` only. After a
+  change of `encryption_key`, every stored version fails its integrity check: a rollback to it is
+  refused, and an app that has no compose file can't be started or restarted
+  (`its stored definition fails its integrity check …`). Deploy each app once to store its file
+  under the new key. See
+  [apps Mooring can't start or deploy again](./installation.md#apps-mooring-cant-start-or-deploy-again).

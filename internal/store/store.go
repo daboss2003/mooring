@@ -37,8 +37,12 @@ func Open(path string) (*DB, error) {
 	old := umask(0o077)
 	defer umask(old)
 
+	// _txlock=immediate: every transaction takes the write lock when it begins. Another process (a CLI command
+	// such as `mooring secret import` next to the service) that writes meanwhile then waits up to busy_timeout,
+	// instead of a read-then-write transaction failing with SQLITE_BUSY_SNAPSHOT when the other commits between
+	// its read and its write. Every transaction here writes, so taking the lock first costs nothing.
 	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)" +
-		"&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)"
+		"&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_txlock=immediate"
 	sqldb, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open: %w", err)

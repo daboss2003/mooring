@@ -4,10 +4,26 @@
   <h1>Backups</h1>
   <p class="muted">Encrypted snapshots. <strong>Mooring state</strong> — every app's config, definitions, edge routes, and (already-encrypted) secrets — for recovering onto a fresh server. And, when <code>backups</code> is enabled in <code>config.yaml</code>, scheduled snapshots of each app's <strong>data volumes</strong> (kept to a retention count, optionally shipped off-box to S3).</p>
   {{if .Error}}<div class="error" role="alert">{{.Error}}</div>{{end}}
+  {{if .BackupEnabled}}{{with .BackupS3}}
+  {{if eq .State "off"}}
+  <p class="muted" id="backup-copies">Copies are kept on this server only. Set <code>backups.s3</code> in <code>config.yaml</code> to also keep them in an S3 bucket.</p>
+  {{else}}
+  <p id="backup-copies">{{if eq .State "failing"}}Copies should also go to{{else}}Copies are kept on this server and in{{end}} {{if .Detail}}the S3 bucket <code>{{.Bucket}}</code> at <code>{{.Endpoint}}</code>{{else}}an S3 bucket{{end}}.
+    {{if eq .State "ok"}}<span class="pill pill-ok">OK</span> <span class="muted">checked {{template "ts" .At}}</span>
+    {{else if eq .State "failing"}}<span class="pill pill-down">Not working</span> <span class="muted">checked {{template "ts" .At}}</span>
+    {{else}}<span class="muted">Not checked yet.</span>{{end}}</p>
+  {{if not .Detail}}
+  {{if eq .State "failing"}}<div class="error" role="alert">New copies stay on this server only until the S3 bucket works. Ask an owner: they see the reason on this page.</div>
+  {{else if .Problem}}<div class="notice notice-warn" role="status">The S3 bucket works, with one problem. An owner sees what it is on this page.</div>{{end}}
+  {{else if eq .State "failing"}}<div class="error" role="alert">New copies stay on this server only until the S3 bucket works. Reason: {{.Problem}}{{if .Hint}} <strong>What to do:</strong> {{.Hint}}{{end}}</div>
+  {{else if .Problem}}<div class="notice notice-warn" role="status">The S3 bucket works, with one problem: {{.Problem}}{{if .Hint}} <strong>What to do:</strong> {{.Hint}}{{end}}</div>{{end}}
+  {{if .UploadFailed}}<div class="notice notice-warn" role="status" id="backup-upload-failed">{{if .Detail}}The last upload failed ({{template "ts" .UploadFailedAt}}): {{.UploadProblem}} It is tried again at the next backup.{{else}}The last upload failed. An owner sees the reason on this page.{{end}}</div>{{end}}
+  {{end}}
+  {{end}}{{end}}
 
   <section class="panel">
     <h2><span>Snapshots</span>
-      {{if .BackupEnabled}}
+      {{if and .BackupEnabled .CanAdmin}}
       <form method="post" action="/settings/backups/create" class="inline">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <button type="submit" class="btn btn-sm btn-primary">Back up state now</button>
@@ -29,19 +45,21 @@
           <td class="mono small">{{.Location}}</td>
           <td class="mono small">{{.SHA}}…</td>
           <td class="queue-actions">
+            {{if $.CanAdmin}}
             <a href="/settings/backups/download?id={{.ID}}">download</a>
             <form method="post" action="/settings/backups/delete" class="inline" data-confirm="Delete this backup permanently?">
               <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
               <input type="hidden" name="id" value="{{.ID}}">
               <button type="submit" class="link">delete</button>
             </form>
+            {{end}}
           </td>
         </tr>
         {{end}}
       </tbody>
     </table></div>
     {{else}}
-    <p class="muted">No backups yet. Click <strong>Back up now</strong> to take your first snapshot.</p>
+    <p class="muted">{{if .CanAdmin}}No backups yet. Click <strong>Back up state now</strong> to take your first snapshot.{{else}}No backups yet. An owner can take one.{{end}}</p>
     {{end}}
   </section>
 
@@ -49,9 +67,9 @@
     <h2>Restoring</h2>
     <p class="muted">A backup is encrypted with your master key, so it's safe to download and store off-site — restoring needs that same key.</p>
     <p class="muted"><strong>Mooring state</strong> — to recover onto a fresh server, install Mooring with the same <code>encryption_key</code>, then:</p>
-    <pre class="mono">mooring restore --from mooring-backup-&lt;id&gt;.mbk</pre>
+    <div class="table-scroll"><pre class="mono">mooring restore --from mooring-backup-&lt;id&gt;.mbk</pre></div>
     <p class="muted"><strong>An app data volume</strong> — stop the app's containers first, then restore the snapshot into its volume by id:</p>
-    <pre class="mono">mooring restore-volume --backup &lt;id&gt; --force</pre>
+    <div class="table-scroll"><pre class="mono">mooring restore-volume --backup &lt;id&gt; --force</pre></div>
     <p class="muted small">Restoring overwrites live data, so it's a deliberate CLI step (with <code>--force</code>) rather than a one-click button.</p>
   </section>
 </main>

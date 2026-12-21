@@ -820,8 +820,11 @@ func TestIndex(t *testing.T) {
 		{"empty", 14, 1, true},
 		{"none", 15, 1, true},
 		{"use.own", 20, 8, true},
-		{"use.shared", 17, 11, true},
-		{"ref.shared", 17, 11, true},
+		{"use.shared", 19, 3, true}, // merged from an anchor: the "<<"
+		{"ref.shared", 21, 6, true}, // through an alias: the alias
+		{"ref", 21, 6, true},        // the alias itself
+		{"base.shared", 17, 11, true},
+		{"ref.zzz", 21, 6, false},
 		{"dots.a", 23, 6, true},
 		{"dots.a.b", 24, 8, true}, // the longer key, not a's child b
 		{"stod.a.b", 26, 8, true}, // in either order
@@ -1005,7 +1008,8 @@ func FuzzExplain(f *testing.F) {
 		var c tConfig
 		dec := yaml.NewDecoder(bytes.NewReader(raw))
 		dec.KnownFields(true)
-		cause := dec.Decode(&c)
+		// The decoder itself panics on some inputs; callers decode through Safe, as here.
+		cause := Safe(func() error { return dec.Decode(&c) })
 		o := Options{File: "f.yaml", RedactValues: redact}
 		d := Explain(raw, tType, cause, o)
 		if d == nil {
@@ -1052,6 +1056,9 @@ func FuzzExplain(f *testing.F) {
 		if ix, err := NewIndex(raw); err == nil {
 			ix.Pos(string(raw))
 			ix.Has("edge.base_domains[0].domain")
+		}
+		if at := SecondDocument(raw); at.Line < 0 || at.Line > len(raw) || at.Col < 0 || at.Col > 1 {
+			t.Fatalf("SecondDocument: %+v", at)
 		}
 		Suggest(string(raw), []string{"edge", string(raw)})
 		if took := time.Since(start); took > 10*time.Second {

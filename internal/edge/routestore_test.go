@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/daboss2003/mooring/internal/store"
@@ -285,5 +286,123 @@ func TestReconcilerKeepCatchAlls(t *testing.T) {
 	none := (&Reconciler{}).keepCatchAlls(append([]Route(nil), routes...))
 	if len(none) != len(routes) {
 		t.Errorf("no consent hook must keep all routes, got %d want %d", len(none), len(routes))
+	}
+}
+
+// The opt-out round-trips through both write paths, and the legacy redirect_http column is written
+// as the route's effective value.
+func TestRouteStorePlainHTTPRoundTrip(t *testing.T) {
+	s := newRouteStore(t)
+	ctx := context.Background()
+	plain := Route{Hostname: "plain.example.com", Upstream: "web:8080", UpstreamScheme: "http", Enabled: true, PlainHTTP: true}
+	if err := s.ReplaceProject(ctx, "shop", []Route{
+		{Hostname: "app.example.com", Upstream: "web:8080", UpstreamScheme: "http", Enabled: true},
+		plain,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(ctx, Route{AppID: "other", Hostname: "saved.example.com", Upstream: "web:8080", UpstreamScheme: "http", Enabled: true, PlainHTTP: true}); err != nil {
+		t.Fatal(err)
+	}
+	routes, err := s.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, r := range routes {
+		got[r.Hostname] = r.PlainHTTP
+	}
+	if want := map[string]bool{"app.example.com": false, "plain.example.com": true, "saved.example.com": true}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("PlainHTTP by host = %v, want %v", got, want)
+	}
+	rows, err := s.db.Query(`SELECT hostname, redirect_http, http_plain FROM app_routes ORDER BY hostname`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cols := map[string][2]int{}
+	for rows.Next() {
+		var h string
+		var redir, plain int
+		if err := rows.Scan(&h, &redir, &plain); err != nil {
+			t.Fatal(err)
+		}
+		cols[h] = [2]int{redir, plain}
+	}
+	rows.Close() // before the next statement: the store has one connection
+	if want := map[string][2]int{"app.example.com": {1, 0}, "plain.example.com": {0, 1}, "saved.example.com": {0, 1}}; !reflect.DeepEqual(cols, want) {
+		t.Errorf("(redirect_http, http_plain) by host = %v, want %v", cols, want)
+	}
+	// An update through Save flips it back.
+	for _, r := range routes {
+		if r.Hostname == "saved.example.com" {
+			r.PlainHTTP = false
+			if err := s.Save(ctx, r); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	routes, _ = s.List()
+	for _, r := range routes {
+		if r.Hostname == "saved.example.com" && r.PlainHTTP {
+			t.Error("Save must update http_plain")
+		}
+	}
+}
+
+// Upgrade: a route stored before migration 0045 has redirect_http = 0 only because nothing read
+// that column. After the migration it redirects, with no redeploy: the stored 0 is not an opt-out.
+func TestRouteStoreUpgradeRedirectsStoredRoutes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var applied int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_meta WHERE name = '0045_app_routes_http_plain.sql'`).Scan(&applied); err != nil || applied != 1 {
+		t.Fatalf("migration 0045 not recorded: %d %v", applied, err)
+	}
+	// Recreate the pre-0045 table shape holding two routes, then apply the migration file to it.
+	if _, err := db.Exec(`ALTER TABLE app_routes DROP COLUMN http_plain`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO app_routes(app_id, hostname, upstream, upstream_scheme, path_prefix, redirect_http, hsts, security_headers, enabled, tls_ca, lb, catch_all, created_at)
+		VALUES('shop', 'old.example.com', 'web:8080', 'http', '', 0, 1, 1, 1, '', '', 0, 0),
+		      ('shop', 'old.example.com', 'web:8080', 'http', '/api', 1, 0, 0, 1, '', '', 0, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	mig, err := os.ReadFile(filepath.Join("..", "store", "migrations", "0045_app_routes_http_plain.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(string(mig)); err != nil {
+		t.Fatalf("migration 0045 on an existing table: %v", err)
+	}
+	routes, err := NewRouteStore(db).List()
+	if err != nil || len(routes) != 2 {
+		t.Fatalf("list after migration: %v %d", err, len(routes))
+	}
+	for i := range routes {
+		if routes[i].PlainHTTP {
+			t.Errorf("route %q %q stored before the upgrade must redirect, got PlainHTTP", routes[i].Hostname, routes[i].PathPrefix)
+		}
+		routes[i].Pool = []string{"172.18.0.5:8080"}
+	}
+	// The old column is left exactly as it was.
+	var zeros int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM app_routes WHERE redirect_http = 0`).Scan(&zeros); err != nil || zeros != 1 {
+		t.Errorf("redirect_http must not be rewritten: %d rows at 0 (%v)", zeros, err)
+	}
+	out, err := Render(baseCfg(), routes, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"/", "/api/x"} {
+		if got := rdServe(t, out, rdReq{host: "old.example.com", path: p}); got.kind != "redirect" {
+			t.Errorf("http %s on a pre-upgrade route: got %s, want redirect", p, got.kind)
+		}
+		if got := rdServe(t, out, rdReq{host: "old.example.com", path: p, tls: true}); got.kind != "proxy" {
+			t.Errorf("https %s on a pre-upgrade route: got %s, want proxy", p, got.kind)
+		}
 	}
 }

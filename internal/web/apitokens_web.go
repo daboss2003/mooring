@@ -70,6 +70,8 @@ func (s *Server) handleAPITokenRevoke(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		outcome = audit.Error
 	}
+	// The revoked token's networks leave the IP gate now, not at the next reload.
+	s.refreshTokenUnion(r.Context())
 	_ = s.audit.Log(r.Context(), audit.Event{
 		Actor: sessionUser(r), IP: ClientIP(r.Context()).String(), Action: "api_token_revoke",
 		Target: apitoken.AuditTarget(id), Outcome: outcome, Level: audit.Security,

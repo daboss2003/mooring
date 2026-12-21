@@ -1,0 +1,16 @@
+name: broker
+services:
+    broker:
+        image: eclipse-mosquitto:2.0.20
+        ports:
+            - 8883:8883
+        volumes:
+            - broker_data:/mosquitto/data
+            - ./.mooring/cfg/broker/0:/mosquitto/config/mosquitto.conf:ro
+            - ./.mooring/cfg/broker/1:/mosquitto/config/acl.conf:ro
+            - ./.mooring/secrets/broker/BRIDGE_PASSWORD:/run/secrets/BRIDGE_PASSWORD:ro
+            - ./.mooring/certs/broker/mqtt.example.com:/mosquitto/certs:ro
+        environment:
+            - LOG_DEST=stdout
+volumes:
+    broker_data: null

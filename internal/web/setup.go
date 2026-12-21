@@ -3,8 +3,10 @@ package web
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 	"github.com/daboss2003/mooring/internal/definition"
 	"github.com/daboss2003/mooring/internal/envstore"
 	"github.com/daboss2003/mooring/internal/gitstore"
+	"github.com/daboss2003/mooring/internal/safefs"
 	"github.com/daboss2003/mooring/internal/sandbox"
 	"github.com/daboss2003/mooring/internal/secret"
 )
@@ -360,24 +363,30 @@ func (s *Server) captureSetupOutputs(scratch, project string, ss sandbox.ScriptS
 			declaredFiles = append(declaredFiles, strings.TrimPrefix(p, "file:"))
 		}
 	}
+	// Before anything is captured: no declared file may land on a file Mooring keeps in the app
+	// directory. The set may have been stored before that rule existed.
+	for _, rel := range declaredFiles {
+		if err := sandbox.ValidateCaptureTarget("file:" + rel); err != nil {
+			return "", err
+		}
+		if mooringOwnedPath(rel) {
+			return "", fmt.Errorf("produces %q: the path is one Mooring keeps for itself in the app directory: capture the file to another path", "file:"+rel)
+		}
+	}
 	var notes []string
 
 	// env capture from scratch/.mooring.env (KEY=VALUE lines).
 	if len(declaredEnv) > 0 && s.envStore != nil {
-		envPath := filepath.Join(scratch, ".mooring.env")
-		// Same parent-symlink defense as file captures: O_NOFOLLOW guards only the
-		// final component, so canonicalize-then-confine the whole path under scratch
-		// (a hostile `ln -s /etc /work/.mooring` must not redirect this read).
-		if !confinedUnder(envPath, scratch) || noSymlinkComponents(envPath, scratch) != nil {
+		// Read without following a link anywhere on the path (a hostile `ln -s /etc/shadow
+		// /work/.mooring.env` must not redirect this read).
+		kv, err := readCapturedEnv(scratch, ".mooring.env")
+		if errors.Is(err, safefs.ErrSymlink) {
 			return "", fmt.Errorf("env capture resolves outside the scratch dir (symlink?)")
 		}
-		kv, err := readCapturedEnv(envPath)
 		if err != nil {
 			return "", err
 		}
-		cur, _, _ := s.envStore.Current(project)
-		next := cur
-		added := 0
+		captured := map[string]string{}
 		for k, v := range kv {
 			if !declaredEnv[k] {
 				continue // only DECLARED keys are captured
@@ -388,14 +397,27 @@ func (s *Server) captureSetupOutputs(scratch, project string, ss sandbox.ScriptS
 			if err := sandbox.ValidateCapturedEnvValue(v); err != nil {
 				return "", err
 			}
-			next = upsertSecret(next, k, v)
-			added++
+			captured[k] = v
 		}
-		if added > 0 {
-			if _, err := s.envStore.Save(context.Background(), project, next, actor); err != nil {
+		if len(captured) > 0 {
+			// Read and saved in one transaction, so a change saved meanwhile (the Env page, a deploy's
+			// minting) is never dropped. A store that can't be read is never saved over: the save would keep
+			// only the captured values.
+			_, err := s.envStore.Update(context.Background(), project, actor, func(cur []envstore.Entry) ([]envstore.Entry, bool) {
+				next := cur
+				for k, v := range captured {
+					next = upsertSecret(next, k, v)
+				}
+				return next, true
+			})
+			var re *envstore.ReadError
+			switch {
+			case errors.As(err, &re):
+				return "", fmt.Errorf("read env store: %w", err)
+			case err != nil:
 				return "", fmt.Errorf("persist captured env: %w", err)
 			}
-			notes = append(notes, fmt.Sprintf("captured %d env secret(s)", added))
+			notes = append(notes, fmt.Sprintf("captured %d env secret(s)", len(captured)))
 		}
 	}
 
@@ -410,26 +432,31 @@ func (s *Server) captureSetupOutputs(scratch, project string, ss sandbox.ScriptS
 		if err != nil {
 			return "", err
 		}
+		srcRel, err := runDirRel(srcDest, scratch)
+		if err != nil {
+			return "", fmt.Errorf("capture %q resolves outside the scratch dir", rel)
+		}
+		dstRel, err := runDirRel(dst, runDir)
+		if err != nil {
+			return "", fmt.Errorf("capture %q escapes the app directory", rel)
+		}
 		// A hostile script can plant a SYMLINKED PARENT in scratch (e.g. ln -s /etc
-		// certs) — O_NOFOLLOW only guards the final component, so resolve symlinks on
-		// the whole source path and re-confine it under scratch before reading
-		// (canonicalize-then-confine; plan §7). This blocks the host-file-read primitive.
-		if !confinedUnder(srcDest, scratch) || noSymlinkComponents(srcDest, scratch) != nil {
+		// certs): the read follows no link on the whole path (plan §7). This blocks the
+		// host-file-read primitive.
+		data, err := readRegularCapped(scratch, srcRel, int64(s.cfg.Setup.OutputCapKB)<<10*4)
+		if errors.Is(err, safefs.ErrSymlink) {
 			return "", fmt.Errorf("capture %q resolves outside the scratch dir (symlink?)", rel)
 		}
-		data, err := readRegularCapped(srcDest, int64(s.cfg.Setup.OutputCapKB)<<10*4)
 		if err != nil {
 			return "", fmt.Errorf("capture %q: %w", rel, err)
 		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		// The run dir may hold directories a container mounts read-write, so the write follows
+		// no link either (one there could aim it outside the run dir or at a secret file).
+		// The run dir itself is Mooring's own (created 0700 like a deploy does).
+		if err := os.MkdirAll(runDir, 0o700); err != nil {
 			return "", err
 		}
-		// Symlink-safe destination (a parent-symlink in run_dir must not redirect
-		// the write outside it).
-		if !confinedUnder(dst, runDir) || noSymlinkComponents(dst, runDir) != nil {
-			return "", fmt.Errorf("capture %q escapes the app directory", rel)
-		}
-		if err := os.WriteFile(dst, data, 0o600); err != nil {
+		if err := safefs.WriteFile(runDir, dstRel, data, safefs.WriteOptions{Perm: 0o600, DirPerm: 0o700}); err != nil {
 			return "", fmt.Errorf("write capture %q: %w", rel, err)
 		}
 		notes = append(notes, fmt.Sprintf("captured file %s (0600)", rel))
@@ -441,10 +468,10 @@ func (s *Server) captureSetupOutputs(scratch, project string, ss sandbox.ScriptS
 }
 
 // readCapturedEnv reads KEY=VALUE lines from a regular, size-capped file.
-func readCapturedEnv(path string) (map[string]string, error) {
-	data, err := readRegularCapped(path, 256<<10)
+func readCapturedEnv(root, rel string) (map[string]string, error) {
+	data, err := readRegularCapped(root, rel, 256<<10)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil // no env file produced — fine
 		}
 		return nil, err
@@ -463,10 +490,11 @@ func readCapturedEnv(path string) (map[string]string, error) {
 	return out, nil
 }
 
-// readRegularCapped reads a path with O_NOFOLLOW (no symlink), asserting a regular
-// file and a size cap on the open descriptor (capture-as-hostile-data).
-func readRegularCapped(path string, max int64) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow, 0)
+// readRegularCapped reads rel under root following no link on the way (safefs: a FIFO or
+// device is refused without being opened, so it can't block the capture), asserting a
+// regular file and a size cap on the open descriptor (capture-as-hostile-data).
+func readRegularCapped(root, rel string, max int64) ([]byte, error) {
+	f, err := safefs.Open(root, rel)
 	if err != nil {
 		return nil, err
 	}

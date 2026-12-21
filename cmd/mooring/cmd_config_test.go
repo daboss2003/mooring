@@ -896,7 +896,7 @@ func TestLogConfigRefusedByCause(t *testing.T) {
 		return b.String()
 	}
 	missing := fmt.Errorf("config: stat /etc/mooring/config.yaml: %w", &fs.PathError{Op: "stat", Path: "/etc/mooring/config.yaml", Err: fs.ErrNotExist})
-	if got := line(missing); !strings.Contains(got, `level=ERROR msg="config.yaml not found; not starting" file=/etc/mooring/config.yaml`) || strings.Contains(got, "not valid") || !strings.Contains(got, "sudo mooring config edit") ||
+	if got := line(missing); !strings.Contains(got, `level=ERROR msg="config.yaml not found; not starting" file=/etc/mooring/config.yaml`) || strings.Contains(got, "not valid") || !strings.Contains(got, "sudo mooring config init") ||
 		!strings.Contains(got, "the unit starts the service again every 2s, so a volume that attaches late is picked up without a restart") {
 		t.Errorf("a missing file:\n%s", got)
 	}

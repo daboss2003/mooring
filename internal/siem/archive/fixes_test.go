@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/daboss2003/mooring/internal/s3"
 	"github.com/daboss2003/mooring/internal/siem"
+	"github.com/daboss2003/mooring/internal/siem/store"
 )
 
 func sealAt(t *testing.T, r *rig, key string) Seal {
@@ -189,6 +191,33 @@ func TestRefuseOverwriteOfDifferentSeal(t *testing.T) {
 			}
 			if crit != 1 || !strings.Contains(r.logs.String(), "level=ERROR") {
 				t.Errorf("events=%d, logs:\n%s", crit, r.logs.String())
+			}
+			// The alert, the status and the event name the segment by its hour and number; the S3
+			// object key is in the log line only.
+			where := "segment " + seg.Name + " (hour " + seg.Hour.UTC().Format("2006-01-02 15:04") + " UTC, number " + strconv.Itoa(seg.Seq) + ") was not uploaded"
+			// The status keeps saying it although the next segment's upload worked in the same tick.
+			shown := map[string]string{"alert": calls[0].detail, "status": r.a.Err()}
+			for _, ev := range r.st.events {
+				if ev.Kind == siem.KindArchiveFailed {
+					shown["event msg"] = ev.Msg
+					shown["event error"], _ = ev.F["error"].(string)
+				}
+			}
+			if len(shown) != 4 {
+				t.Fatalf("shown = %v", shown)
+			}
+			for what, text := range shown {
+				if !strings.Contains(text, where) {
+					t.Errorf("%s doesn't say which segment: %q", what, text)
+				}
+				for _, bad := range []string{sk, enc, "pfx/", "v1/", SealSuffix, EncSuffix} {
+					if strings.Contains(text, bad) {
+						t.Errorf("%s shows %q: %q", what, bad, text)
+					}
+				}
+			}
+			if !strings.Contains(r.logs.String(), "key="+sk) {
+				t.Errorf("the log doesn't name the object key:\n%s", r.logs.String())
 			}
 			if r.a.Behind() != 1 {
 				t.Errorf("behind = %d, want 1", r.a.Behind())
@@ -447,5 +476,149 @@ func TestTakenKeyRecheckBacksOff(t *testing.T) {
 	r.step()
 	if _, ok := r.st.archived(seg.Name); !ok {
 		t.Error("not uploaded after the key was freed")
+	}
+}
+
+// taken puts a seal that is not this archiver's at seg's place in the bucket and returns its key.
+func taken(r *rig, seg store.Segment) string {
+	_, sk := objectKeys("pfx/", seg.Box, seg.Hour, seg.Seq)
+	r.up.objects[sk] = []byte("not ours")
+	return sk
+}
+
+// The reason a segment is stuck behind a taken key stays on the status for as long as it is
+// stuck: later uploads working, and upload failures coming and going, don't wipe it.
+func TestTakenReasonStaysWhileTheSegmentIsStuck(t *testing.T) {
+	r := newRig(t, 2)
+	stuck := r.st.segs[0]
+	sk := taken(r, stuck)
+	const why = "was not uploaded: its place in the bucket already holds a different seal"
+	start := r.clk.Now()
+	r.step()
+	if _, ok := r.st.archived(r.st.segs[1].Name); !ok {
+		t.Fatal("the next segment was not uploaded")
+	}
+	if got := r.a.Err(); !strings.Contains(got, "segment "+stuck.Name) || !strings.Contains(got, why) || r.a.Behind() != 1 {
+		t.Fatalf("right after: err %q, behind %d; want the stuck segment's reason and 1 behind", got, r.a.Behind())
+	}
+	// Half an hour of ticks in which it is not looked at again, with more segments uploading.
+	more := writeSegments(t, filepath.Join(r.dir, "more"), t0.Add(5*time.Hour), 2)
+	r.st.segs = append(r.st.segs, more[0])
+	for m := 1; m <= 30; m++ {
+		r.clk.set(start.Add(time.Duration(m) * time.Minute))
+		r.step()
+		if got := r.a.Err(); !strings.Contains(got, why) {
+			t.Fatalf("minute %d: err %q, want the stuck segment's reason", m, got)
+		}
+	}
+	if _, ok := r.st.archived(more[0].Name); !ok {
+		t.Fatal("a later segment was not uploaded")
+	}
+
+	// An upload failure is shown while it lasts; the stuck reason is back when uploads work again.
+	r.st.segs = append(r.st.segs, more[1])
+	r.up.putErr = func(string) error { return errors.New("down") }
+	r.clk.set(start.Add(31 * time.Minute))
+	r.step()
+	if got := r.a.Err(); !strings.Contains(got, "down") || strings.Contains(got, why) {
+		t.Fatalf("while uploads fail: err %q, want the upload failure", got)
+	}
+	r.up.putErr = nil
+	r.clk.set(start.Add(33 * time.Minute))
+	r.step()
+	if _, ok := r.st.archived(more[1].Name); !ok {
+		t.Fatal("the upload did not recover")
+	}
+	if got := r.a.Err(); !strings.Contains(got, why) || !strings.Contains(got, "segment "+stuck.Name) {
+		t.Fatalf("after uploads recovered: err %q, want the stuck segment's reason back", got)
+	}
+
+	// The key is freed: the hourly re-check uploads the segment and the status is clean.
+	delete(r.up.objects, sk)
+	r.clk.set(start.Add(time.Hour))
+	r.step()
+	if _, ok := r.st.archived(stuck.Name); !ok {
+		t.Fatal("not uploaded after the key was freed")
+	}
+	if got := r.a.Err(); got != "" || r.a.Behind() != 0 {
+		t.Fatalf("after the key was freed: err %q, behind %d", got, r.a.Behind())
+	}
+}
+
+// With two segments stuck the oldest one's reason is shown, and the reason goes when the store
+// stops listing the segment.
+func TestTakenReasonNamesTheOldestAndGoesWithTheSegment(t *testing.T) {
+	r := newRig(t, 3)
+	first, second := r.st.segs[0], r.st.segs[1]
+	taken(r, first)
+	taken(r, second)
+	r.step()
+	if got := r.a.Err(); !strings.Contains(got, "segment "+first.Name) {
+		t.Fatalf("err %q, want the oldest stuck segment (%s)", got, first.Name)
+	}
+	r.st.segs = r.st.segs[1:] // the store dropped the oldest (its retention)
+	r.clk.add(time.Minute)
+	r.step()
+	if got := r.a.Err(); !strings.Contains(got, "segment "+second.Name) {
+		t.Fatalf("err %q, want the remaining stuck segment (%s)", got, second.Name)
+	}
+	r.st.segs = r.st.segs[1:]
+	r.clk.add(time.Minute)
+	r.step()
+	if got := r.a.Err(); got != "" {
+		t.Fatalf("err %q after the store dropped every stuck segment", got)
+	}
+}
+
+// The first upload that works after a start says so once, so an alert raised before a restart is
+// ended; later uploads say nothing.
+func TestFirstUploadAfterStartEndsAnEarlierAlert(t *testing.T) {
+	r := newRig(t, 2)
+	if r.alerts.droppedResolves() != 0 {
+		t.Fatal("a resolve before any upload")
+	}
+	r.step()
+	if got := r.alerts.droppedResolves(); got != 1 {
+		t.Fatalf("%d \"works again\" signals after the first uploads, want exactly 1", got)
+	}
+	r.st.segs = append(r.st.segs, writeSegments(t, filepath.Join(r.dir, "more"), t0.Add(5*time.Hour), 1)...)
+	r.clk.add(time.Minute)
+	r.step()
+	if got := r.alerts.droppedResolves(); got != 1 || len(r.alerts.all()) != 0 {
+		t.Fatalf("later uploads: %d signals, alerts %+v; want nothing more", got, r.alerts.all())
+	}
+
+	// An outage after uploads have worked: the alert it raises is ended by the next working upload.
+	r.st.segs = append(r.st.segs, writeSegments(t, filepath.Join(r.dir, "outage"), t0.Add(7*time.Hour), 1)...)
+	r.st.markErr = errors.New("down")
+	start := r.clk.Now()
+	for m := 1; m <= 90; m++ {
+		r.clk.set(start.Add(time.Duration(m) * time.Minute))
+		r.step()
+	}
+	if calls := r.alerts.all(); len(calls) != 1 || !calls[0].failing {
+		t.Fatalf("after 90 failing minutes: %+v, want the failing alert", calls)
+	}
+	r.st.markErr = nil
+	for m := 91; m <= 125; m++ {
+		r.clk.set(start.Add(time.Duration(m) * time.Minute))
+		r.step()
+	}
+	if calls := r.alerts.all(); len(calls) != 2 || calls[1].failing || r.alerts.droppedResolves() != 1 {
+		t.Fatalf("after recovery: %+v (dropped %d), want the alert ended once", calls, r.alerts.droppedResolves())
+	}
+
+	// A start in the middle of an outage: nothing until an upload works, then the one signal.
+	r2 := newRig(t, 1)
+	r2.up.putErr = func(string) error { return errors.New("down") }
+	r2.step()
+	if r2.alerts.droppedResolves() != 0 {
+		t.Fatal("a resolve while uploads fail")
+	}
+	r2.up.putErr = nil
+	r2.clk.add(2 * time.Minute)
+	r2.step()
+	if got := r2.alerts.droppedResolves(); got != 1 {
+		t.Fatalf("%d \"works again\" signals after the first working upload, want 1", got)
 	}
 }

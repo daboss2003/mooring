@@ -1,0 +1,21 @@
+name: shop-api
+services:
+    api:
+        image: ghcr.io/example/shop-api:1.4.0
+        healthcheck:
+            test:
+                - CMD
+                - wget
+                - -qO-
+                - http://localhost:3000/health
+            interval: 10s
+            timeout: 5s
+            retries: 3
+            start_period: 60s
+    cache:
+        image: redis:7.4
+        healthcheck:
+            test:
+                - CMD
+                - redis-cli
+                - ping

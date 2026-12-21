@@ -39,6 +39,15 @@ func refusedAt(n *yaml.Node, kind, format string, a ...any) error {
 	return &hardenError{msg: fmt.Sprintf(format, a...), kind: kind, line: n.Line, col: n.Column}
 }
 
+// extraDocumentError is the refusal of a file with more than one YAML document, with the position
+// of the second document's "---" when the parser gave one (0, 0 when the second document does not
+// parse).
+type extraDocumentError struct{ line, col int }
+
+func (e *extraDocumentError) Error() string { return "a definition must contain exactly one document" }
+
+const extraDocumentHint = "remove this line and everything below it, or put the second definition in its own file"
+
 // fieldError is a validation error that knows which key it is about ("spec.edge.routes[0].lb").
 // Its text is the wrapped error's.
 type fieldError struct {
@@ -94,7 +103,18 @@ func explainRefusal(raw []byte, file string, target reflect.Type, err error) (ou
 	p := yamldiag.Problem{Kind: yamldiag.KindSemantic, Msg: err.Error()}
 	var he *hardenError
 	var fe *fieldError
+	var xe *extraDocumentError
 	switch {
+	case errors.As(err, &xe):
+		p.Pos = yamldiag.Pos{Line: xe.line, Col: xe.col}
+		if p.Line == 0 {
+			// The second document does not parse: its start is read from the lines (the first
+			// document parsed, so a marker in column 1 is a marker).
+			p.Pos = yamldiag.SecondDocument(raw)
+		}
+		if p.Line > 0 {
+			p.Hint = extraDocumentHint
+		}
 	case errors.As(err, &he):
 		p.Kind, p.Pos = he.kind, yamldiag.Pos{Line: he.line, Col: he.col}
 	case errors.As(err, &fe):

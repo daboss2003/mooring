@@ -42,7 +42,9 @@ func TestAppDeleteFullTeardown(t *testing.T) {
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(filepath.Join(runDir, "docker-compose.yml"), []byte("services: {}\n"), 0o644)
+	if err := e.srv.writeComposeFile(slug, []byte("services: {}\n")); err != nil {
+		t.Fatal(err)
+	}
 	objDir := e.srv.gitObjectDir(slug)
 	if err := os.MkdirAll(objDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -75,6 +77,9 @@ func TestAppDeleteFullTeardown(t *testing.T) {
 	}
 	if _, err := os.Stat(objDir); !os.IsNotExist(err) {
 		t.Errorf("git object store (repo) not removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(appComposeFile(e.srv, slug))); !os.IsNotExist(err) {
+		t.Errorf("compose file directory not removed: %v", err)
 	}
 }
 

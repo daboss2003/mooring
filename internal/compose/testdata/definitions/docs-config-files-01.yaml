@@ -1,0 +1,43 @@
+apiVersion: mooring/v1
+kind: App
+metadata:
+  slug: broker
+spec:
+  compose:
+    services:
+      broker:
+        image: eclipse-mosquitto:2.0.20
+        ports:
+          - internal: 8883
+            publish: true
+            public: true
+        env:
+          LOG_DEST: stdout
+        config_files:
+          - template: |
+              listener 8883
+              certfile {{hm.CRT}}
+              keyfile {{hm.KEY}}
+              log_dest {{hm.LOG}}
+              # app {{hm.APP}}
+              bridge_password {{hm.BRIDGE}}
+              topic ${clientid}/# out
+            mount: /mosquitto/config/mosquitto.conf
+            bindings:
+              CRT: { cert: mqtt.example.com.crt }
+              KEY: { cert: mqtt.example.com.key }
+              LOG: { env: LOG_DEST }
+              APP: { app: slug }
+              BRIDGE: { secret: BRIDGE_PASSWORD }
+          - repo: config/acl.conf
+            mount: /mosquitto/config/acl.conf
+        secret_files: [BRIDGE_PASSWORD]
+        cert_bindings:
+          - hostname: mqtt.example.com
+            mount: /mosquitto/certs
+        volumes:
+          - name: broker_data
+            target: /mosquitto/data
+  secrets:
+    - name: BRIDGE_PASSWORD
+      generate: password:32

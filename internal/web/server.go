@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -79,10 +80,11 @@ type secState struct {
 	// The IP gate checks the unspoofable peer against this BEFORE any bearer is
 	// parsed (so a token id is never an enumeration oracle and an unknown bearer
 	// never triggers a DB lookup before the peer is admitted). It admits ONLY the
-	// /api/v1 surface — never the browser admin plane — and the presented token is
+	// /api/v1 routes (planeAPI: a mux of their own, no session) and the presented token is
 	// still re-bound to its OWN CIDR at auth time (the union is a coarse gate, not
-	// the grant). Recomputed on construction + SIGHUP; minting a token therefore
-	// requires a reload to widen the gate (fail-closed: stale = narrower).
+	// the grant). Recomputed on construction, on SIGHUP, when a token is revoked on the
+	// dashboard, and every tokenUnionRefreshEvery (refreshTokenUnion): a token minted or
+	// revoked from the CLI is in or out of the gate at the next reload or refresh.
 	tokenCIDRUnion []netip.Prefix
 }
 
@@ -136,6 +138,7 @@ type Deps struct {
 	DockerSem    *dockerexec.Semaphore       // global one-docker-child semaphore (shared with Runner)
 	APITokens    *apitoken.Store             // scoped read/deploy API tokens (M19; may be nil → /api/v1 disabled)
 	Backups      *backupstore.Store          // encrypted Mooring-state backups (may be nil)
+	BackupS3     func() BackupS3Status       // the backups.s3 destination's state for the Backups page (nil: not set)
 	CronStore    *cronstore.Store            // scheduled-task last-run bookkeeping (may be nil → cron disabled)
 
 	// EdgeDNSPlugins is the per-provider Caddy DNS plugin state (nil when no namespace uses dns01 or the
@@ -166,13 +169,19 @@ type Deps struct {
 
 // Server holds everything the request pipeline needs. Construct with New.
 type Server struct {
-	cfg            *config.Config // immutable parts (bind, cookie, edge, session)
-	configPath     string
-	version        string // running Mooring build version (Server tab .deb cleanup)
-	db             *store.DB
-	sessions       *session.Manager
-	audit          *audit.Logger
-	limiter        *rateLimiter
+	cfg        *config.Config // immutable parts (bind, cookie, edge, session)
+	configPath string
+	version    string // running Mooring build version (Server tab .deb cleanup)
+	db         *store.DB
+	sessions   *session.Manager
+	audit      *audit.Logger
+	limiter    *rateLimiter
+	// outsideLimiter is the general limiter for clients outside ip_allowlist (webhook callers, and
+	// API callers admitted by a token's CIDR set), keyed by outsideLimiterKey.
+	// Intentional: a table of its own — were it shared, addresses nobody vetted could fill it and
+	// an allowlisted operator, as a new key, would be refused.
+	outsideLimiter *rateLimiter
+	outsideAudit   *outsideAudit // bounds audit rows caused from outside ip_allowlist
 	templates      *template.Template
 	log            *slog.Logger
 	verifySem      chan struct{}
@@ -208,6 +217,8 @@ type Server struct {
 	deployQueue    *deployQueue                           // webhooks that arrived while the git gate was busy (pending_deploys.go)
 	leaseMu        sync.Mutex                             // guards leaseHolders
 	leaseHolders   map[string]int                         // app → holders of its expected_down lease (selfheal.go)
+	heldDownMu     sync.Mutex                             // guards heldDown
+	heldDown       map[string]map[string]int              // app → container id → holders: what a running deploy's stop step holds down (mountguard.go)
 	queuedRun      queuedDeployFn                         // test seam: replaces the real queued-deploy run
 	startGate      *startgate.Gate                        // host-wide container start pacing (nil = none; set post-construction)
 	shInfoMu       sync.Mutex                             // guards shInfo
@@ -225,6 +236,7 @@ type Server struct {
 	replicaStopper func(app, service, containerID string) // scaler targeted per-replica stop (set post-construction)
 	apiTokens      *apitoken.Store                        // scoped API tokens (M19; nil → /api/v1 disabled)
 	backups        *backupstore.Store                     // encrypted Mooring-state backups (may be nil)
+	backupS3       func() BackupS3Status                  // the backups.s3 destination's state (nil: not set)
 	githubClient   *github.Client                         // GitHub connect (M20; nil → feature off)
 	dockerSem      *dockerexec.Semaphore                  // global one-docker-child semaphore (may be nil)
 	setupConfirm   *confirmStore                          // single-use setup confirm tokens
@@ -271,58 +283,64 @@ func New(cfg *config.Config, d Deps) (*Server, error) {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	s := &Server{
-		cfg:           cfg,
-		configPath:    d.ConfigPath,
-		version:       d.Version,
-		updateCheck:   d.UpdateCheck,
-		imageScans:    d.ImageScans,
-		hostScans:     d.HostScans,
-		imageUpdates:  d.ImageUpdates,
-		serviceLogs:   d.ServiceLogs,
-		eventLog:      d.EventLog,
-		edgeErrors:    d.EdgeErrors,
-		db:            d.DB,
-		sessions:      session.New(d.DB, cfg.Session.IdleTimeout.D(), cfg.Session.AbsoluteTimeout.D()),
-		audit:         audit.New(d.DB, log),
-		limiter:       newRateLimiter(300, time.Minute),
-		templates:     tmpl,
-		log:           log,
-		verifySem:     make(chan struct{}, loginVerifyConcurrency),
-		apiVerifySem:  make(chan struct{}, apiVerifyConcurrency),
-		mon:           d.Monitor,
-		opsStore:      d.OpsStore,
-		prober:        d.Prober,
-		runner:        d.Runner,
-		docker:        d.Docker,
-		envStore:      d.EnvStore,
-		cfgStore:      d.CfgStore,
-		gitStore:      d.GitStore,
-		provStore:     d.ProvStore,
-		setupStore:    d.SetupStore,
-		alertStore:    d.AlertStore,
-		cronStore:     d.CronStore,
-		edgeRoutes:    d.EdgeRoutes,
-		edgeRecon:     d.EdgeRecon,
-		l4Routes:      d.L4Routes,
-		l4Reconcile:   d.L4Reconcile,
-		defStore:      d.DefStore,
-		edgeReason:    d.EdgeReason,
-		selfHeal:      d.SelfHeal,
-		scaling:       d.Scaling,
-		apiTokens:     d.APITokens,
-		backups:       d.Backups,
-		dockerSem:     d.DockerSem,
-		setupConfirm:  newConfirmStore(5 * time.Minute),
-		caddyCertRoot: defaultCaddyCertRoot,
-		webhookRL:     newRateLimiter(30, time.Minute),
-		webhookSeen:   newNonceCache(webhookNonceTTL),
-		webhookFlash:  newTokenFlash(2 * time.Minute),
-		discoFlash:    newDiscoveryFlash(5 * time.Minute),
-		gitDeploy:     dockerexec.NewSemaphore(),
-		deployQueue:   newDeployQueue(),
-		logStreams:    make(chan struct{}, maxConcurrentLogStreams),
+		cfg:            cfg,
+		configPath:     d.ConfigPath,
+		version:        d.Version,
+		updateCheck:    d.UpdateCheck,
+		imageScans:     d.ImageScans,
+		hostScans:      d.HostScans,
+		imageUpdates:   d.ImageUpdates,
+		serviceLogs:    d.ServiceLogs,
+		eventLog:       d.EventLog,
+		edgeErrors:     d.EdgeErrors,
+		db:             d.DB,
+		sessions:       session.New(d.DB, cfg.Session.IdleTimeout.D(), cfg.Session.AbsoluteTimeout.D()),
+		audit:          audit.New(d.DB, log),
+		limiter:        newRateLimiter(300, time.Minute),
+		outsideLimiter: newRateLimiter(300, time.Minute),
+		outsideAudit:   newOutsideAudit(),
+		templates:      tmpl,
+		log:            log,
+		verifySem:      make(chan struct{}, loginVerifyConcurrency),
+		apiVerifySem:   make(chan struct{}, apiVerifyConcurrency),
+		mon:            d.Monitor,
+		opsStore:       d.OpsStore,
+		prober:         d.Prober,
+		runner:         d.Runner,
+		docker:         d.Docker,
+		envStore:       d.EnvStore,
+		cfgStore:       d.CfgStore,
+		gitStore:       d.GitStore,
+		provStore:      d.ProvStore,
+		setupStore:     d.SetupStore,
+		alertStore:     d.AlertStore,
+		cronStore:      d.CronStore,
+		edgeRoutes:     d.EdgeRoutes,
+		edgeRecon:      d.EdgeRecon,
+		l4Routes:       d.L4Routes,
+		l4Reconcile:    d.L4Reconcile,
+		defStore:       d.DefStore,
+		edgeReason:     d.EdgeReason,
+		selfHeal:       d.SelfHeal,
+		scaling:        d.Scaling,
+		apiTokens:      d.APITokens,
+		backups:        d.Backups,
+		backupS3:       d.BackupS3,
+		dockerSem:      d.DockerSem,
+		setupConfirm:   newConfirmStore(5 * time.Minute),
+		caddyCertRoot:  defaultCaddyCertRoot,
+		webhookRL:      newRateLimiter(30, time.Minute),
+		webhookSeen:    newNonceCache(webhookNonceTTL),
+		webhookFlash:   newTokenFlash(2 * time.Minute),
+		discoFlash:     newDiscoveryFlash(5 * time.Minute),
+		gitDeploy:      dockerexec.NewSemaphore(),
+		deployQueue:    newDeployQueue(),
+		logStreams:     make(chan struct{}, maxConcurrentLogStreams),
 	}
 	s.edgeDNSPlugins = d.EdgeDNSPlugins
+	if s.envStore != nil {
+		s.envStore.SetKeepVersions(EnvKeepVersions(s.gitStore)) // a preview keeps fewer env versions
+	}
 	s.securityLogs = d.SecurityLogs
 	s.detections, s.detectReporter, s.feeds = d.Detections, d.DetectionReporter, d.Feeds
 	s.incidentSvc = d.Incidents
@@ -426,6 +444,60 @@ func (s *Server) reconcileAuthEpoch(ctx context.Context) {
 // activeTokenUnion recomputes the union of every active API token's CIDR set. On any
 // store error it returns nil (admitting NO token CIDRs) — a read failure must never
 // widen the IP gate, only narrow it (fail-closed).
+// tokenUnionRefreshEvery is how often the running server recomputes the token CIDR union on its
+// own. It picks up what no handler of this process saw: a token that expired, and a token minted
+// or revoked from the CLI (which also takes effect at once on a reload).
+var tokenUnionRefreshEvery = 2 * time.Minute
+
+// refreshTokenUnion recomputes the union of the active API tokens' CIDR sets and swaps it into
+// the live security state. One short read of the token table; nothing else of the state changes.
+func (s *Server) refreshTokenUnion(ctx context.Context) {
+	if s.apiTokens == nil {
+		return
+	}
+	// Detached from the caller's cancellation and bounded: the swap must not be lost because a
+	// browser went away, nor wait for long on the single DB connection.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	union, err := s.apiTokens.ActiveCIDRUnion(rctx, time.Now())
+	if err != nil {
+		// Intentional: keep the union in place instead of emptying it. The union only decides
+		// which addresses may reach /api/v1 at all; every request there still verifies its own
+		// token (revoked and expired ones fail), so a stale union grants nothing, while emptying
+		// it on a slow read would shut every API client out until the next refresh.
+		if s.log != nil {
+			s.log.Warn("apitoken: CIDR-union refresh failed; keeping the current union", "err", err)
+		}
+		return
+	}
+	for {
+		cur := s.sec.Load()
+		if cur == nil || slices.Equal(cur.tokenCIDRUnion, union) {
+			return
+		}
+		next := *cur
+		next.tokenCIDRUnion = union
+		// Compare-and-swap: a config reload that stored a new state in between is not undone.
+		if s.sec.CompareAndSwap(cur, &next) {
+			return
+		}
+	}
+}
+
+// runTokenUnionRefresh calls refreshTokenUnion every tokenUnionRefreshEvery until ctx ends.
+func (s *Server) runTokenUnionRefresh(ctx context.Context) {
+	t := time.NewTicker(tokenUnionRefreshEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.refreshTokenUnion(ctx)
+		}
+	}
+}
+
 func (s *Server) activeTokenUnion(ctx context.Context) []netip.Prefix {
 	if s.apiTokens == nil {
 		return nil
@@ -514,15 +586,72 @@ func (s *Server) ReloadWith(ctx context.Context, cfg *config.Config) error {
 }
 
 // Handler assembles the full middleware chain in pipeline order.
-func (s *Server) Handler() http.Handler {
+func (s *Server) Handler() http.Handler { return s.handler(nil) }
+
+// handler is Handler; extra (tests only) registers more routes on the full mux.
+func (s *Server) handler(extra func(mux *http.ServeMux)) http.Handler {
+	// Pipeline order: allowlist → headers → rate limit → plane router (→ session loader → full
+	// mux for a client inside ip_allowlist). Auth + CSRF are applied per-route inside the mux.
+	h := s.planeRouter(extra)
+	h = s.rateLimitMiddleware(h)
+	h = s.securityHeadersMiddleware(h)
+	h = s.allowlistMiddleware(h)
+	return h
+}
+
+// planeRouter serves a request from the mux of the plane the allowlist middleware gave it.
+//
+// Intentional: a request from outside ip_allowlist is not sent through the full mux with a check
+// in front of each route. Its plane has a mux of its own that holds only that plane's routes, so
+// no route added to the full mux later, and no mistake in a path predicate, can make any other
+// handler reachable from outside ip_allowlist. A request with no plane is served nothing.
+func (s *Server) planeRouter(extra func(mux *http.ServeMux)) http.Handler {
+	full := s.fullMux()
+	if extra != nil {
+		extra(full)
+	}
+	withSession := s.sessionMiddleware(full)
+	webhooks, api, health := http.NewServeMux(), http.NewServeMux(), http.NewServeMux()
+	s.registerWebhookRoutes(webhooks)
+	s.registerAPIRoutes(api)
+	s.registerHealthRoute(health)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch planeOf(r.Context()) {
+		case planeFull:
+			withSession.ServeHTTP(w, r)
+		case planeWebhook:
+			webhooks.ServeHTTP(w, r)
+		case planeAPI:
+			api.ServeHTTP(w, r)
+		case planeHealth:
+			health.ServeHTTP(w, r)
+		default:
+			notFound(w)
+		}
+	})
+}
+
+// registerHealthRoute registers the liveness probe. It is served on planeHealth only: the
+// allowlist middleware gives every request whose path is /healthz that plane.
+func (s *Server) registerHealthRoute(mux *http.ServeMux) {
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+}
+
+// registerWebhookRoutes registers the two webhook routes: on the full mux for a caller inside
+// ip_allowlist, and alone on planeWebhook's mux for every other caller.
+// Webhook: allowlist-exempt (CI egress) + auth-exempt, but HMAC-gated,
+// replay-protected, per-token rate-limited, and FETCH-ONLY (plan §5.7).
+func (s *Server) registerWebhookRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /webhook/{token}", capBody(1<<20, s.handleWebhook))
+	mux.HandleFunc("POST /webhook/pr/{token}", capBody(prWebhookBodyLimit, s.handlePRWebhook))
+}
+
+// fullMux is every route but /healthz: what a client inside ip_allowlist may reach.
+func (s *Server) fullMux() *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// Public (auth-exempt) routes.
-	mux.HandleFunc("GET /healthz", s.handleHealthz)
-	// Webhook: allowlist-exempt (CI egress) + auth-exempt, but HMAC-gated,
-	// replay-protected, per-token rate-limited, and FETCH-ONLY (plan §5.7).
-	mux.HandleFunc("POST /webhook/{token}", capBody(1<<20, s.handleWebhook))
-	mux.HandleFunc("POST /webhook/pr/{token}", capBody(prWebhookBodyLimit, s.handlePRWebhook))
+	s.registerWebhookRoutes(mux)
 	mux.HandleFunc("GET /login", s.withCSRFToken(s.handleLoginGet))
 	// capBody is OUTERMOST so the body is bounded before requireCSRF parses it.
 	mux.HandleFunc("POST /login", capBody(loginBodyLimit, s.requireCSRF(s.handleLoginPost)))
@@ -719,6 +848,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /settings/backups/create", capBody(loginBodyLimit, s.requirePerm("admin", s.requireCSRF(s.handleBackupCreate))))
 	mux.HandleFunc("POST /settings/backups/delete", capBody(loginBodyLimit, s.requirePerm("admin", s.requireCSRF(s.handleBackupDelete))))
 
+	s.registerAPIRoutes(mux)
+	return mux
+}
+
+// registerAPIRoutes registers the /api/v1 routes: on the full mux for a caller inside
+// ip_allowlist, and alone on planeAPI's mux for a caller admitted by an API token's CIDR set.
+func (s *Server) registerAPIRoutes(mux *http.ServeMux) {
 	// Scoped machine API (M19, plan §17.1): bearer-ONLY, cookie-REJECTING,
 	// CSRF-EXEMPT (no ambient credential to abuse). requireToken is the sole gate —
 	// these routes are deliberately NOT wrapped in requireAuth/requireCSRF. A token
@@ -729,15 +865,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/events", s.requireToken(fixedScope("events:read"), s.handleAPIEvents))
 	mux.HandleFunc("GET /api/v1/audit", s.requireToken(fixedScope("audit:read"), s.handleAPIAudit))
 	mux.HandleFunc("POST /api/v1/apps/{project}/deploy", capBody(1<<20, s.requireToken(deployScope, s.handleAPIDeploy)))
-
-	// Pipeline order: allowlist → headers → rate limit → session loader → router.
-	// (auth + CSRF are applied per-route inside the mux.)
-	var h http.Handler = mux
-	h = s.sessionMiddleware(h)
-	h = s.rateLimitMiddleware(h)
-	h = s.securityHeadersMiddleware(h)
-	h = s.allowlistMiddleware(h)
-	return h
 }
 
 // Run starts the loopback admin HTTP server (the SSH-tunnel path) and blocks until ctx is
@@ -747,6 +874,7 @@ func (s *Server) Handler() http.Handler {
 // REAL client — the two paths thus carry different trust without a config contradiction.
 func (s *Server) Run(ctx context.Context) error {
 	handler := s.Handler()
+	go s.runTokenUnionRefresh(ctx)
 	newSrv := func(addr string, h http.Handler) *http.Server {
 		return &http.Server{
 			Addr:              addr,
@@ -849,10 +977,17 @@ func clearWriteDeadline(w http.ResponseWriter) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 }
 
-// auditDeny records an allowlist denial (called from the allowlist middleware).
-func (s *Server) auditDeny(r *http.Request, peer, client netip.Addr) {
+// auditDeny records an allowlist denial (called from the allowlist middleware). The caller is
+// not authenticated and not yet rate-limited, so the row is written only within the outside-audit
+// budget of the client address; the request is refused either way.
+// why ("" for an address outside ip_allowlist) names another reason for the refusal.
+func (s *Server) auditDeny(r *http.Request, peer, client netip.Addr, why string) {
+	ok, note := s.outsideAudit.admit(client)
+	if !ok {
+		return
+	}
 	_ = s.audit.Log(r.Context(), audit.Event{
 		IP: peer.String(), Action: "allowlist_deny", Outcome: audit.Deny, Level: audit.Security,
-		Target: r.URL.Path, Detail: "resolved client " + client.String(), UA: r.UserAgent(),
+		Target: r.URL.Path, Detail: "resolved client " + client.String() + why + note, UA: r.UserAgent(),
 	})
 }

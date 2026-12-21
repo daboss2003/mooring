@@ -10,10 +10,13 @@
 //     signing regression fails the build rather than silently corrupting auth.
 //   - Uploads use x-amz-content-sha256: UNSIGNED-PAYLOAD, which is valid over TLS and
 //     lets Put STREAM the body — the backup is never hashed or buffered in RAM. Upload is a
-//     SINGLE PUT (no multipart yet), so objects over 5 GiB are rejected on AWS; MinIO/R2/B2
-//     have higher/no single-PUT caps.
+//     SINGLE PUT (no multipart yet), so Put refuses an object over 5 GiB (ErrTooLarge) before
+//     sending anything.
 //   - The secret key and the Authorization header are never logged (this package logs
 //     nothing at all) and never appear in returned errors.
+//   - A refused request is an *Error: the status, plus the provider's error code and bucket
+//     region when they have exactly the expected shape. No other text from the endpoint (the
+//     response body, a request id) reaches an error.
 //   - HTTPS by default; plain http is opt-in (Config.Insecure) for MinIO on a trusted
 //     private network.
 package s3
@@ -27,12 +30,19 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
 
-// ErrNotFound is matched (errors.Is) by the error Get returns for a missing object.
+// ErrNotFound is matched (errors.Is) by the error Get returns for a missing object: a 404 that
+// says NoSuchKey in a whole S3 error document, or a 404 with no body at all. A missing bucket is
+// not a missing object (an *Error, 404 NoSuchBucket), and neither is any other 404.
 var ErrNotFound = errors.New("s3: object not found")
+
+// ErrTooLarge is matched (errors.Is) by the error Put returns for an object over the 5 GiB one
+// upload can hold. Nothing was sent: it says nothing about the bucket.
+var ErrTooLarge = errors.New("s3: object is over the 5 GiB single-upload limit")
 
 // Config describes the target bucket and credentials. UsePathStyle defaults the
 // caller toward path-style URLs (https://endpoint/bucket/key), which every
@@ -65,6 +75,10 @@ type Client struct {
 // per-phase timeouts (dial/TLS/response-header) but NO whole-request Timeout: a
 // multi-GB upload legitimately streams for many minutes, so request cancellation is
 // left to the caller's context instead of a blunt deadline that would abort big Puts.
+//
+// The default client does not follow redirects: S3 answers 301/307 for a bucket in another region,
+// and that answer reaches the caller as an *Error carrying the region. (Following could not work
+// anyway: the signature covers the host.) A caller's own hc keeps its own redirect policy.
 func New(cfg Config, hc *http.Client) (*Client, error) {
 	// Tolerate an endpoint pasted with a scheme or trailing slash.
 	cfg.Endpoint = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(cfg.Endpoint, "https://"), "http://"), "/")
@@ -95,6 +109,7 @@ func New(cfg Config, hc *http.Client) (*Client, error) {
 				MaxIdleConns:          32,
 			},
 			// No Timeout: uploads stream; the ctx passed to each call cancels them.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		}
 	}
 	return &Client{cfg: cfg, hc: hc}, nil
@@ -105,8 +120,9 @@ func New(cfg Config, hc *http.Client) (*Client, error) {
 const singlePutMax = 5 << 30
 
 // Put uploads exactly size bytes read from r to key. The body is streamed (never fully
-// buffered) using UNSIGNED-PAYLOAD signing. contentType may be "". Objects over 5 GiB are
-// rejected (single PUT only; no multipart yet).
+// buffered) using UNSIGNED-PAYLOAD signing. contentType may be "". An object over 5 GiB is
+// refused before any request with an error matching ErrTooLarge (single PUT only; no multipart
+// yet).
 func (c *Client) Put(ctx context.Context, key string, r io.Reader, size int64, contentType string) error {
 	if key == "" {
 		return errors.New("s3: put: empty key")
@@ -118,7 +134,7 @@ func (c *Client) Put(ctx context.Context, key string, r io.Reader, size int64, c
 	// single PUT (no multipart yet), so fail early with a clear message rather than a raw 400
 	// EntityTooLarge from the server after streaming the whole body.
 	if size > singlePutMax {
-		return fmt.Errorf("s3: object is %d bytes, over the %d-byte single-PUT limit (multipart upload is not yet implemented)", size, int64(singlePutMax))
+		return fmt.Errorf("s3: put: %d bytes, over the %d-byte single-PUT limit (multipart upload is not yet implemented): %w", size, int64(singlePutMax), ErrTooLarge)
 	}
 	u := c.objectURL(key)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u.String(), r)
@@ -138,7 +154,7 @@ func (c *Client) Put(ctx context.Context, key string, r io.Reader, size int64, c
 	}
 	defer drainClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return c.responseError("put "+key, resp)
+		return c.responseError("put", resp)
 	}
 	return nil
 }
@@ -146,7 +162,10 @@ func (c *Client) Put(ctx context.Context, key string, r io.Reader, size int64, c
 // Get streams the object at key. The caller must close the body and must bound how much it reads
 // (io.LimitReader): size is the server's Content-Length (-1 when it sent none) and is not checked
 // here. The body is returned exactly as stored (no transparent decompression). A missing object
-// returns an error matching ErrNotFound.
+// returns an error matching ErrNotFound: a 404 whose body is a whole S3 error document with the
+// code NoSuchKey, or a 404 with no body (providers that send none). Any other 404 is an *Error
+// like every other refused request: NoSuchBucket, another code, and a body that is not an S3
+// error (a proxy's or CDN's page, a cut or malformed document), which gets an empty Code.
 func (c *Client) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
 	if key == "" {
 		return nil, 0, errors.New("s3: get: empty key")
@@ -169,16 +188,18 @@ func (c *Client) Get(ctx context.Context, key string) (io.ReadCloser, int64, err
 	switch resp.StatusCode {
 	case http.StatusOK:
 		return resp.Body, resp.ContentLength, nil
-	case http.StatusNotFound:
-		drainClose(resp.Body)
-		return nil, 0, fmt.Errorf("s3: get %q: %w", key, ErrNotFound)
 	default:
 		defer drainClose(resp.Body)
-		return nil, 0, c.responseError("get "+key, resp)
+		e, noObject := c.refusal("get", resp)
+		if noObject {
+			return nil, 0, fmt.Errorf("s3: get %q: %w", key, ErrNotFound)
+		}
+		return nil, 0, e
 	}
 }
 
-// Delete removes key. It is idempotent: a 404 (already gone) is not an error.
+// Delete removes key. It is idempotent: a 404 that says the object is already gone (the rule Get
+// uses for ErrNotFound: NoSuchKey, or no body) is not an error. Any other 404 is an *Error.
 func (c *Client) Delete(ctx context.Context, key string) error {
 	if key == "" {
 		return errors.New("s3: delete: empty key")
@@ -197,10 +218,14 @@ func (c *Client) Delete(ctx context.Context, key string) error {
 	}
 	defer drainClose(resp.Body)
 	switch resp.StatusCode {
-	case http.StatusOK, http.StatusNoContent, http.StatusNotFound:
+	case http.StatusOK, http.StatusNoContent:
 		return nil
 	default:
-		return c.responseError("delete "+key, resp)
+		e, noObject := c.refusal("delete", resp)
+		if noObject {
+			return nil
+		}
+		return e
 	}
 }
 
@@ -225,39 +250,26 @@ func (c *Client) List(ctx context.Context, prefix string) ([]Object, error) {
 		if page >= maxListPages {
 			return nil, fmt.Errorf("s3: list %q: more than %d pages", prefix, maxListPages)
 		}
-		params := [][2]string{{"list-type", "2"}}
-		if prefix != "" {
-			params = append(params, [2]string{"prefix", prefix})
-		}
-		if token != "" {
-			params = append(params, [2]string{"continuation-token", token})
-		}
-		u := c.bucketURL()
-		u.RawQuery = canonicalQuery(params) // the signed query == the wire query
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		resp, err := c.listRequest(ctx, prefix, token, 0)
 		if err != nil {
-			return nil, fmt.Errorf("s3: list: %w", err)
+			return nil, err
 		}
-		req.URL = u
-		c.sign(req, unsignedPayload)
-
-		resp, err := c.hc.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("s3: list %q: %w", prefix, err)
+		if resp.StatusCode != http.StatusOK {
+			e := c.responseError("list", resp)
+			drainClose(resp.Body)
+			return nil, e
 		}
 		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxListPage))
 		drainClose(resp.Body)
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("s3: list %q: unexpected status %s: %s", prefix, resp.Status, snippet(c.scrub(string(body))))
-		}
 		if rerr != nil {
 			return nil, fmt.Errorf("s3: list %q: read body: %w", prefix, rerr)
 		}
 
 		var lr listBucketResult
 		if err := xml.Unmarshal(body, &lr); err != nil {
-			return nil, fmt.Errorf("s3: list %q: parse: %w", prefix, err)
+			// Intentional: the parser's message is left out — it quotes element names from the
+			// body, which a hostile endpoint chooses.
+			return nil, notS3("list")
 		}
 		if len(out)+len(lr.Contents) > maxListObjects {
 			return nil, fmt.Errorf("s3: list %q: more than %d objects", prefix, maxListObjects)
@@ -274,6 +286,36 @@ func (c *Client) List(ctx context.Context, prefix string) ([]Object, error) {
 		}
 		return out, nil
 	}
+}
+
+// listRequest sends one signed ListObjectsV2 request: prefix and token when set, max-keys when
+// maxKeys > 0. The caller closes the body.
+func (c *Client) listRequest(ctx context.Context, prefix, token string, maxKeys int) (*http.Response, error) {
+	params := [][2]string{{"list-type", "2"}}
+	if maxKeys > 0 {
+		params = append(params, [2]string{"max-keys", strconv.Itoa(maxKeys)})
+	}
+	if prefix != "" {
+		params = append(params, [2]string{"prefix", prefix})
+	}
+	if token != "" {
+		params = append(params, [2]string{"continuation-token", token})
+	}
+	u := c.bucketURL()
+	u.RawQuery = canonicalQuery(params) // the signed query == the wire query
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("s3: list: %w", err)
+	}
+	req.URL = u
+	c.sign(req, unsignedPayload)
+
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("s3: list %q: %w", prefix, err)
+	}
+	return resp, nil
 }
 
 // listBucketResult maps the ListObjectsV2 XML response. encoding/xml matches by local
@@ -358,36 +400,6 @@ func (c *Client) host() string {
 		return c.cfg.Endpoint
 	}
 	return c.cfg.Bucket + "." + c.cfg.Endpoint
-}
-
-// responseError builds an error from a non-success response, including a bounded body
-// snippet (S3 errors are small XML documents), scrubbed of the client's credentials.
-func (c *Client) responseError(op string, resp *http.Response) error {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-	// Intentional: scrub the whole body first; a credential straddling the cut would survive a
-	// scrub of the cut text.
-	return fmt.Errorf("s3: %s: unexpected status %s: %s", op, resp.Status, snippet(c.scrub(string(body))))
-}
-
-// scrub removes the access key id and secret key from text the server sent back. S3 never
-// receives the secret, but a hostile or misconfigured endpoint can echo anything, and the error
-// text reaches logs and the dashboard.
-func (c *Client) scrub(s string) string {
-	for _, cred := range []string{c.cfg.SecretAccessKey, c.cfg.AccessKeyID} {
-		if cred != "" {
-			s = strings.ReplaceAll(s, cred, "[redacted]")
-		}
-	}
-	return s
-}
-
-// snippet trims a body for safe inclusion in an error string.
-func snippet(body string) string {
-	s := strings.TrimSpace(body)
-	if len(s) > 512 {
-		s = s[:512] + "…"
-	}
-	return s
 }
 
 // drainClose drains a bounded amount of the body then closes it, so the underlying

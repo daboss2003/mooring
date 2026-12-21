@@ -104,6 +104,40 @@ func parse(spec string) (kind string, param int, err error) {
 	}
 }
 
+// MaxValueLens is, for each Output Mint returns for spec (in the same order), the most bytes its Value
+// can take: exact for hex, base64 and password, an upper bound for a keypair (a key's DER length varies by
+// a few bytes). It lets a caller check what minting would store before minting anything.
+func MaxValueLens(spec string) ([]int, error) {
+	kind, param, err := parse(spec)
+	if err != nil {
+		return nil, err
+	}
+	switch kind {
+	case "hex":
+		return []int{2 * param}, nil
+	case "base64":
+		return []int{base64.StdEncoding.EncodedLen(param)}, nil
+	case "password":
+		return []int{param}, nil
+	case "rsa":
+		// PKCS#8 holds n and d (BITS/8 bytes each) and five values of half that size, each with a few
+		// bytes of DER framing; PKIX holds n and the exponent. 64 bytes covers the framing of either.
+		return []int{b64PEMLen("PRIVATE KEY", param/8*5+64), b64PEMLen("PUBLIC KEY", param/8+64)}, nil
+	case "ed25519":
+		return []int{b64PEMLen("PRIVATE KEY", 64), b64PEMLen("PUBLIC KEY", 64)}, nil
+	}
+	return nil, fmt.Errorf("generate %q: unreachable", spec)
+}
+
+// b64PEMLen is the length of a PEM block of type typ holding derLen bytes, base64-encoded as Mint stores
+// it: pem.EncodeToMemory writes the header line, the DER in base64 lines of 64 characters, the footer line.
+func b64PEMLen(typ string, derLen int) int {
+	body := base64.StdEncoding.EncodedLen(derLen)
+	lines := (body + 63) / 64
+	pemLen := len("-----BEGIN "+typ+"-----\n") + body + lines + len("-----END "+typ+"-----\n")
+	return base64.StdEncoding.EncodedLen(pemLen)
+}
+
 // Mint generates the value(s) for spec. Output values are always newline-free
 // (PEM keypairs are base64-encoded with Enc="b64"), so they are safe to store.
 func Mint(spec string) ([]Output, error) {

@@ -30,6 +30,12 @@ func (c *Collector) IngestRecord(rec AccessRecord) {
 	if c == nil || c.agg == nil || c.idx == nil {
 		return
 	}
+	if rec.EdgeRedirect() {
+		// Intentional: the edge answered this itself (a 308 in well under a millisecond) and the
+		// client comes back over https://, which is the request the app serves. Counting both would
+		// double the request rate and pull p95 down, so the redirect is no sample of the service.
+		return
+	}
 	if key, ok := c.idx.Lookup(rec.Host, rec.Path); ok {
 		c.agg.Record(key, rec.DurMs)
 	}

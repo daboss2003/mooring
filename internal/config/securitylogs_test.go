@@ -274,7 +274,8 @@ func docBlocks(t *testing.T, path, prefix, start string) []string {
 // example parses, and the full block of each shows the defaults the code applies.
 func TestSecurityLogsDocBlocksParse(t *testing.T) {
 	for _, src := range []struct{ path, prefix string }{
-		{"../../docs/host-file.md", ""},
+		// The reference page ends with the packaged example, where the block is commented out.
+		{"../../docs/host-file.md", "# "},
 		{"../../deploy/nfpm/config.example.yaml", "# "},
 		{"../../docs/security-logs.md", ""},
 	} {

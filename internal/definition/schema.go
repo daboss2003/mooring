@@ -14,6 +14,7 @@ package definition
 import (
 	"fmt"
 	"math"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -683,11 +684,18 @@ type Route struct {
 	PathPrefix      string `yaml:"path_prefix"`
 	HSTS            bool   `yaml:"hsts"`
 	SecurityHeaders bool   `yaml:"security_headers"`
-	RedirectHTTP    bool   `yaml:"redirect_http"`
-	UpstreamScheme  string `yaml:"upstream_scheme,omitempty"` // "" (=http) | http | https — how the edge dials the upstream
-	CA              string `yaml:"ca,omitempty"`              // "" = default issuer; else a named CA from config.yaml edge.cas
-	LB              string `yaml:"lb,omitempty"`              // copy selection when scaled: "" (=least_conn) | least_conn | round_robin | ip_hash | cookie
+	// RedirectHTTP: absent (nil) or true = the edge redirects http:// requests for this route to
+	// https://; false = it serves them over plain HTTP. A pointer because the default is true: only a
+	// file that says redirect_http: false opts out. Read it through RedirectsHTTP.
+	RedirectHTTP   *bool  `yaml:"redirect_http,omitempty"`
+	UpstreamScheme string `yaml:"upstream_scheme,omitempty"` // "" (=http) | http | https — how the edge dials the upstream
+	CA             string `yaml:"ca,omitempty"`              // "" = default issuer; else a named CA from config.yaml edge.cas
+	LB             string `yaml:"lb,omitempty"`              // copy selection when scaled: "" (=least_conn) | least_conn | round_robin | ip_hash | cookie
 }
+
+// RedirectsHTTP reports whether the edge redirects this route's http:// requests to https://: true
+// unless the file says redirect_http: false.
+func (r Route) RedirectsHTTP() bool { return r.RedirectHTTP == nil || *r.RedirectHTTP }
 
 // Scaling is the opt-in auto-scaling policy (§8A) for one service.
 type Scaling struct {
@@ -1797,6 +1805,249 @@ func validateVolume(svc string, v Volume) error {
 	return nil
 }
 
+// Rules for NEW input only: ParseNamed (a mooring.yaml read from a repository, an upload or
+// `mooring validate`) and ValidateForSubmit run them; ParseStored does not, so a canonical stored
+// before a rule existed stays readable (one unreadable row would fail CurrentAll for every app).
+// The compose validator refuses the same shapes at an existing app's next deploy, redeploy, scale
+// or self-heal.
+
+// maxMountPath / maxMountPart cap every path mooring.yaml puts in the compose file (Linux's PATH_MAX
+// and NAME_MAX). The compose validator caps them again.
+const (
+	maxMountPath = 4096
+	maxMountPart = 255
+)
+
+// mooringHostPorts are host ports no service may publish beyond those validateServices refuses as
+// any port (2019, 2375, 9000): 80 and 443 when an internal port is published as itself, and 9001,
+// the default port of the dashboard's edge listener (admin.edge_listen).
+var mooringHostPorts = map[int]string{
+	80:   "the managed edge owns it: remove publish and add an edge route",
+	443:  "the managed edge owns it: remove publish and add an edge route",
+	9001: "Mooring's dashboard listens on it for the edge (admin.edge_listen)",
+}
+
+// dollarInPath ends the refusal of a path with a `$`: the generator writes paths as they are, and
+// docker compose reads `$x`, `${x}` and `$$` in them as variables or an escape (`data$x` mounts data).
+const dollarInPath = "contains $, which docker compose reads as a variable: rename the path"
+
+func mountPathTooLong(p string) bool {
+	if len(p) > maxMountPath {
+		return true
+	}
+	for _, part := range strings.Split(p, "/") {
+		if len(part) > maxMountPart {
+			return true
+		}
+	}
+	return false
+}
+
+// mooringRunDirPath says why a bind source (cleaned, relative to the app's run dir) would cover a
+// file Mooring writes there, or returns "": the run dir itself, .mooring and everything in it
+// (generated Dockerfiles, rendered config, secret and certificate files, the digests), the
+// generated docker-compose.yml and the .dockerignore Mooring writes. A container that can write to
+// one could change what Mooring runs or mounts next, after it was checked.
+func mooringRunDirPath(clean string) string {
+	switch {
+	case clean == ".":
+		return "is the app directory itself: it holds the files Mooring writes for the app, and a container that can write there could change them; mount a subdirectory such as data"
+	case clean == ".mooring" || strings.HasPrefix(clean, ".mooring/"):
+		return "is inside .mooring, the folder where Mooring keeps this app's generated Dockerfiles, config, secret and certificate files; mount a different directory"
+	case clean == "docker-compose.yml":
+		return "is named docker-compose.yml, like the compose file Mooring generates; mount a different file"
+	case clean == ".dockerignore":
+		return "is the .dockerignore Mooring writes to keep .mooring out of builds; mount a different file"
+	}
+	return ""
+}
+
+// validateNewInput runs the rules for new input (see above). The first problem is returned, at the
+// key it is about.
+func (s *Spec) validateNewInput() error {
+	type bindSource struct{ svc, src, clean, key string }
+	var binds []bindSource
+	tooLong := fmt.Sprintf("is too long (at most %d bytes, and %d per part between slashes)", maxMountPath, maxMountPart)
+	for _, name := range s.serviceNames() {
+		svc := s.Compose.Services[name]
+		at := servicePath(name)
+		for i, v := range svc.Volumes {
+			key := fmt.Sprintf("%s.volumes[%d]", at, i)
+			if mountPathTooLong(v.Target) {
+				return atf(key+".target", "service %q volume target %s", name, tooLong)
+			}
+			if strings.Contains(v.Target, "$") {
+				return atf(key+".target", "service %q volume target %q %s", name, v.Target, dollarInPath)
+			}
+			if v.Name != "" {
+				if len(v.Name) < 2 {
+					return atf(key+".name", "service %q volume name %q must be at least two characters: docker compose reads a one-letter name before ':' as a Windows drive letter", name, v.Name)
+				}
+				continue
+			}
+			if mountPathTooLong(v.Source) {
+				return atf(key+".source", "service %q bind source %s", name, tooLong)
+			}
+			if strings.Contains(v.Source, "$") {
+				return atf(key+".source", "service %q volume source %q %s", name, v.Source, dollarInPath)
+			}
+			clean := path.Clean(v.Source)
+			if why := mooringRunDirPath(clean); why != "" {
+				return atf(key+".source", "service %q bind source %q %s", name, v.Source, why)
+			}
+			binds = append(binds, bindSource{svc: name, src: v.Source, clean: clean, key: key + ".source"})
+		}
+		for i, cf := range svc.ConfigFiles {
+			key := fmt.Sprintf("%s.config_files[%d].mount", at, i)
+			if mountPathTooLong(cf.Mount) {
+				return atf(key, "service %q config_files mount %s", name, tooLong)
+			}
+			if strings.Contains(cf.Mount, "$") {
+				return atf(key, "service %q config_files mount %q %s", name, cf.Mount, dollarInPath)
+			}
+		}
+		for i, cb := range svc.CertBindings {
+			key := fmt.Sprintf("%s.cert_bindings[%d].mount", at, i)
+			if mountPathTooLong(cb.Mount) {
+				return atf(key, "service %q cert_bindings mount %s", name, tooLong)
+			}
+			if strings.Contains(cb.Mount, "$") {
+				return atf(key, "service %q cert_bindings mount %q %s", name, cb.Mount, dollarInPath)
+			}
+		}
+		for i, p := range svc.Ports {
+			if !p.Publish {
+				continue
+			}
+			host := p.Internal
+			if p.Published != 0 {
+				host = p.Published
+			}
+			if why, ok := mooringHostPorts[host]; ok {
+				return atf(fmt.Sprintf("%s.ports[%d]", at, i), "service %q port %d would publish host port %d: %s", name, p.Internal, host, why)
+			}
+		}
+	}
+	for i, r := range s.Edge.L4Routes {
+		if r.Listen == 9001 {
+			return atf(fmt.Sprintf("spec.edge.l4_routes[%d].listen", i), "edge l4_route listen port 9001 is not allowed: %s", mooringHostPorts[9001])
+		}
+	}
+	if err := s.validateGeneratedCounts(); err != nil {
+		return err
+	}
+	if err := s.validateSecretNames(); err != nil {
+		return err
+	}
+	// A setup capture written over a file Mooring keeps in the app directory.
+	if s.Setup != nil {
+		for i, p := range s.Setup.Produces {
+			if err := sandbox.ValidateCaptureTarget(p); err != nil {
+				return atf(fmt.Sprintf("spec.setup.produces[%d]", i), "spec.setup: %v", err)
+			}
+		}
+	}
+	// One bind source inside another (of any service): a container that can write to the outer
+	// directory could swap part of the inner path for a symlink between Mooring's check and the
+	// mount. Mooring's own mounts live under .mooring, which the rule above keeps every bind source
+	// out of. Intentional: equal sources are allowed — two services sharing a directory is common,
+	// and no container holds the parent of a directory another one mounts.
+	order := make([]int, len(binds))
+	for i := range order {
+		order[i] = i
+	}
+	sortKey := func(i int) string { return strings.ReplaceAll(binds[i].clean, "/", "\x00") }
+	sort.SliceStable(order, func(a, b int) bool { return sortKey(order[a]) < sortKey(order[b]) })
+	var open []int // the ancestors of the current path among the sources, outermost first
+	for _, i := range order {
+		p := binds[i].clean
+		for len(open) > 0 {
+			top := binds[open[len(open)-1]].clean
+			if p == top || strings.HasPrefix(p, top+"/") {
+				break
+			}
+			open = open[:len(open)-1]
+		}
+		if len(open) > 0 {
+			out := binds[open[len(open)-1]]
+			if out.clean == p {
+				continue
+			}
+			in := binds[i]
+			return atf(in.key, "service %q bind source %q is inside bind source %q of service %q: a container that can write to the outer one could swap part of the inner path for a link before docker mounts it; use directories that are not inside each other", in.svc, in.src, out.src, out.svc)
+		}
+		open = append(open, i)
+	}
+	return nil
+}
+
+// MaxGeneratedSecrets and MaxGeneratedKeypairs bound the generate: secrets one definition may declare
+// (keypairs are rsa: and ed25519, and count toward both). Each deploy mints the ones the app's store
+// doesn't hold yet, while it holds the host-wide deploy gate: an rsa:4096 key takes about 0.6 s of CPU,
+// and every minted value stays in the store (envstore.MaxBytes) until it is removed there.
+const (
+	MaxGeneratedSecrets  = 1024
+	MaxGeneratedKeypairs = 64
+)
+
+// validateGeneratedCounts refuses a definition with more generate: secrets than MaxGeneratedSecrets, or
+// more keypairs than MaxGeneratedKeypairs, at the first entry over the limit.
+func (s *Spec) validateGeneratedCounts() error {
+	total, keypairs := 0, 0
+	for _, sec := range s.Secrets {
+		if sec.Generate != "" {
+			total++
+			if secretgen.IsKeypair(sec.Generate) {
+				keypairs++
+			}
+		}
+	}
+	if total <= MaxGeneratedSecrets && keypairs <= MaxGeneratedKeypairs {
+		return nil
+	}
+	n, k := 0, 0
+	for i, sec := range s.Secrets {
+		if sec.Generate == "" {
+			continue
+		}
+		n++
+		if n > MaxGeneratedSecrets {
+			return atf(fmt.Sprintf("spec.secrets[%d]", i), "secret %q: an app may have at most %d generate: secrets, and this file has %d; remove the ones the app does not use", sec.Name, MaxGeneratedSecrets, total)
+		}
+		if secretgen.IsKeypair(sec.Generate) {
+			if k++; k > MaxGeneratedKeypairs {
+				return atf(fmt.Sprintf("spec.secrets[%d]", i), "secret %q: an app may have at most %d generate: keypairs (rsa: or ed25519), and this file has %d; remove the ones the app does not use", sec.Name, MaxGeneratedKeypairs, keypairs)
+			}
+		}
+	}
+	return nil
+}
+
+// validateSecretNames refuses, at the first entry in the file, a secret declared twice, and a secret named
+// <NAME>_PUB next to a keypair secret NAME (rsa: or ed25519), which makes that name itself (its public half).
+// A deploy mints a keypair only while neither of its names has a value: one that minted <NAME>_PUB for the
+// other entry would never mint NAME.
+func (s *Spec) validateSecretNames() error {
+	keypairs := map[string]bool{}
+	for _, sec := range s.Secrets {
+		if secretgen.IsKeypair(sec.Generate) {
+			keypairs[sec.Name] = true
+		}
+	}
+	seen := make(map[string]bool, len(s.Secrets))
+	for i, sec := range s.Secrets {
+		at := fmt.Sprintf("spec.secrets[%d]", i)
+		if seen[sec.Name] {
+			return atf(at, "secret %q is declared twice; remove one of them", sec.Name)
+		}
+		seen[sec.Name] = true
+		if pair, ok := strings.CutSuffix(sec.Name, secretgen.PubSuffix); ok && keypairs[pair] {
+			return atf(at, "secret %q: a keypair secret %q already makes %s (its public half); rename one of them", sec.Name, pair, sec.Name)
+		}
+	}
+	return nil
+}
+
 func (s *Spec) validateSecrets() (err error) {
 	entry := ""
 	defer func() { err = at(entry, err) }()
@@ -1954,7 +2205,8 @@ func (s *Spec) validateSetup() error {
 	}
 	autoDeploy := s.Git != nil && s.Git.AutoDeploy
 	ss := sandbox.ScriptSet{Script: s.Setup.Script, Trigger: s.Setup.Trigger, Produces: s.Setup.Produces}
-	if err := ss.Validate(autoDeploy); err != nil {
+	// ValidateShape: the capture-target rule is a rule for new input (validateNewInput).
+	if err := ss.ValidateShape(autoDeploy); err != nil {
 		return at("spec.setup", fmt.Errorf("spec.setup: %w", err))
 	}
 	return nil

@@ -124,12 +124,14 @@ func NewIndex(raw []byte) (*Index, error) { return newIndex(raw) }
 
 // Pos is the position of the VALUE at path ("edge.acme_email", "users[1].role"), or of the key when
 // the value is a mapping or a list; false when the path isn't in the file (the position of its
-// nearest existing parent is returned then).
+// nearest existing parent is returned then). A path that goes through an alias (*name) or a merge of
+// an anchor (<<: *name) has the position of that alias or "<<": the first one on the path.
 func (ix *Index) Pos(path string) (Pos, bool) { return ix.pos(path) }
 
-// Has reports whether path is written in the file (also with an empty or zero value).
+// Has reports whether path is written in the file (also with an empty or zero value), directly or
+// through an alias or a merge.
 func (ix *Index) Has(path string) bool {
-	_, _, ok := ix.lookup(path)
+	_, _, _, ok := ix.lookup(path)
 	return ok
 }
 
@@ -138,6 +140,16 @@ func (ix *Index) Has(path string) bool {
 // position. cause becomes d.Cause when d has none.
 func (d *Diagnostics) Semantic(raw []byte, problems []Problem, cause error, o Options) {
 	d.semantic(raw, problems, cause, o)
+}
+
+// SecondDocument is where the second YAML document of raw starts: the "---" line that ends the first
+// one, or the first line after the "..." that does. Zero when the file has one document. It reads
+// the lines only: ask it about a file whose first document parses.
+func SecondDocument(raw []byte) Pos {
+	if len(raw) > MaxInput {
+		return Pos{}
+	}
+	return newSource(raw).secondDocument()
 }
 
 // Suggest is the candidate closest to key when it is close enough to be a likely typo ("" when none

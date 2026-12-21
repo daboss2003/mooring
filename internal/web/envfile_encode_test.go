@@ -195,11 +195,13 @@ func TestMergeEnvCycleIsDeterministic(t *testing.T) {
 	}
 }
 
-func TestEnvRefsGrammar(t *testing.T) {
-	got := envRefs("a$$b ${C} $D_1x ${E:-f} ${G-h} $ $9 ${I?msg} $$J ${unterminated")
-	want := []string{"C", "D_1x", "E", "G", "I"}
-	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("envRefs = %v, want %v", got, want)
+// The references of a .env value are looked up in compose.Interpolate's grammar: `$NAME`, `${NAME}`,
+// `${NAME<op>…}`; `$$` is an escaped `$`, and an unterminated `${` is text.
+func TestMergeEnvReferenceGrammar(t *testing.T) {
+	file := compose.Env{"V": "a$$b ${C} $D_1x ${E:-f} ${G-h} $ $9 ${I?msg} $$J ${unterminated",
+		"C": "c", "D_1x": "d", "E": "e", "G": "g", "I": "i", "J": "j", "unterminated": "u"}
+	if got := mergeEnv(file, nil)["V"]; got != "a$b c d e g $ $9 i $J ${unterminated" {
+		t.Fatalf("V = %q", got)
 	}
 }
 

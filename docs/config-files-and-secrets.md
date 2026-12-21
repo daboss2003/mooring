@@ -1,253 +1,633 @@
-# Config Files & Secrets
+# Config files and secrets
 
-Mooring gives an app three ways to receive configuration — env vars, file-mounted secrets, and managed config files — plus a **secret-by-reference** model that keeps plaintext credentials out of your `mooring.yaml`, your repo, your logs, and your browser. This document covers all three, how host-side templating works, and how secrets are provisioned, stored, and previewed.
+How an app gets its configuration: env values, secrets, secret files and rendered config files.
+This page covers where secret values are stored, how they are set, how `{{hm.KEY}}` templating
+works, and the files Mooring writes for a service.
 
-> Coming from a hand-rolled `docker-entrypoint.sh` that `sed`s a config file, bootstraps a credential, and waits for a cert? The [Replacing a bespoke entrypoint](#replacing-a-bespoke-entrypoint-declaratively) section is the fast path — those three imperative jobs become a few declarative lines.
-
-**See also:** [README](../README.md) · [Provisioning apps](./gitops.md) · [Managed edge & certs](./edge-and-tls.md) · [The `mooring.yaml` definition file](./definition-file.md)
+See also: [`mooring.yaml` reference](./definition-file.md) · [App guide](./app-guide.md) · [Importing a `.env` file](./env-import.md) · [Edge certificates](./edge-certificates.md)
 
 ---
 
-## The three kinds of config input
+## Overview
 
-Env vars, file-mounted secrets, and templated config files are three distinct things with different storage, rendering behavior, and hygiene rules.
+| Input | Declared in `mooring.yaml` as | The container gets |
+|---|---|---|
+| Env value | `services.<name>.env`, a literal | An environment variable. |
+| Secret as env | `services.<name>.env`, `{ secret: NAME }` | An environment variable holding the stored value. |
+| Secret file | `services.<name>.secret_files` | The read-only file `/run/secrets/<name>`. |
+| Config file | `services.<name>.config_files` | A read-only file at `mount`, with `{{hm.KEY}}` tokens filled in. |
+| Certificate | `services.<name>.cert_bindings` | A read-only folder with `tls.crt` and `tls.key`. |
 
-> **What lives where.** **Secret VALUES** and **env** are set in the dashboard (encrypted; the YAML declares secret *names* only — you provision the actual values on the env page or with `mooring secret import` over SSH). **`config_files`** and **`cert_bindings`** are **editable in the dashboard** too (per service), and can *also* be declared in your `mooring.yaml`, which seeds them on deploy. What is read-only in the dashboard is the app's *shape* — services and edge/L4 routes — defined in `mooring.yaml`; to change those, edit the file and deploy. Mooring's git access is fetch-only — it reads `mooring.yaml`, never writes it back.
+`mooring.yaml` holds secret names only. Values are stored on the server, per app.
 
-| Kind | Holds | Mooring renders it? | At rest | Mounted as |
-|---|---|---|---|---|
-| **env** | `KEY: value` pairs | No | Encrypted env blob | `0600 --env-file` |
-| **file-mounted secret** | An opaque file (a `.pem`, a keystore, a license blob) | No — Mooring never reads its contents | Encrypted store | Read-only bind mount |
-| **managed config file** | A **template** (config with `{{hm.*}}` placeholders) | **Yes — host-side, before `up`** | Encrypted *iff* secret-bearing | Read-only bind mount, `0640`/`0600` |
+## Secrets
 
-All three are declared **per service**, under `spec.compose.services.<svc>`. Only `spec.secrets` (secret *names*) is top-level.
+### Declare a secret
 
-### When to use each
-
-**Use an env var when** the value is a flat `KEY: value` the app reads from the environment. A `{ secret: NAME }` reference reads the encrypted env store, materialized as a `0600 --env-file` at deploy time, and is never written into the generated compose. A literal value is written into the generated compose as is. Both reach the container exactly as written, `$` included:
+List every secret name under `spec.secrets`. A reference to an undeclared name is refused.
 
 ```yaml
-spec:
-  compose:
-    source: generated
-    services:
-      web:
-        image: myorg/web:1.4
-        env:
-          LOG_LEVEL: info                 # literal
-          DATABASE_URL: { secret: DB_URL } # reference into the encrypted store
-```
-
-**Use a file-mounted secret when** the app wants an opaque file it reads itself — a TLS keystore, a service-account JSON, a downloaded license. Declare its name in `secret_files`; Mooring materializes the stored value as a read-only mount. The name must be a declared secret:
-
-```yaml
-      web:
-        image: myorg/web:1.4
-        secret_files:
-          - SERVICE_ACCOUNT_JSON
-```
-
-**Use a managed config file when** the app ships a *structured* config that has deploy-time placeholders Mooring should fill — a node cookie, a shared auth secret, a dashboard password — **mixed with the app's own runtime placeholders** (`${username}`, `${clientid}`, `${topic}`) that must pass through untouched. Mooring renders it host-side, before `docker compose up`, and bind-mounts the result read-only.
-
-> A managed config file's template is encrypted at rest only when it is **secret-bearing** (at least one binding resolves a secret). A purely structural template is stored unencrypted but rendered with the same hygiene rules below.
-
----
-
-## Selective host-side templating
-
-Mooring performs **selective** templating — it touches only its own `{{hm.<KEY>}}` delimiter and copies everything else byte-for-byte. It is not a blanket `envsubst`.
-
-### Mooring touches only `{{hm.<KEY>}}`
-
-The renderer recognizes exactly one token: `{{hm.<KEY>}}`, where `<KEY>` matches `^[A-Za-z0-9_-]+$` (letters, digits, `_`, `-`). There is **no colon and no dot** inside the token — `{{hm.secret:NAME}}` and `{{hm.cert.x.crt}}` are **not** valid tokens.
-
-Each `<KEY>` resolves through the file's own `bindings` allowlist (below). Everything else is data and is copied byte-identical: the app's `${...}`, `$VAR`, `%(...)s` (Python-style), Go `{{ }}`, and even a near-miss like `{{hmFoo}}` (no dot after `hm`) are all left exactly as written. Your `${username}` survives byte-for-byte.
-
-### It is a single-pass byte scanner, not a template engine
-
-The renderer matches the literal pattern `{{hm.<KEY>}}` and nothing more:
-
-- No conditionals, loops, or functions.
-- No shell, no `exec`, no arbitrary evaluation.
-- No second pass — a resolved value is emitted and **never re-scanned**, so a secret whose plaintext happens to contain `{{hm.X}}` can't trigger a second resolution.
-
-### The per-file `bindings` allowlist
-
-A `{{hm.KEY}}` resolves **only if `KEY` is in that file's `bindings` map.** There is no implicit lookup against the environment or the secret store. An unknown, duplicate, or malformed token is a **hard error at save time and again at render time** — never silently substituted with an empty string. A missing secret at render time is a **hard deploy failure**, not an empty value.
-
-A binding value is either a **literal** or a **secret reference**:
-
-```yaml
-bindings:
-  PUBLIC_HOST: broker.example.com     # literal
-  NODE_COOKIE: { secret: NODE_COOKIE } # reference into the encrypted store
-```
-
-Any `{ secret: NAME }` binding marks the whole file **secret-bearing** (encrypted at rest, written `0600`).
-
----
-
-## Rendered-value hygiene
-
-A resolved value — especially a secret — is treated as data that could corrupt or extend the config, so the renderer enforces:
-
-### NUL and CR/LF are always rejected
-
-A resolved value containing **NUL, CR, or LF is rejected** — regardless of the file's format. A secret with an embedded newline could otherwise inject a second config line inside the container (turning `password = {{hm.NODE_COOKIE}}` into a password line plus an attacker-controlled directive).
-
-### File permissions default to least-privilege
-
-| Condition | Mode |
-|---|---|
-| Default (non-secret-bearing) | `0640` |
-| Secret-bearing (any `{ secret: }` binding) | `0600` |
-
-Rendered files are **never `0644`**, and they are written atomically (`.tmp` write, `fchmod`, then `rename`), so a partially written or wrong-mode file never exists at the final path.
-
-### The literal-secret lint
-
-At save time, a lint scans non-secret-bearing bodies and **rejects** material that looks like a pasted credential — PEM private-key blocks, AWS/GitHub/Slack/Stripe token markers, JWTs, connection strings with inline `user:pass@`, and long high-entropy runs. The error points you at the right tool:
-
-> bind it as a `{ secret: NAME }` binding instead of pasting it.
-
-This catches the most common mistake (pasting a key into the template) before it can be rendered or mounted.
-
-### Lifecycle: re-rendered every deploy, host-edits detected
-
-- Materialization happens **before `up`, host-side**: resolve every binding → render → write atomically → record `rendered_sha256` → bind-mount read-only.
-- Files are **re-rendered on every redeploy** from the current `mooring.yaml`, so there is never a stale render left over from an old deploy.
-- A host hand-edit of a rendered file is **detected** by SHA mismatch and surfaced as *"host-edited, will be overwritten."* Detection only — Mooring never auto-merges a hand edit.
-
----
-
-## Cert bindings (edge cert → app)
-
-When [Mooring owns the edge](./edge-and-tls.md), it is the ACME agent for your hostnames. A **cert binding** mounts an edge-managed cert into a service so the app can read the leaf cert and key off disk.
-
-A cert binding has exactly two fields:
-
-```yaml
-cert_bindings:
-  - hostname: broker.example.com   # a hostname Mooring issues a cert for
-    mount: /etc/broker/tls         # absolute directory inside the container
-```
-
-Mooring syncs the edge-issued cert into that directory as two files:
-
-- `tls.crt` (mode `0644`) — the leaf cert (plus chain).
-- `tls.key` (mode `0600`) — the private key.
-
-The app points its config at `<mount>/tls.crt` and `<mount>/tls.key` and reads them itself. The deploy **waits automatically** until the cert is synced — the container never has to poll or wait. **Renewal is autonomous:** a background watcher re-syncs the renewed leaf and recreates the affected service (briefly bouncing it) so it picks up the new cert — no manual redeploy.
-
-> There are no cert template tokens. A cert reaches a container only through a cert binding (files at `mount`), never through `{{hm.*}}`. There is no `name`, `required`, or `sync_dir` field — the mount directory and the automatic deploy gate are implicit.
-
-A cert binding is **not** the same as an edge route. To serve a hostname through the managed edge, declare a route under `spec.edge.routes`. A cert binding only places the cert files where the app can read them (for an app that terminates TLS itself, mutual TLS, etc.).
-
----
-
-## Replacing a bespoke entrypoint, declaratively
-
-The classic "templated config + custom entrypoint" pattern bundles three imperative jobs into a shell script. Mooring dissolves all three into declarative config, and the container reverts to its upstream default command.
-
-| Imperative job (old entrypoint) | Declarative replacement |
-|---|---|
-| Targeted `sed` to fill placeholders | A **managed config file** with `{{hm.KEY}}` bindings |
-| Bootstrap a credential into a file before start | A managed config file (or `secret_files`) bound from a `{ secret: NAME }` |
-| A cert-wait loop (`until [ -f cert.pem ]; …`) | A **cert binding** — the deploy waits automatically until the cert is synced |
-
-Each job moves out of the container entrypoint and into a typed, validated, host-side step.
-
----
-
-## The secret model
-
-### Secret-by-reference is an invariant
-
-Mooring's master rule for secrets: **they are always by reference, never by value, in any authoring surface.**
-
-- A `mooring.yaml` declares secret **names** in `spec.secrets` (with an optional `generate` hint) — **never values.** The file is safe to commit.
-- env entries, `config_files.bindings`, `secret_files`, and `cert_bindings` are all *references* — they never carry a value.
-- The actual secret value arrives **only out-of-band** (see provisioning below) and lands in the encrypted store.
-
-Declare the names once, at the top of the spec:
-
-```yaml
-spec:
   secrets:
-    - name: NODE_COOKIE
-      generate: hex:32         # minted on first deploy, never overwrites an existing value
-    - name: DASH_PASSWORD      # provisioned out-of-band (see below)
+    - name: DATABASE_URL
+    - name: SENTRY_DSN
+    - name: SESSION_KEY
+      generate: hex:32
+    - name: JWT_KEY
+      generate: ed25519
 ```
 
-### Per-`(slug, name)` namespace — no cross-app reads
+A name matches `^[A-Za-z_][A-Za-z0-9_]{0,63}$`.
 
-Every secret reference resolves **only within the referencing app's own `(slug, name)` namespace.** A name owned by another app resolves as missing / fail-closed — there is no error that leaks the other app's secret. A `{ secret: SHARED_KEY }` reference in app A can never read app B's `SHARED_KEY`.
+### Set a value
 
-### Provisioning: `mooring secret import` (never argv)
+A secret without `generate` needs a value before the first deploy. Set it in one of two ways:
 
-Secret values are imported from a `.env` file — **never from `argv`** (so the value can't land in shell history, `ps` output, or process listings):
+- **Dashboard.** Open the app, then **Environment**. Under **Secrets**, enter the key and the value
+  and press **Set secret**. The key is the secret's name.
+- **CLI.** Put `NAME=value` lines in a file and run
+  `sudo mooring secret import --slug <slug> --from <file>`. See
+  [importing a `.env` file](./env-import.md).
 
-```bash
-# Import every KEY=VALUE in the file into my-app's encrypted store.
-mooring secret import --slug my-app --from ./secrets.env
+The Environment page also has **Variables (non-secret)**. A variable is stored in the same place
+and referenced the same way; its value stays visible on the page.
 
-# If an import would rotate an already-provisioned value, confirm it explicitly:
-mooring secret import --slug my-app --from ./secrets.env --confirm-rotations
+Setting a value changes nothing in a running container. Containers get the value the next time
+they are created: at the next deploy, or at a redeploy from the app page.
+
+Each change on the Environment page and each `mooring secret import` is applied to the values
+stored at that moment. A change saved meanwhile, by another user or by a deploy that creates
+[generated secrets](#generated-secrets), is kept.
+
+### Where values are stored
+
+- Values are stored in Mooring's database, encrypted with AES-256-GCM under the master key
+  (`encryption_key` in `/etc/mooring/config.yaml`).
+- Each app has its own set. A reference in one app never reads another app's value.
+- A secret's value is not shown on the Environment page. **reveal** shows one value to a user with
+  the `admin` permission and writes an audit entry.
+- The Environment page lists the last 20 versions under **History** (3 for a PR preview), with
+  **roll back**. See [history and rollback](#history-and-rollback).
+- Without the master key the values can't be decrypted. See
+  [backup and recovery](./backup-and-recovery.md).
+
+#### Size limit
+
+An app's stored values, variables and secrets together, can take at most 16 MiB in the store.
+Names, values and flags count as stored: `<`, `>`, `&` and control characters take up to 6 bytes
+each. A save, an import, a setup capture or a deploy's generated secrets that would go over it is
+refused. The Environment page answers `env not saved: <message>`:
+
+```text
+the app's environment would take 16.1 MiB in Mooring's store, more than the 16 MiB it keeps per app (env values and secrets together); remove variables or secrets the app no longer uses
 ```
 
-The values are read from the file, never passed as command arguments. A secret declared with a `generate` hint is minted on explicit operator action, with a per-type entropy floor, and never overwrites an already-provisioned value.
+Values saved larger by a version before v0.35.0:
 
-### The encrypted store
+| Stored size | What works |
+|---|---|
+| Up to 32 MiB | They are read and used. A change that does not make them larger is saved; one that does is refused with `the app's environment takes 20.4 MiB in Mooring's store, more than the 16 MiB it keeps per app (it was saved before that limit existed), and this change would make it larger; only changes that make it smaller are saved: remove variables or secrets the app no longer uses`. |
+| Over 32 MiB | They can't be read (below). Roll back to an earlier, smaller version, or delete the app. |
 
-Secrets, env blobs, and other sensitive material are encrypted with **AES-256-GCM** under a master key. That key lives **only in the root-owned config file** — never in the database, logs, or UI.
-
-- A dedicated redacted type makes secrets unprintable, so a secret can't accidentally serialize into a log line, an error, or a temp file.
-- Key rotation is supported via a previous-key slot in the config.
-- Generate the key with `mooring gen-key`; confirm the configured key matches the DB with `mooring verify-key`.
-- **Back up the config (which holds the key) and the database separately and offsite.** Losing the key bricks every ciphertext — there is no recovery path. The running server writes encrypted backups under `<data_dir>/backups/`; restore one with the service stopped via `mooring restore --from <archive.mbk> --force` (same master key required; the prior DB is kept as `mooring.db.pre-restore-<ts>`).
-
-### The masked preview
-
-The config-file preview lets you verify a template **without leaking a secret byte to the browser.** A secret binding renders as a masked placeholder showing its source — name only, never the value:
-
-```
-‹secret:NODE_COOKIE›
+```text
+the app's environment takes 40.2 MiB in Mooring's store, more than the 32 MiB Mooring reads (it was saved before the 16 MiB limit existed); roll the environment back to an earlier, smaller version on the app's Env page, or delete the app
 ```
 
-This confirms two things at a glance:
+A version over 32 MiB can't be rolled back to ([history and rollback](#history-and-rollback)).
 
-1. The **structure** is right — the secret lands where you expect.
-2. The app's own `${...}` placeholders **survived** the render untouched.
+#### When the stored values can't be read
 
----
+Over 32 MiB, or after a database or decryption error, Mooring can't read an app's stored values.
+The message is the one above, or
+`Mooring could not read the app's environment from its store (the reason is in Mooring's log)`.
 
-## Worked example: templating a broker config
+- The Environment page shows `This app's environment can't be shown or changed: <message>.` and
+  the **History**, whose **roll back** still works. It shows no variables or secrets. A change or a
+  reveal answers `env not changed: <message>` or `not revealed: <message>`.
+- Every compose command of the app but a stop is refused; none runs without the stored values.
+  **Start**, **Restart** and **Redeploy** answer `<action> blocked: could not write the env file: <message>`,
+  a scheduled task is `not run: could not write the env file: <message>`, and a deploy fails with
+  the message.
+- The app is listed as one Mooring [can't start](./installation.md#apps-mooring-cant-start-or-deploy-again),
+  with the reason `its stored environment can't be read: <message>`, or
+  `its stored environment can't be read: a database or decryption error (the reason is in Mooring's log)`.
+  A rollback on the Environment page checks the app again
+  ([history and rollback](#history-and-rollback)).
 
-Suppose your message broker ships this config template, with a mix of values Mooring should fill and values the app resolves itself at runtime.
+#### History and rollback
 
-**`broker.conf` (template):**
+**History** on the Environment page lists the app's last 20 versions, the current one included. A
+[PR preview](#previews) keeps its last 3. Each save, import, setup capture and rollback, each
+deploy that creates `generate` secrets, and each preview push that changes the values, adds a
+version. **roll back** on a row saves that version's values as a new version.
 
-```ini
-# --- Mooring fills these at deploy time (host-side) ---
-node.cookie            = {{hm.NODE_COOKIE}}
-management.password    = {{hm.DASH_PASSWORD}}
-cluster.public_host    = {{hm.PUBLIC_HOST}}
-listeners.ssl.certfile = /etc/broker/tls/tls.crt
-listeners.ssl.keyfile  = /etc/broker/tls/tls.key
+- A version past that number deletes the oldest. An app with more versions, kept by a version
+  before v0.35.0, is cut down at its next save.
+- Deleted versions free space inside Mooring's database file, which does not shrink. A
+  [backup](./backup-and-recovery.md) holds only the versions kept.
+- A save or a rollback checks the app's
+  [can't-start record](./installation.md#apps-mooring-cant-start-or-deploy-again) again, unless a
+  deploy, a fetch or another app change is running on the server at that moment. A deploy checks
+  it when it ends.
 
-# --- The app's OWN runtime placeholders — copied byte-identical ---
-default_user           = ${username}
-default_pass           = ${password}
-default_vhost          = ${vhost}
-mqtt.client_id_prefix  = ${clientid}
-log.console.level      = %(LOG_LEVEL)s
+A rollback keeps the [generated secrets](#generated-secrets) the old version doesn't have. For each
+`generate` name of the deployed `mooring.yaml` that the old version lacks, the current value is
+saved with the old version's values, so the next deploy creates no new one:
+
+- A keypair is kept whole. Both `NAME` and `NAME_PUB` are kept when the old version has neither.
+  One half is kept only when the old version holds the other half with the same value.
+- The **Actor** column of the new version, and the `env_rollback` entry in the audit log, say what
+  was kept, at most 20 names and then `and N more`:
+
+  ```text
+  admin (rollback to v3; kept 3 generated secret(s) the old version didn't have: DB_PASSWORD, JWT_KEY, JWT_KEY_PUB)
+  ```
+
+- When the deployed `mooring.yaml` or the current version can't be read, nothing is kept, the
+  rollback still runs, and the note is
+  `no generated secret kept: the deployed mooring.yaml can't be read` or
+  `no generated secret kept: the current version can't be read`.
+- A rollback that, with the kept values, comes to more than 16 MiB and more than the current
+  version is refused with a [size limit](#size-limit) message.
+
+| Rollback refused | HTTP | Cause |
+|---|---|---|
+| `rollback failed: that version of the app's environment is not kept; roll back to a version listed under History` | `400` | The version is not listed under **History**, or the request names no version number. |
+| `rollback failed: version 3 of the app's environment takes 40.2 MiB in Mooring's store, more than the 32 MiB Mooring reads; roll back to a smaller version` | `422` | The version is too large to read. A version over 16 MiB that is larger than the current one gets `rollback failed:` and one of the [size limit](#size-limit) messages. |
+| `rollback failed: invalid env: …` | `422` | The version holds a key or a value the store refuses. |
+| `rollback failed: Mooring could not roll the app's environment back (the reason is in Mooring's log)` | `500` | A database or decryption error. |
+
+### Generated secrets
+
+A secret with `generate` gets its value from Mooring on the first deploy where no value is stored.
+The deploy log shows `minted secret NAME`.
+
+| `generate` | Value |
+|---|---|
+| `hex:N` | `N` random bytes as hex (`N` 16–1024). |
+| `base64:N` | `N` random bytes as base64 (`N` 16–1024). |
+| `password:N` | `N` letters and digits (`N` 16–256). |
+| `rsa:2048`, `rsa:3072`, `rsa:4096` | An RSA private key in `NAME` and its public key in `NAME_PUB`. |
+| `ed25519` | An Ed25519 private key in `NAME` and its public key in `NAME_PUB`. |
+
+- A stored value is never replaced. A later deploy keeps it, and a value you set before the first
+  deploy is kept too.
+- A change saved on the Environment page while a deploy creates values is kept. The deploy saves
+  only the names that still have no value when it saves them.
+- To get a new value, remove the secret on the Environment page and deploy. For a keypair, remove
+  both `NAME` and `NAME_PUB`.
+- A secret renamed or removed in `mooring.yaml` keeps its stored value until it is removed on the
+  Environment page. A [PR preview](#previews) removes it at its next push.
+- At most 1024 entries with `generate`, 64 of them keypairs
+  ([limits](./definition-file.md#secrets)).
+- Before it creates any value, a deploy checks that the new values fit in the
+  [size limit](#size-limit). Otherwise it fails with
+  `secrets: minting 2 new generate: secrets could bring the app's environment to 16.1 MiB in Mooring's store, more than the 16 MiB it keeps per app (env values and secrets together); remove secrets the app no longer uses on its Env page: a generate: secret that was renamed or removed from mooring.yaml stays in the store until it is removed there`.
+- A deploy that is cancelled or runs out of time while it creates values stops before the next one
+  and saves none of them:
+  `secrets: minting stopped before secret "JWT_KEY": the deploy ran out of time; nothing this deploy minted was saved`
+  (or `the deploy was cancelled`).
+- Keys are PEM text with several lines. Use them through `secret_files`, not `env`. `NAME_PUB`
+  needs no entry of its own under `spec.secrets`.
+- A keypair is created only while neither `NAME` nor `NAME_PUB` has a value, and saved only while
+  neither has one when the deploy saves it. When `NAME` has a value, nothing is created and no
+  line is written, also when `NAME_PUB` has none. When only `NAME_PUB` has a value, or a half is
+  set while the deploy creates the pair, the deploy log has one of the lines below, no pair is
+  saved and the deploy continues. Set both halves on the Environment page, or remove the half the
+  line names and deploy again.
+
+| Deploy log line | Cause |
+|---|---|
+| `keypair JWT_KEY not minted: JWT_KEY_PUB has a value; JWT_KEY and JWT_KEY_PUB must come from one pair: set both on the Environment page, or remove JWT_KEY_PUB and deploy again` | `JWT_KEY_PUB` has a value and `JWT_KEY` has none. |
+| `minted keypair JWT_KEY not saved: JWT_KEY was given a value while it was minted; JWT_KEY and JWT_KEY_PUB must come from one pair: set both on the Environment page, or remove JWT_KEY and deploy again` | `JWT_KEY` or `JWT_KEY_PUB` (the line names which) was set while the deploy created the pair. The line comes after `minted secret JWT_KEY`. |
+
+### Missing values
+
+A deploy fails before anything is written or started when a required secret has no stored value:
+
+```text
+service "api" env DATABASE_URL: secret "DATABASE_URL" has no value — set it before deploying, or mark it optional: true
 ```
 
-Note the TLS paths are **plain literals** that point at the cert binding's `mount` directory — there are no cert tokens. The `{{hm.*}}` tokens are simple keys (no colon, no dot); each one is resolved by the file's `bindings`.
+- A value set to the empty string counts as set.
+- A value in a `.env` file committed to the repository does not count.
+- `{ secret: NAME, optional: true }` deploys without a value; the variable is then empty.
+- `optional` applies to `env` only. A `secret_files` entry or a `{ secret: NAME }` binding without a
+  value always fails the deploy.
+- A PR preview does not get the base app's secret values. A missing one is a `warning:` line in the
+  deploy log and the variable is empty. See [previews](#previews).
 
-### How it's declared in `mooring.yaml`
+### Previews
 
-`config_files` and `cert_bindings` are nested under the service. The TLS cert is mounted into the same directory the template references. Only `spec.secrets` is top-level.
+A [PR preview](./gitops.md#pr-previews) has its own stored values. At each push:
+
+- The base app's current variables are copied to the preview. A variable the base app no longer
+  has is removed from the preview, and variables set on the preview's own Environment page are
+  replaced.
+- The preview keeps each of its secrets that the pull request's `mooring.yaml` declares or uses
+  (below): the `generate` secrets its deploys created, and secrets set on its own Environment
+  page. Every other secret of the preview is removed. Mooring's log has a `preview` line with the
+  count only:
+  `removed 2 secret(s) from the preview's environment that the pull request's mooring.yaml neither declares nor uses`.
+- A base app variable with the name of one of the kept secrets is not copied.
+- The base app's secret values are never copied.
+- A push that changes nothing adds no version. A preview keeps its last 3 versions.
+- When the base app's or the preview's stored values can't be read, the push fails and the preview
+  is not deployed. The log has `preview deploy failed` with
+  `err="preview: read the env of \"shop\": …"`, naming the app whose values can't be read, or
+  `err="preview: copy the env of \"shop\": …"` when the store refuses the copy.
+
+A secret name counts as declared or used by the pull request's `mooring.yaml` when it is:
+
+| Where | Example |
+|---|---|
+| A `spec.secrets` name, with or without `generate` | `- name: API_TOKEN` |
+| The public half of a `generate` keypair | `JWT_KEY_PUB` for `JWT_KEY` with `generate: ed25519` |
+| A service `env` value | `API_TOKEN: { secret: API_TOKEN }` |
+| A `secret_files` entry | `secret_files: [JWT_KEY]` |
+| A `config_files` binding | `TOKEN: { secret: API_TOKEN }` |
+| `ops_interface.secret`, on the app or on a service | `secret: OPS_TOKEN` |
+
+- `${NAME}` in a `command` or `healthcheck` argument does not count. To keep a secret set by hand
+  on the preview, declare it under `spec.secrets` without `generate`.
+- When the pull request's head has no `mooring.yaml` and the preview gets the
+  [generated default](./gitops.md#a-repository-without-a-mooring-file), every secret of the
+  preview is removed. When the head's mooring file is missing for another reason, can't be read or
+  is refused, none is removed, and the deploy then fails on it.
+
+## Env values
+
+```yaml
+        env:
+          LOG_LEVEL: info
+          PRICE_LABEL: "from $5"
+          DATABASE_URL: { secret: DATABASE_URL }
+          SENTRY_DSN: { secret: SENTRY_DSN, optional: true }
+          SESSION_KEY: { secret: SESSION_KEY }
+```
+
+- A literal and a stored value reach the container exactly as written, including `$`, `$$`, `#`,
+  quotes, backslashes and surrounding spaces. `$VAR` is not expanded.
+- A literal can't contain `${` or a newline. Use a secret for such a value.
+- A stored value can hold any text except a NUL byte: YAML syntax, `#`, quotes, `---`, tabs. It
+  is passed to the container unchanged and cannot change the generated compose file.
+- A container gets only the variables listed in its service's `env`. A value stored for the app
+  that no service references is passed to no container.
+- A literal is written into the generated compose file. A secret value is not.
+- For each compose command Mooring writes a `0600` file under `<data_dir>/envfiles/`, passes it
+  with `--env-file`, and deletes it when the command ends. When the app has stored values
+  (variables or secrets on its **Environment** page), the file holds them with the values of the
+  `.env` file in the app's directory. When it has none, the file is a copy of that `.env`. With
+  neither, compose gets `--env-file /dev/null`. See
+  [the `.env` file in the app's directory](#the-env-file-in-the-apps-directory).
+- Env files left under `<data_dir>/envfiles/` by a Mooring that was killed are removed when
+  Mooring starts.
+- Mooring sets `MOORING_COMMIT` on every service with `build`. An app can't set it.
+- Stored keys that are Docker Compose settings are not passed to compose. See
+  [keys that are ignored](./env-import.md#keys-that-are-ignored).
+
+### Where a variable is not allowed
+
+A `$` is refused in a volume's `source` and `target` and in the `mount` of a `config_files` or
+`cert_bindings` entry. This covers `${NAME}`, `$NAME`, `$$` and a single `$`. `mooring validate`
+and the deploy log show:
+
+```text
+mooring.yaml:11:21: service "web" volume source "data/${WHERE}" contains $, which docker compose reads as a variable: rename the path
+```
+
+- Rename the path. A stored value can't be used in these keys.
+- `${NAME}` in a `command` or `healthcheck` argument is filled in by Docker Compose with the app's
+  value `NAME` at each compose command. Write `$$` for a literal dollar. A reference with a
+  default, an alternative or a check (`${NAME:-…}`) counts toward the
+  [work limits](#work-limits), and every reference toward the
+  [16 MiB limit of the compose file](#limits-of-the-compose-file).
+
+### The `.env` file in the app's directory
+
+A `.env` file committed to the repository is written into the app's directory at each deploy, like
+any other file.
+
+- Mooring reads it and adds the stored values; a stored value replaces a `.env` key of the same
+  name. The compose file is checked with the result. When the app has stored values, Mooring's
+  `0600` file holds the result.
+- Mooring reads at most 1 MiB, only a regular file, and never through a symbolic link. When it
+  can't, the log has the warning `the app directory's .env is not used: none of its values are passed on`.
+- When the app has no stored values, Mooring reads `.env` once before each compose command and
+  passes Docker Compose a byte-for-byte copy (`<data_dir>/envfiles/<slug>-*.env`, `0600`, removed
+  when the command ends). Compose reads the values of the copy with its own rules. It never reads
+  the file in the app's directory. Mooring refuses the command when the file is:
+
+| File | Message |
+|---|---|
+| A symbolic link | `.env in the app directory is a symbolic link. Mooring passes .env to docker compose only as a regular file of at most 1 MiB. Remove the link, or add the app's variables on the Environment page.` |
+| Not a regular file | `.env in the app directory is not a regular file. Mooring passes .env to docker compose only as a regular file of at most 1 MiB. Remove it (a service that mounts .env must mount a file), or add the app's variables on the Environment page.` |
+| Larger than 1 MiB | `.env in the app directory is larger than 1 MiB. Mooring passes .env to docker compose only as a regular file of at most 1 MiB. Make it smaller (if a service writes to it, mount it read-only), or add the app's variables on the Environment page.` |
+| Not readable for another reason | `… Mooring could not read .env to pass a copy of it to docker compose.` |
+
+A stop never reads `.env` or the compose file. It always runs by project name,
+`docker compose -p <app> --env-file /dev/null stop`, and each container keeps the stop timeout it
+was created with. Deleting an app and removing a PR preview do not read the `.env` file either.
+
+An app whose compose file is fine and whose `.env` is refused is recorded as one Mooring
+[can't start](./installation.md#apps-mooring-cant-start-or-deploy-again), with the reason
+`its .env is refused: <message>`. The record is checked again when Mooring starts, at the next
+deploy, after a **Start**, **Restart** or **Redeploy** that works, and after a change on the
+Environment page. It is removed once `.env` is fixed. An app with stored values never passes
+`.env` to compose: only the limits of Mooring's own reading ([value limits](#value-limits)) can
+refuse its `.env`.
+
+#### Value limits
+
+Mooring fills in the variables of each `.env` value (`${NAME}`, `$NAME`). Once filled in, one value
+can be at most 1 MiB, and all values together at most 4 MiB. The messages name the key, never the
+value:
+
+```text
+the .env value BIG is larger than 1 MiB once its variables are filled in; Mooring refuses a value that large. Make it smaller, or make it refer to fewer or smaller variables.
+the .env values come to more than 4 MiB together once their variables are filled in (the limit is passed at BIG); Mooring refuses that much. Make them smaller, or make them refer to fewer or smaller variables.
+```
+
+When the app has no stored values, compose reads the copy of `.env` itself. Mooring then also
+checks the limits as compose reads the file: `KEY: value` lines, values in quotes over several
+lines, escapes in double quotes, single-quoted values taken literally, a `KEY` line with no value,
+`#` comments after a space, and defaults that hold variables (`${A:-${B}}`). A value counts as its
+own length plus, for each `$` reference, the largest value the variable it names can have, at
+least 4096 bytes. That is the largest value the file gives that name anywhere, before or after the
+reference: Docker Compose reads the file twice, and its second reading finds the values of the
+first. In practice a `.env` with more than about 1000 references is refused, and so is a chain of
+values that each refer twice to the one before, deeper than about 7 levels.
+
+A `.env` with more than 16384 comment lines in a row, where compose looks for the next value, is
+refused before any value is checked. Blank lines between the comments do not end the row:
+
+```text
+the .env file has more than 16384 comment lines in a row (blank lines between them don't end the run): docker compose reads each one a step deeper; Mooring refuses that many. Remove some, or put a value between them.
+```
+
+Mooring also reads the file line by line, as a parser that doesn't know quoted values does, and
+takes the larger result. In that reading, each line that starts with `KEY=` or `KEY:` (after an
+optional `export`) is a value, and any other line that is not blank or a comment belongs to the
+value before it.
+
+- A comment line and a single-quoted value that opens and closes on one line count as literal
+  text, as in compose's reading. This holds up to the first line compose refuses.
+- A single-quoted value over several lines counts with its references.
+- Past a line compose refuses (a key with a space, an unterminated quote), Mooring reads on.
+- A refusal from the line-by-line reading, or from past a refused line, names no key.
+
+| Message | Limit passed |
+|---|---|
+| `the .env value BIG can be larger than 1 MiB as docker compose reads the file and fills in its variables; Mooring refuses a value that large. Make it smaller, or make it refer to fewer or smaller variables.` | One value, as compose reads the file. |
+| `the .env values can come to more than 4 MiB together as docker compose reads the file and fills in their variables (the limit is passed at BIG); Mooring refuses that much. Make them smaller, or make them refer to fewer or smaller variables.` | All values, as compose reads the file. |
+| `a .env value can be larger than 1 MiB once its variables are filled in, read line by line (as a parser that doesn't know quoted values reads it) or past a line docker compose refuses; Mooring refuses a value that large. Make them smaller, or make them refer to fewer or smaller variables.` | One value, read line by line. |
+| `the .env values can come to more than 4 MiB together once their variables are filled in, read line by line (as a parser that doesn't know quoted values reads it) or past a line docker compose refuses; Mooring refuses that much. Make them smaller, or make them refer to fewer or smaller variables.` | All values, read line by line. |
+| `the app's compose file can come to more than 16 MiB once docker compose fills in the .env values it refers to; Mooring refuses that much. Make those .env values smaller, or refer to them fewer times in mooring.yaml.` | The values the app's compose file refers to, filled in there. |
+
+### Work limits
+
+A reference with a default, an alternative or a check (`${NAME:-…}`, `${NAME-…}`, `${NAME:+…}`,
+`${NAME+…}`, `${NAME:?…}`, `${NAME?…}`) makes Docker Compose read the rest of its line again and
+copy what that rest fills in to. For each reading of a `.env` file, and for each compose file,
+this can come to at most 1 MiB of text read again and 64 MiB copied.
+
+- Each such reference counts the rest of its line, and what that rest fills in to, with every
+  reference in it at least 4096 bytes.
+- Each `$` that starts a variable (`$NAME`, `${`) and each `$$` also count 64 bytes toward the
+  1 MiB. That is at most 16384 of them per reading of a `.env` file or per compose file, fewer
+  when the file also has references with a default.
+- In a `.env` file, each escape in a double-quoted value (`\n`, `\0`, `\\`, `\$` …) also counts
+  64 bytes. `\$` counts twice: as an escape, and as the `$$` it becomes.
+- A literal `$` in a `mooring.yaml` env value counts too: the generated compose file writes it as
+  `$$`.
+- In practice about 180 references with a default on one short line is the most a file can hold.
+  A compose file Mooring generates has them only where `mooring.yaml` writes them in a `command`
+  or `healthcheck` argument, and one per optional secret (`${NAME:-}`).
+
+| Message | Where |
+|---|---|
+| `the .env file's references with a default, an alternative or a check (${NAME:-…}, ${NAME-…}, ${NAME:+…}, ${NAME+…}, ${NAME:?…}, ${NAME?…}) make docker compose read more than 1 MiB of it again, or copy more than 64 MiB, as it reads the file and fills them in (the limit is passed at BIG): each reads the rest of its line again and copies what that rest fills in to, and each $ that starts a variable, a $$ or a ${, and each escape in a double-quoted value (\n, \0, \\, \$ …), counts 64 bytes too; Mooring refuses that much. Write fewer of them on long lines or before references to large values.` | `.env`, as compose reads it. |
+| `the .env file's references with a default, … can make docker compose read more than 1 MiB of it again, or copy more than 64 MiB, while it fills them in, read line by line (as a parser that doesn't know quoted values reads it) or past a line docker compose refuses, and each $ that starts a variable, a $$ or a ${, and each escape in a double-quoted value (\n, \0, \\, \$ …), counts 64 bytes too; Mooring refuses that much. Write fewer of them on long lines or before references to large values.` | `.env`, read line by line. |
+| `the app's compose file makes docker compose read more than 1 MiB of its text again while it fills in its variables: each of its references with a default, … reads the rest of its line again, and each $ that starts a variable, a $$ or a ${ counts 64 bytes too (mooring.yaml writes each $ of a value as $$); Mooring refuses that much. Write fewer of them in mooring.yaml.`, or `the app's compose file makes docker compose copy more than 64 MiB once it fills in the .env values it refers to: …` | The compose file, with the values of the `.env` copy. |
+| `filling in the variables costs docker compose more than 1 MiB of text read: the references with a default, an alternative or a check (…) make docker compose read the rest of their line again, once for each of them, and each $ that starts a variable or a $$ counts 64 bytes (mooring.yaml writes each $ of a value as $$); write fewer of them, or put the references with a default at the end of a long value; the document is refused`, or `the references with a default, … make docker compose copy what the rest of their line fills in to, once for each of them, and that comes to more than 64 MiB; write fewer of them before references to large values; the document is refused` | The compose validator, on any compose file. |
+
+A `.env` over a value or work limit, or over the limit of comment lines in a row, fails:
+
+| Action | Result |
+|---|---|
+| Deploy | Fails before it stops a container, checks out the commit or writes into the app's directory. It checks the commit's `.env`, or, when the commit has none, the one in the app's directory. When the commit has none and the deployed commit had one, the checkout removes it and nothing is checked. A deploy of an app created before `mooring.yaml` checks the one in the app's directory and answers `deploy blocked: …`. A commit's `.env` that is a symbolic link or larger than 1 MiB fails the deploy later, when it writes the env file after the checkout: `could not render env file: …`. |
+| **Start**, **Restart**, **Redeploy** | `<action> blocked: …`, HTTP `409`. **Stop** works. |
+| Scheduled task | `not run: …`. |
+| Scaling, self-healing (except the restart of one copy), certificate renewal | The step fails with the message. |
+| Config file binding `{ env: … }` or `{ secret: … }` | `binding "KEY": …`. |
+
+### Limits of the compose file
+
+The compose validator bounds the values of the app's compose file that hold a variable: each
+`{ secret: NAME }` env value, and each `${…}` in a `command` or `healthcheck` argument. Once
+filled in, they can come to at most 16 MiB together.
+
+- A service's values count once for each of its copies (`replicas`).
+- A reference counts as the longest value Docker Compose can insert for it: the value it names,
+  and at least 4 KiB. A compose file can hold at most about 4096 references, fewer when they name
+  large values or are in a service with several copies.
+- The [work limits](#work-limits) apply too.
+
+| Message | Cause |
+|---|---|
+| `the values that hold a variable come to more than 16 MiB together once their variables are filled in, a service's values counted once for each copy of it (scale); the document is refused` | The values, filled in with the app's values. |
+| `the values that hold a variable can come to more than 16 MiB together once docker compose fills in their variables: each reference counts as the longest value compose can insert for it, the value it names and at least 4 KiB (compose also fills in names from its own environment), so a document can hold at most about 4096 references (fewer to large values; a service's values count once for each copy of it); refer to variables fewer times or to smaller values; the document is refused` | Too many references, or references to large values. |
+| `scale holds a variable: docker compose would fill it in, and Mooring counts a service's values once for each copy of it, so the count must be a number in the file (mooring.yaml: replicas); the document is refused` | A compose file edited by hand. Mooring writes `replicas` as a number. |
+
+The deploy log lists them under `generated compose rejected by the compose validator:`, each with
+the line of the compose file. `compose_validation.mode: review` does not waive them, nor the
+[work limits](#work-limits) ([review mode](./security.md#review-mode)).
+
+### Pasted secrets
+
+Mooring refuses a value that looks like a credential when it is stored as a non-secret:
+
+| Where | What happens |
+|---|---|
+| **Add / update variable** on the Environment page | The value is refused. Use **Set secret**. |
+| `.env` import (dashboard and CLI) | The value is stored as a secret. |
+| Config files of an app created before `mooring.yaml` config files existed | The template is refused. |
+
+It looks for PEM private keys, AWS, GitHub, Slack and Stripe token prefixes, JWTs, URLs with
+`user:password@`, and runs of 32 or more letters and digits of mixed kinds. Literals and templates
+in `mooring.yaml` are not checked: do not put a secret value in the file.
+
+## Secret files
+
+```yaml
+        secret_files: [JWT_KEY, JWT_KEY_PUB]
+```
+
+Each name is a declared secret. Its value is written to a file and mounted read-only at
+`/run/secrets/<name>`. A generated key is written as PEM.
+
+## Config files
+
+A config file is a file Mooring writes at deploy and mounts read-only into a service. Its content
+comes from the repository (`repo`) or from `mooring.yaml` itself (`template`).
+
+```yaml
+        config_files:
+          - template: |
+              listener 8883
+              certfile {{hm.CRT}}
+              keyfile {{hm.KEY}}
+              log_dest {{hm.LOG}}
+              # app {{hm.APP}}
+              bridge_password {{hm.BRIDGE}}
+              topic ${clientid}/# out
+            mount: /mosquitto/config/mosquitto.conf
+            bindings:
+              CRT: { cert: mqtt.example.com.crt }
+              KEY: { cert: mqtt.example.com.key }
+              LOG: { env: LOG_DEST }
+              APP: { app: slug }
+              BRIDGE: { secret: BRIDGE_PASSWORD }
+          - repo: config/acl.conf
+            mount: /mosquitto/config/acl.conf
+```
+
+| Key | Meaning |
+|---|---|
+| `repo` | Path of the file in the repository, read at the deployed commit. A symlink is refused. |
+| `template` | The content, inline. Set exactly one of `repo` and `template`. |
+| `mount` | Absolute path of the file in the container. |
+| `bindings` | The values for the file's `{{hm.KEY}}` tokens. |
+
+### Tokens
+
+Mooring replaces one token form: `{{hm.KEY}}`, where `KEY` is letters, digits, `_` and `-`.
+
+- Everything else is copied unchanged: `${name}`, `$VAR`, `%(name)s`, `{{ .Field }}`, `{{hmKEY}}`.
+- There are no conditions, loops or functions.
+- A token whose `KEY` is not in the file's `bindings` fails the deploy. `mooring validate` does not
+  check tokens against bindings.
+- A value that contains a newline, a carriage return or a NUL byte fails the deploy.
+- A value is inserted as is and not scanned again, so a value that contains `{{hm.X}}` stays text.
+- A `bindings` key that no token uses is ignored.
+- The values the tokens of one file fill in can be at most 4 MiB together. A token used several
+  times counts each time. Over it the deploy fails with
+  `service "web" config file: binding "KEY": the values filled into the file come to more than 4 MiB together; Mooring refuses a file that large`.
+
+### Bindings
+
+| Binding | Value inserted | Fields |
+|---|---|---|
+| `KEY: text` | The text. | Any scalar. |
+| `KEY: { secret: NAME }` | The stored value of secret `NAME`. | `NAME`: a declared secret. |
+| `KEY: { env: VAR }` | The value of the same service's `env` entry `VAR`, literal or secret. | `VAR`: an entry in that service's `env`. |
+| `KEY: { app: slug }` | The app's slug. | `slug` is the only field. |
+| `KEY: { cert: HOST.crt }` | `<mount>/tls.crt` of the service's cert binding for `HOST`. | `HOST`: the `hostname` of a cert binding on the same service. |
+| `KEY: { cert: HOST.key }` | `<mount>/tls.key` of that cert binding. | As above. |
+
+- A binding has exactly one of `secret`, `env`, `app` and `cert`.
+- `{ env: VAR }` on an `optional: true` secret without a stored value inserts an empty string. An
+  `env` entry that does not exist fails the deploy.
+- `{ cert: … }` inserts a path, not the certificate. The cert binding must be declared with
+  `hostname`; one declared with `subdomain` can't be referenced.
+- `{ cert: HOST.ca }` is accepted and inserts `<mount>/tls.ca`, but Mooring writes no `tls.ca` file.
+
+### When files are written
+
+- Config files and secret files are written on every deploy, before any service starts.
+- A service whose config file, secret file or certificate content changed is recreated by the
+  deploy, even when nothing else about it changed.
+- A missing `repo` file fails the deploy.
+
+### The dashboard page
+
+The app's **Managed config files** page lists the config files and cert bindings of the deployed
+`mooring.yaml`. Its forms change Mooring's stored copy of the definition only: they write no file,
+restart no service, and the next deploy uses the repository's `mooring.yaml`. Declare config files
+and cert bindings in `mooring.yaml`.
+
+**Preview (secrets masked)** on that page shows a template with each binding replaced by a
+placeholder such as `‹secret:BRIDGE_PASSWORD›`. No stored value is sent to the browser.
+
+For an app whose config files were made before `mooring.yaml` config files existed, the page has a
+drift column: `ok`, `missing`, `not-rendered`, or `host-edited` when the file in the app's directory
+differs from what Mooring wrote, or is a symbolic link, a FIFO or larger than 16 MiB, or a folder on
+its path is not a directory.
+
+## Files and modes
+
+Mooring writes these under the app's directory `/var/lib/mooring-apps/<slug>/`:
+
+| Path | Mode | Content |
+|---|---|---|
+| `.dockerignore` | `0644` | With a `build` service: the deployed commit's `.dockerignore`, then Mooring's lines (below). |
+| `.mooring/Dockerfile.<service>` | `0644` | The generated Dockerfile of a `build` service. |
+| `.mooring/Dockerfile.<service>.dockerignore` | `0644` | The ignore file of that Dockerfile. The same content as `.dockerignore`. |
+| `.mooring/cfg/<service>/<n>` | `0644` | Config file number `n` (from 0) of the service, rendered. |
+| `.mooring/secrets/<service>/<name>` | `0644` | The value of a `secret_files` entry. |
+| `.mooring/certs/<service>/<hostname>/` | `0755` | The folder of a cert binding. |
+| `.mooring/certs/<service>/<hostname>/tls.crt` | `0644` | The certificate. |
+| `.mooring/certs/<service>/<hostname>/tls.key` | `0644` | The private key. |
+| a `volumes` entry's `source` folder | `0755` | Created when missing. |
+
+- Rendered config files, secret files and `tls.key` are `0644` so the container's own user can read
+  them through the bind mount. They contain secret values.
+- `/var/lib/mooring-apps` and each app's directory are `0700` and owned by the `mooring` user.
+  Other users on the server, except root, can't reach the files.
+- Both ignore files end with these lines, so no pattern in the repository's `.dockerignore`
+  brings `.mooring` into an image build:
+
+  ```text
+  # Mooring: its own files never go into the build context
+  .mooring
+  .mooring/**
+  ```
+
+- Mooring reads the repository's `.dockerignore` from git at the deployed commit, never from the
+  app's directory. The checkout does not write a `.dockerignore` at the top of the app's directory,
+  nor anything under a `.dockerignore`, `.mooring` or `docker-compose.yml` path (a commit's
+  `.dockerignore/` folder is not checked out), and the removal of deleted files leaves them alone.
+- A `.dockerignore` folder left at the top of the app's directory by an earlier deploy is removed
+  when Mooring next writes the ignore files (a deploy of an app with a `build` service, or a start),
+  with the line
+  `removed the .dockerignore directory an earlier deploy left in the app directory; Mooring writes its own .dockerignore file there`.
+- A `.dockerignore` in the commit that is a symbolic link, a folder or larger than 1 MiB fails the
+  deploy: `read the repository's .dockerignore (Mooring reads a regular file of at most 1 MiB): git: …`.
+- A build outside a deploy (a redeploy, a scheduled task or a start that builds a missing image)
+  uses the ignore files the last deploy wrote. At each start, Mooring writes the ignore files of
+  every app with a `build` service again from its deployed commit.
+- Each deploy removes every `.mooring/Dockerfile.*` file it did not write.
+- Mooring writes no file in the app's directory through a symbolic link. A link that a container
+  left on the path of a file fails the deploy and names the path.
+- Mooring starts no container while a bind source path in the app's directory has a symbolic link
+  on it, or while another running container of the app can write a parent folder of it. See
+  [the start check](./security.md#the-start-check).
+
+The generated compose file is not in the app's directory. It is
+`<data_dir>/compose/<slug>/docker-compose.yml` (by default
+`/var/lib/mooring/compose/<slug>/docker-compose.yml`), mode `0600` in `0700` folders, owned by the
+`mooring` user. It holds env literals, never secret values.
+
+## Cert bindings
+
+A cert binding makes the edge get and renew a certificate for a hostname without routing traffic
+to it, and gives the certificate to a service that handles TLS itself.
+
+```yaml
+        cert_bindings:
+          - hostname: mqtt.example.com
+            mount: /mosquitto/certs
+```
+
+- The service reads `<mount>/tls.crt` and `<mount>/tls.key`.
+- The deploy waits up to 2m30s for the certificate, then fails with a message naming the hostname.
+- When the edge renews the certificate, Mooring copies the new files and recreates the service.
+
+Issuers, private CAs, `subdomain` and renewal are in [edge certificates](./edge-certificates.md).
+
+## Example
+
+A broker that handles TLS itself, with a rendered config file, a secret file, a certificate and a
+data volume:
 
 ```yaml
 apiVersion: mooring/v1
@@ -256,84 +636,75 @@ metadata:
   slug: broker
 spec:
   compose:
-    source: generated
     services:
       broker:
-        image: myorg/broker:3.13
+        image: eclipse-mosquitto:2.0.20
+        ports:
+          - internal: 8883
+            publish: true
+            public: true
+        env:
+          LOG_DEST: stdout
         config_files:
           - template: |
-              node.cookie            = {{hm.NODE_COOKIE}}
-              management.password    = {{hm.DASH_PASSWORD}}
-              cluster.public_host    = {{hm.PUBLIC_HOST}}
-              listeners.ssl.certfile = /etc/broker/tls/tls.crt
-              listeners.ssl.keyfile  = /etc/broker/tls/tls.key
-              default_user           = ${username}
-              default_pass           = ${password}
-            mount: /etc/broker/broker.conf      # absolute path inside the container
+              listener 8883
+              certfile {{hm.CRT}}
+              keyfile {{hm.KEY}}
+              log_dest {{hm.LOG}}
+              # app {{hm.APP}}
+              bridge_password {{hm.BRIDGE}}
+              topic ${clientid}/# out
+            mount: /mosquitto/config/mosquitto.conf
             bindings:
-              NODE_COOKIE:   { secret: NODE_COOKIE }
-              DASH_PASSWORD: { secret: DASH_PASSWORD }
-              PUBLIC_HOST:   broker.example.com  # a literal binding
+              CRT: { cert: mqtt.example.com.crt }
+              KEY: { cert: mqtt.example.com.key }
+              LOG: { env: LOG_DEST }
+              APP: { app: slug }
+              BRIDGE: { secret: BRIDGE_PASSWORD }
+          - repo: config/acl.conf
+            mount: /mosquitto/config/acl.conf
+        secret_files: [BRIDGE_PASSWORD]
         cert_bindings:
-          - hostname: broker.example.com        # Mooring syncs tls.crt + tls.key here
-            mount: /etc/broker/tls
+          - hostname: mqtt.example.com
+            mount: /mosquitto/certs
+        volumes:
+          - name: broker_data
+            target: /mosquitto/data
   secrets:
-    - name: NODE_COOKIE
-      generate: hex:32                           # minted on first deploy
-    - name: DASH_PASSWORD                        # provisioned via `mooring secret import`
-  edge:
-    routes:
-      - hostname: broker.example.com
-        service: broker
-        port: 15672
+    - name: BRIDGE_PASSWORD
+      generate: password:32
 ```
 
-Instead of an inline `template:`, you can point at a file in the app's repo:
+The file the container reads at `/mosquitto/config/mosquitto.conf`:
 
-```yaml
-        config_files:
-          - repo: config/broker.conf     # repo-relative, traversal-free
-            mount: /etc/broker/broker.conf
-            bindings:
-              NODE_COOKIE: { secret: NODE_COOKIE }
+```text
+listener 8883
+certfile /mosquitto/certs/tls.crt
+keyfile /mosquitto/certs/tls.key
+log_dest stdout
+# app broker
+bridge_password <the generated password>
+topic ${clientid}/# out
 ```
 
-A `config_files` entry must set **exactly one** of `template` or `repo`, and `mount` is **required** (an absolute container path).
+Check it:
 
-### The masked preview you'd see
+1. Run `mooring validate`. It prints `OK: broker (kind=App, compose.source=) is valid`.
+2. Deploy. The log shows `minted secret BRIDGE_PASSWORD` and
+   `edge issued the TLS cert for mqtt.example.com`.
 
-```ini
-node.cookie            = ‹secret:NODE_COOKIE›
-management.password    = ‹secret:DASH_PASSWORD›
-cluster.public_host    = broker.example.com
-listeners.ssl.certfile = /etc/broker/tls/tls.crt
-listeners.ssl.keyfile  = /etc/broker/tls/tls.key
+Common refusals:
 
-default_user           = ${username}
-default_pass           = ${password}
+```text
+mooring.yaml:11:13: service "api" config_files binding "KEY" references undeclared secret "API_KEY"
 ```
 
-Both secrets are masked (source name, no value), and every `${...}` line is byte-identical to the template — Mooring touched only its own `{{hm.*}}` tokens.
+```text
+mooring.yaml:11:13: service "api" config_files binding "CRT" references cert for "mqtt.example.com", which is not a cert_binding on this service
+```
 
-### What happens at deploy
+At deploy, for a token with no binding:
 
-1. Before `up`, Mooring resolves each binding from this app's namespace.
-2. Each resolved value is checked for NUL and CR/LF (always rejected).
-3. The cert binding for `broker.example.com` syncs `tls.crt` (`0644`) and `tls.key` (`0600`) into `/etc/broker/tls`; the deploy waits automatically until they exist.
-4. `broker.conf` is rendered in a single pass, written atomically as `0600` (secret-bearing), and bind-mounted read-only.
-5. `rendered_sha256` is recorded. On the next deploy the file is re-rendered; a host hand-edit in between is reported as *"host-edited, will be overwritten."*
-
-If `NODE_COOKIE` had not been provisioned, the deploy would **fail closed** at materialization — it never renders an empty cookie.
-
----
-
-## Quick reference
-
-| You want to… | Use |
-|---|---|
-| Pass a flat `KEY: value` the app reads from the env | an **env** entry (literal or `{ secret: NAME }`) |
-| Hand the app an opaque file Mooring shouldn't read | a **`secret_files`** entry (encrypted store → read-only mount) |
-| Fill placeholders in a structured config, keeping the app's own `${...}` | a **config file** + `{{hm.KEY}}` bindings |
-| Reference a credential without ever writing its value | a `{ secret: NAME }` binding + `mooring secret import` |
-| Give an app an edge-issued TLS cert on disk | a **cert binding** (`tls.crt`/`tls.key` at `mount`) |
-| Verify a template without leaking secrets | the **masked preview** |
+```text
+service "broker" config file: binding "PORT": cfgfile: unknown binding
+```

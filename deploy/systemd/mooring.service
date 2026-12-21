@@ -69,6 +69,13 @@ RestartPreventExitStatus=78
 # MemoryMax is below 1G (an upgrade whose unit wasn't loaded, or a drop-in lowering it).
 MemoryMax=1G
 Environment=GOMEMLIMIT=600MiB
+# When the cgroup reaches MemoryMax the kernel kills ONE process in it, the one using the most memory:
+# usually a docker compose, git or journalctl child. continue: that child's command fails (a deploy or
+# action reports "signal: killed") and Mooring, Caddy and nginx keep running. The default (stop) stops
+# the whole unit, edge included, for any child killed this way. When the process killed is Mooring
+# itself, the unit's main process has exited: systemd stops the rest of the unit (Caddy, nginx) and
+# Restart=on-failure starts it all again after RestartSec.
+OOMPolicy=continue
 # OOMScoreAdjust only biases the GLOBAL killer; it is NOT a substitute for MemoryMax.
 OOMScoreAdjust=-100
 # HOME for forked children only (Mooring itself never reads HOME): docker compose's

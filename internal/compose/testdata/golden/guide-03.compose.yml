@@ -1,0 +1,32 @@
+name: notes
+services:
+    db:
+        image: postgres:16
+        restart: unless-stopped
+        volumes:
+            - db_data:/var/lib/postgresql/data
+        environment:
+            - POSTGRES_DB=notes
+            - POSTGRES_PASSWORD=${DB_PASSWORD}
+            - POSTGRES_USER=notes
+        healthcheck:
+            test:
+                - CMD
+                - pg_isready
+                - -U
+                - notes
+    web:
+        build:
+            context: .
+            dockerfile: .mooring/Dockerfile.web
+        restart: unless-stopped
+        environment:
+            - DB_HOST=db
+            - DB_NAME=notes
+            - DB_PASSWORD=${DB_PASSWORD}
+            - DB_USER=notes
+            - MOORING_COMMIT=0123456789abcdef0123456789abcdef01234567
+        depends_on:
+            - db
+volumes:
+    db_data: null

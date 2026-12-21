@@ -176,8 +176,8 @@ func TestInstallPluginBuildSwapsSafely(t *testing.T) {
 	if err != nil {
 		t.Fatalf("install: %v", err)
 	}
-	if path != OwnedCaddyPath(dataDir) || ResolveCaddy(dataDir) != path {
-		t.Fatalf("installed at %q, resolve=%q; want the owned path", path, ResolveCaddy(dataDir))
+	if path != OwnedCaddyPath(dataDir) || ResolveCaddyUnverified(dataDir) != path {
+		t.Fatalf("installed at %q, resolve=%q; want the owned path", path, ResolveCaddyUnverified(dataDir))
 	}
 	if left := leftoverDownloads(t, dataDir); len(left) != 0 {
 		t.Errorf("downloads left behind: %v", left)
@@ -349,7 +349,7 @@ func TestInstallPluginBuildRefusesOversizeAndPlainRedirect(t *testing.T) {
 	if _, err := InstallPluginBuild(ctx, opt(redir, dataDir)); err == nil || !strings.Contains(err.Error(), "off https") {
 		t.Errorf("a redirect to plain http must be refused, got %v", err)
 	}
-	if ResolveCaddy(dataDir) == OwnedCaddyPath(dataDir) {
+	if ResolveCaddyUnverified(dataDir) == OwnedCaddyPath(dataDir) {
 		t.Error("nothing may be installed after a refused redirect")
 	}
 }
@@ -360,7 +360,7 @@ func TestResolveCaddyPrefersOwnedThenPath(t *testing.T) {
 	writeExec(t, filepath.Join(pathDir, "caddy"), fakeCaddy("2.6.2", nil, nil))
 	t.Setenv("PATH", pathDir)
 	dataDir := t.TempDir()
-	if got := ResolveCaddy(dataDir); got != filepath.Join(pathDir, "caddy") {
+	if got := ResolveCaddyUnverified(dataDir); got != filepath.Join(pathDir, "caddy") {
 		t.Errorf("no owned build: resolve = %q, want the PATH caddy", got)
 	}
 	owned := OwnedCaddyPath(dataDir)
@@ -370,17 +370,17 @@ func TestResolveCaddyPrefersOwnedThenPath(t *testing.T) {
 	if err := os.WriteFile(owned, []byte("#!/bin/sh\n"), 0o600); err != nil { // not executable
 		t.Fatal(err)
 	}
-	if got := ResolveCaddy(dataDir); got == owned {
+	if got := ResolveCaddyUnverified(dataDir); got == owned {
 		t.Error("a non-executable owned file must not be used")
 	}
 	if err := os.Chmod(owned, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if got := ResolveCaddy(dataDir); got != owned {
+	if got := ResolveCaddyUnverified(dataDir); got != owned {
 		t.Errorf("resolve = %q, want the owned build %q", got, owned)
 	}
 	t.Setenv("PATH", t.TempDir())
-	if got := ResolveCaddy(t.TempDir()); got != "" {
+	if got := ResolveCaddyUnverified(t.TempDir()); got != "" {
 		t.Errorf("no caddy anywhere: resolve = %q, want empty", got)
 	}
 }

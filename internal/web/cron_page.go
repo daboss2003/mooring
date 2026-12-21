@@ -20,9 +20,11 @@ type cronHistoryView struct {
 	StartedAt    int64
 	Finished     bool
 	OK           bool
+	Skipped      bool // not started, stays due (shown apart from failures)
+	SkippedUntil int64
 	ExitCode     int
 	Detail       string
-	DurationText string // "1m 30s" for a finished run, "" while running
+	DurationText string // "1m 30s" for a finished run, "" while running and for a skip
 }
 
 // cronRunningView is one currently-running task, with live resource use.
@@ -42,9 +44,11 @@ type cronRunningView struct {
 func historyView(r cronstore.HistoryRow) cronHistoryView {
 	v := cronHistoryView{
 		ID: r.ID, Slug: r.Slug, Task: r.Task, Service: r.Service,
-		StartedAt: r.StartedAt, Finished: r.Finished, OK: r.OK, ExitCode: r.ExitCode, Detail: r.Detail,
+		StartedAt: r.StartedAt, Finished: r.Finished, OK: r.OK, Skipped: r.Skipped, SkippedUntil: r.SkippedUntil(),
+		ExitCode: r.ExitCode, Detail: r.Detail,
 	}
-	if r.Finished && r.FinishedAt >= r.StartedAt {
+	// A skip ran nothing: its span is the attempts it covers (SkippedUntil), not a duration.
+	if r.Finished && !r.Skipped && r.FinishedAt >= r.StartedAt {
 		v.DurationText = humanDurSecs(r.FinishedAt - r.StartedAt)
 	}
 	return v

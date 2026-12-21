@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/daboss2003/mooring/internal/definition"
 	"github.com/daboss2003/mooring/internal/envstore"
 	"github.com/daboss2003/mooring/internal/git"
+	"github.com/daboss2003/mooring/internal/safefs"
 	"github.com/daboss2003/mooring/internal/secret"
 	"github.com/daboss2003/mooring/internal/secretgen"
 	"github.com/daboss2003/mooring/internal/yamldiag"
@@ -33,24 +36,99 @@ import (
 //   - cert:   the CONTAINER path to a same-service cert binding's tls.crt|key|ca
 //
 // Unknown keys fail closed (cfgfile.ErrUnknownBinding). The cert path is the mount the
-// cert dir is bind-mounted at (what the container sees), never a host path.
+// cert dir is bind-mounted at (what the container sees), never a host path. What the bindings fill into
+// one file is bounded (boundedResolver). The app's env store is read once for the file (envSnapshot).
 func (s *Server) configBindingResolver(project, service string, svc definition.Service, bindings map[string]definition.Binding) cfgfile.Resolver {
+	return s.configFileResolver(s.newEnvSnapshot(project), project, service, svc, bindings)
+}
+
+// configFileResolver is configBindingResolver reading the store through snap, which several files can
+// share.
+func (s *Server) configFileResolver(snap *envSnapshot, project, service string, svc definition.Service, bindings map[string]definition.Binding) cfgfile.Resolver {
+	return boundedResolver(s.configBindingValues(snap, project, service, svc, bindings))
+}
+
+// envSnapshot is an app's env store read once, on first use: every read of the store decrypts and decodes
+// all of it, and a config file can hold a {{hm.KEY}} token on every few bytes. For one deploy step; not
+// safe for concurrent use.
+type envSnapshot struct {
+	s       *Server
+	project string
+	read    bool
+	entries map[string]envstore.Entry
+	err     error
+}
+
+func (s *Server) newEnvSnapshot(project string) *envSnapshot {
+	return &envSnapshot{s: s, project: project}
+}
+
+// get is the store's entry for name: ok=false when the store has none, an error when the store can't be read.
+func (e *envSnapshot) get(name string) (envstore.Entry, bool, error) {
+	if !e.read {
+		e.read = true
+		if e.s.envStore == nil {
+			e.err = errors.New("secret store unavailable")
+		} else if cur, _, err := e.s.envStore.Current(e.project); err != nil {
+			e.err = err
+		} else {
+			e.entries = make(map[string]envstore.Entry, len(cur))
+			for _, en := range cur {
+				e.entries[en.Key] = en
+			}
+		}
+	}
+	if e.err != nil {
+		return envstore.Entry{}, false, e.err
+	}
+	en, ok := e.entries[name]
+	return en, ok, nil
+}
+
+// maxBindingBytes bounds what the {{hm.KEY}} tokens of one config file fill in, all of them together.
+// Each token inserts its binding's whole value, so a 1 MiB repository file naming a 500 KiB literal
+// binding on every line would otherwise be a 60 GiB file, built in Mooring's memory.
+const maxBindingBytes = 4 << 20
+
+// maxManagedFile bounds Mooring's reads of the files it renders or writes into an app directory (config
+// files, secret files, certificates): more than any of them can hold — a template of at most 10 MiB (a
+// dashboard form; a repository file is at most 1 MiB) with at most maxBindingBytes filled in, a stored
+// secret of at most 10 MiB.
+const maxManagedFile = 16 << 20
+
+var errBindingsTooLarge = fmt.Errorf("the values filled into the file come to more than %d MiB together; Mooring refuses a file that large", maxBindingBytes>>20)
+
+// boundedResolver is r for one file, refusing once the values it has handed back come to more than
+// maxBindingBytes.
+func boundedResolver(r cfgfile.Resolver) cfgfile.Resolver {
+	left := maxBindingBytes
+	return func(key string) (string, bool, error) {
+		v, secret, err := r(key)
+		if err != nil {
+			return v, secret, err
+		}
+		if left -= len(v); left < 0 {
+			return "", false, errBindingsTooLarge
+		}
+		return v, secret, nil
+	}
+}
+
+// configBindingValues is configBindingResolver without the bound.
+func (s *Server) configBindingValues(snap *envSnapshot, project, service string, svc definition.Service, bindings map[string]definition.Binding) cfgfile.Resolver {
 	certMount := map[string]string{}
 	for _, cb := range svc.CertBindings {
 		certMount[cb.Hostname] = cb.Mount
 	}
 	revealSecret := func(name, via string) (string, bool, error) {
-		if s.envStore == nil {
-			return "", false, fmt.Errorf("secret store unavailable")
-		}
-		v, ok, err := s.envStore.Reveal(project, name)
+		e, ok, err := snap.get(name)
 		if err != nil {
 			return "", false, err
 		}
 		if !ok {
 			return "", false, fmt.Errorf("secret %q%s has no value — set it before deploying", name, via)
 		}
-		return v, true, nil
+		return e.Value.Reveal(), true, nil
 	}
 	return func(key string) (string, bool, error) {
 		b, ok := bindings[key]
@@ -66,14 +144,13 @@ func (s *Server) configBindingResolver(project, service string, svc definition.S
 				return "", false, fmt.Errorf("env key %q is not set on service %q", b.Env, service)
 			}
 			if ev.Secret != "" {
-				v, bearing, err := revealSecret(ev.Secret, fmt.Sprintf(" (via env %q)", b.Env))
-				if err != nil && ev.Optional && s.envStore != nil {
+				if ev.Optional {
 					// An optional secret with no value is an empty env var; the file gets the same "".
-					if _, ok, gerr := s.envStore.Get(project, ev.Secret); gerr == nil && !ok {
+					if _, ok, err := snap.get(ev.Secret); err == nil && !ok {
 						return "", true, nil
 					}
 				}
-				return v, bearing, err
+				return revealSecret(ev.Secret, fmt.Sprintf(" (via env %q)", b.Env))
 			}
 			return ev.Value, false, nil // an empty literal is a legitimate value
 		case b.App != "":
@@ -196,14 +273,20 @@ func (s *Server) loadRepoDefinition(ctx context.Context, repo *git.Repo, sha, sl
 // Dockerfile, so an auto-detected php build that runs as www-data is correctly excluded). The caller
 // uses that set to reconcile only those services' data-volume ownership to the pinned UID.
 func (s *Server) writeGeneratedDockerfiles(ctx context.Context, repo *git.Repo, sha, rd string, def *definition.Definition, onLine func(string)) (map[string]bool, error) {
+	// CRITICAL: the build context is the run dir, which also holds .mooring/ (rendered config, secret
+	// VALUES, certificate keys). Every ignore file a builder reads keeps it out, so `COPY . .` can never
+	// bake one into an image layer.
+	var ignore []byte
 	if defHasBuild(def) {
-		// CRITICAL: the build context is the run dir, which also holds .mooring/
-		// (rendered config + secret VALUES). Exclude it so `COPY . .` can never bake
-		// a secret into an image layer.
-		if err := ensureDockerignore(rd); err != nil {
-			return nil, fmt.Errorf("write .dockerignore: %w", err)
+		var err error
+		if ignore, err = buildIgnore(ctx, repo, sha); err != nil {
+			return nil, err
+		}
+		if err := writeRootDockerignore(rd, ignore, onLine); err != nil {
+			return nil, err
 		}
 	}
+	wrote := map[string]bool{} // names under .mooring/ this deploy wrote
 	nonrootSvcs := map[string]bool{}
 	var files []string
 	names := make([]string, 0, len(def.Spec.Compose.Services))
@@ -233,16 +316,49 @@ func (s *Server) writeGeneratedDockerfiles(ctx context.Context, repo *git.Repo, 
 			nonrootSvcs[name] = true
 		}
 		dest := filepath.Join(rd, filepath.FromSlash(builder.DockerfilePath(name)))
-		if !confinedUnder(dest, rd) {
+		if _, err := runDirRel(dest, rd); err != nil {
 			return nil, fmt.Errorf("service %q: generated Dockerfile path escapes the run dir", name)
 		}
-		// Symlink-safe write (temp + rename; ancestors checked) — see atomicWrite.
+		// atomicWrite refuses a link anywhere on the path.
 		if err := atomicWrite(dest, []byte(dockerfile), 0o644, rd); err != nil {
 			return nil, fmt.Errorf("service %q: write Dockerfile: %w", name, err)
 		}
+		// BuildKit reads <Dockerfile>.dockerignore next to the Dockerfile INSTEAD of the context root's
+		// .dockerignore, so a stale or planted one would decide what the build context holds: each build
+		// service gets its own, the same as the root file. (Service names hold no dot, so this name is never
+		// another service's Dockerfile.)
+		if err := atomicWrite(dest+".dockerignore", ignore, 0o644, rd); err != nil {
+			return nil, fmt.Errorf("service %q: write the Dockerfile's .dockerignore: %w", name, err)
+		}
+		wrote[filepath.Base(dest)], wrote[filepath.Base(dest)+".dockerignore"] = true, true
 		onLine("generated Dockerfile for " + name)
 	}
+	if err := removeStaleDockerfiles(rd, wrote, onLine); err != nil {
+		return nil, err
+	}
 	return nonrootSvcs, nil
+}
+
+// removeStaleDockerfiles removes every .mooring/Dockerfile.* not in keep (the Dockerfiles and ignore files
+// this deploy wrote): those of a service that no longer builds or was removed, and anything else put
+// there. A link or a non-regular file there is reported and left: safefs never follows or removes one.
+func removeStaleDockerfiles(rd string, keep map[string]bool, onLine func(string)) error {
+	names, err := safefs.ReadDirNames(rd, ".mooring")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, n := range names {
+		if !strings.HasPrefix(n, "Dockerfile.") || keep[n] {
+			continue
+		}
+		if err := safefs.Remove(rd, ".mooring/"+n); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			onLine("warning: " + err.Error())
+		}
+	}
+	return nil
 }
 
 // reconciledVol records a volume whose ownership reconcileVolumeOwnership changed, and the UID it
@@ -502,10 +618,62 @@ func (s *Server) mintGeneratedSecrets(ctx context.Context, project string, def *
 	for _, e := range cur {
 		existing[e.Key] = true
 	}
+	// A keypair's two halves (NAME, NAME_PUB) must come from one pair: one is minted only while neither name has
+	// a value, and saved only while neither still has one (halfSet).
+	halfSet := func(w want) bool {
+		return secretgen.IsKeypair(w.spec) && existing[w.name+secretgen.PubSuffix]
+	}
+	// What the new values will take in the store, worked out before minting any: minting costs CPU
+	// (an rsa:4096 key about 0.6 s) while the deploy gate is held, and the store refuses to grow past its
+	// limit anyway.
+	size, err := s.envStore.Size(project)
+	if err != nil {
+		return err
+	}
+	grow := envstore.GrowthFrom(size, len(cur))
+	newNames := 0
+	planned := map[string]bool{}
+	for _, w := range wants {
+		if existing[w.name] || planned[w.name] || halfSet(w) {
+			continue
+		}
+		planned[w.name] = true
+		lens, err := secretgen.MaxValueLens(w.spec)
+		if err != nil {
+			return fmt.Errorf("secret %q: %w", w.name, err)
+		}
+		suffixes := []string{""}
+		enc := ""
+		if len(lens) == 2 {
+			suffixes, enc = []string{"", secretgen.PubSuffix}, "b64"
+		}
+		for i, suf := range suffixes {
+			if !existing[w.name+suf] {
+				grow.Add(w.name+suf, lens[i], enc, true)
+			}
+		}
+		newNames++
+	}
+	if newNames > 0 && grow.Size() > envstore.MaxBytes {
+		return &textErr{msg: fmt.Sprintf("minting %d new generate: secrets could bring the app's environment to %s in Mooring's store, more than the %d MiB it keeps per app (env values and secrets together); remove secrets the app no longer uses on its Env page: a generate: secret that was renamed or removed from mooring.yaml stays in the store until it is removed there", newNames, envstore.MiB(grow.Size()), envstore.MaxBytes>>20), err: envstore.ErrTooLarge}
+	}
 	var added []envstore.Entry
+	var pairs []string // the keypairs minted, by NAME
 	for _, w := range wants {
 		if existing[w.name] {
 			continue // never overwrite a live value
+		}
+		if halfSet(w) {
+			onLine(keypairHalfLine(w.name, w.name+secretgen.PubSuffix, false))
+			continue
+		}
+		// The deploy's deadline or a cancel stops minting between keys; nothing minted so far is saved.
+		if err := ctx.Err(); err != nil {
+			why := "the deploy was cancelled"
+			if errors.Is(err, context.DeadlineExceeded) {
+				why = "the deploy ran out of time"
+			}
+			return &textErr{msg: fmt.Sprintf("minting stopped before secret %q: %s; nothing this deploy minted was saved", w.name, why), err: err}
 		}
 		outs, err := secretgen.Mint(w.spec)
 		if err != nil {
@@ -519,24 +687,80 @@ func (s *Server) mintGeneratedSecrets(ctx context.Context, project string, def *
 			added = append(added, envstore.Entry{Key: key, Value: secret.New(o.Value), Secret: true, Enc: o.Enc})
 			existing[key] = true
 		}
+		if len(outs) == 2 {
+			pairs = append(pairs, w.name)
+		}
 		onLine("minted secret " + w.name)
 	}
 	if len(added) == 0 {
 		return nil
 	}
-	if _, err := s.envStore.Save(ctx, project, append(cur, added...), "generate"); err != nil {
+	// The store is read again as the minted values are saved, in one transaction: a change saved while
+	// minting ran (seconds for rsa keys; the Env page, a setup capture) is kept, and a name it gave a value
+	// keeps that value. A minted keypair is saved only while both its names still have no value: with one half
+	// set meanwhile, saving the other would leave two halves of different pairs.
+	var dropped []string // a line for each minted keypair not saved; set by the change, which runs once
+	if _, err := s.envStore.Update(ctx, project, "generate", func(now []envstore.Entry) ([]envstore.Entry, bool) {
+		dropped = nil
+		have := make(map[string]bool, len(now))
+		for _, e := range now {
+			have[e.Key] = true
+		}
+		skip := map[string]bool{}
+		for _, name := range pairs {
+			pub := name + secretgen.PubSuffix
+			for _, half := range []string{name, pub} {
+				if have[half] {
+					skip[name], skip[pub] = true, true
+					dropped = append(dropped, keypairHalfLine(name, half, true))
+					break
+				}
+			}
+		}
+		next := append([]envstore.Entry(nil), now...)
+		for _, e := range added {
+			if !have[e.Key] && !skip[e.Key] {
+				next = append(next, e)
+			}
+		}
+		return next, len(next) > len(now)
+	}); err != nil {
 		return fmt.Errorf("persist generated secrets: %w", err)
+	}
+	for _, l := range dropped {
+		onLine(l)
 	}
 	return nil
 }
+
+// keypairHalfLine is the deploy-log line for a generate: keypair NAME that got no new pair because half (NAME or
+// NAME_PUB) has a value: already when the deploy read the store (not minted), or set while the pair was minted
+// (meanwhile: not saved). Its other half is left as it is.
+func keypairHalfLine(name, half string, meanwhile bool) string {
+	what := "keypair " + name + " not minted: " + half + " has a value"
+	if meanwhile {
+		what = "minted keypair " + name + " not saved: " + half + " was given a value while it was minted"
+	}
+	return what + "; " + name + " and " + name + secretgen.PubSuffix + " must come from one pair: set both on the Environment page, or remove " + half + " and deploy again"
+}
+
+// textErr is an error with its own text that still matches err (errors.Is / errors.As).
+type textErr struct {
+	msg string
+	err error
+}
+
+func (e *textErr) Error() string { return e.msg }
+func (e *textErr) Unwrap() error { return e.err }
 
 // materializeManaged renders each service's config_files (from the repo @ pinned
 // commit, or an inline template) and writes each secret_files value (from the
 // encrypted store) into the run dir at the Mooring-managed paths — the read-only
 // bind mounts for these were already emitted into the generated compose by reconcile.
-// All writes are confined + symlink-safe (atomicWrite). secret values are 0600.
+// All writes go through atomicWrite (no link followed); every file is 0644 so the container can read it.
 // (cert_bindings sync is a follow-on — it integrates with the edge cert issuance.)
 func (s *Server) materializeManaged(ctx context.Context, repo *git.Repo, sha, rd, project string, def *definition.Definition) error {
+	snap := s.newEnvSnapshot(project) // the store read once for every file below
 	names := make([]string, 0, len(def.Spec.Compose.Services))
 	for n := range def.Spec.Compose.Services {
 		names = append(names, n)
@@ -557,12 +781,12 @@ func (s *Server) materializeManaged(ctx context.Context, repo *git.Repo, sha, rd
 			}
 			// Render {{hm.KEY}} tokens against the file's explicit bindings (literal /
 			// secret / env / app / cert); the app's own ${…} survive untouched.
-			rendered, _, rerr := cfgfile.Render(content, s.configBindingResolver(project, name, svc, cf.Bindings))
+			rendered, _, rerr := cfgfile.Render(content, s.configFileResolver(snap, project, name, svc, cf.Bindings))
 			if rerr != nil {
 				return fmt.Errorf("service %q config file: %w", name, rerr)
 			}
 			dest := filepath.Join(rd, filepath.FromSlash(definition.ManagedConfigPath(name, i)))
-			if !confinedUnder(dest, rd) {
+			if _, err := runDirRel(dest, rd); err != nil {
 				return fmt.Errorf("service %q config file path escapes the run dir", name)
 			}
 			// 0644 (world-readable): the bind-mounted file must be readable by the
@@ -578,7 +802,7 @@ func (s *Server) materializeManaged(ctx context.Context, repo *git.Repo, sha, rd
 			if s.envStore == nil {
 				return fmt.Errorf("service %q secret_files %q: secret store unavailable", name, sec)
 			}
-			ent, ok, err := s.envStore.Get(project, sec)
+			ent, ok, err := snap.get(sec)
 			if err != nil {
 				return fmt.Errorf("service %q secret_files %q: %w", name, sec, err)
 			}
@@ -592,7 +816,7 @@ func (s *Server) materializeManaged(ctx context.Context, repo *git.Repo, sha, rd
 				return fmt.Errorf("service %q secret_files %q: decode: %w", name, sec, err)
 			}
 			dest := filepath.Join(rd, filepath.FromSlash(definition.ManagedSecretPath(name, sec)))
-			if !confinedUnder(dest, rd) {
+			if _, err := runDirRel(dest, rd); err != nil {
 				return fmt.Errorf("service %q secret file path escapes the run dir", name)
 			}
 			// 0644 like config files above: the container (non-root, different UID)
@@ -606,28 +830,132 @@ func (s *Server) materializeManaged(ctx context.Context, repo *git.Repo, sha, rd
 	return nil
 }
 
-// ensureDockerignore guarantees the build context excludes Mooring's managed dir
-// (.mooring/ holds rendered config + secret VALUES + the generated Dockerfile), so a
-// `COPY . .` in a generated Dockerfile can never bake secrets into image layers. It
-// merges with the repo's own .dockerignore if present.
-func ensureDockerignore(rd string) error {
-	p := filepath.Join(rd, ".dockerignore")
-	var existing []byte
-	if b, err := os.ReadFile(p); err == nil {
-		for _, line := range strings.Split(string(b), "\n") {
-			if strings.TrimSuffix(strings.TrimSpace(line), "/") == ".mooring" {
-				return nil // already excluded
-			}
-		}
-		existing = b
+// mooringIgnoreLines end every .dockerignore Mooring builds with. Docker applies the LAST pattern that
+// matches a path, so nothing the repository wrote above them can bring back anything under .mooring
+// (rendered config, secret values, certificate keys, the generated Dockerfiles).
+// Intentional: both patterns. BuildKit and the classic builder judge a path partly from its parent
+// directory's results, and with `.mooring` + `!.mooring/secrets` above, a trailing `.mooring` alone lets
+// .mooring/secrets/* through (reproduced with real builds); `.mooring/**` matches every path under the
+// directory by itself.
+const mooringIgnoreLines = "# Mooring: its own files never go into the build context\n.mooring\n.mooring/**\n"
+
+// buildIgnore is the .dockerignore Mooring builds with: the repository's own root .dockerignore at the
+// commit sha, read from git (repoDockerignore), never from the run dir, then mooringIgnoreLines. The run
+// dir's root .dockerignore is only ever this: the checkout and the deleted-file prune leave that name
+// alone (mooringOwnedPath), so a checkout that fails halfway can't leave the repository's own file there
+// for a later build to read.
+func buildIgnore(ctx context.Context, repo *git.Repo, sha string) ([]byte, error) {
+	b, err := repoDockerignore(ctx, repo, sha)
+	if err != nil {
+		return nil, err
 	}
+	return withMooringIgnoreLines(b), nil
+}
+
+// withMooringIgnoreLines is the repository's patterns b, then mooringIgnoreLines on lines of their own.
+func withMooringIgnoreLines(b []byte) []byte {
 	var buf bytes.Buffer
-	buf.Write(existing)
-	if len(existing) > 0 && !bytes.HasSuffix(existing, []byte("\n")) {
+	buf.Write(b)
+	if len(b) > 0 && b[len(b)-1] != '\n' {
 		buf.WriteByte('\n')
 	}
-	buf.WriteString("# added by Mooring — never send rendered config/secrets into the build context\n.mooring\n")
-	return atomicWrite(p, buf.Bytes(), 0o644, rd)
+	buf.WriteString(mooringIgnoreLines)
+	return buf.Bytes()
+}
+
+// repoDockerignore is the repository's root .dockerignore at sha, or nil when the commit has none. It is
+// read from git with cat-file's 1 MiB cap; one that is a link, not a file, or larger is an error: building
+// without the repository's patterns would put into the image what the repository keeps out of it.
+func repoDockerignore(ctx context.Context, repo *git.Repo, sha string) ([]byte, error) {
+	if repo == nil {
+		return nil, errors.New("read the repository's .dockerignore: the app's git store is not available")
+	}
+	root, err := repo.LsTreeRoot(ctx, sha)
+	if err != nil {
+		return nil, fmt.Errorf("read the repository's .dockerignore: %w", err)
+	}
+	if !slices.Contains(root, ".dockerignore") {
+		return nil, nil
+	}
+	b, err := repo.CatFile(ctx, sha, ".dockerignore")
+	if err != nil {
+		return nil, fmt.Errorf("read the repository's .dockerignore (Mooring reads a regular file of at most 1 MiB): %w", err)
+	}
+	return b, nil
+}
+
+// writeRootDockerignore writes ignore as the run dir's root .dockerignore. BuildKit prefers each
+// Dockerfile's own ignore file (writeGeneratedDockerfiles); the root one is for a builder that reads only
+// the context root's (the classic builder, which docker compose falls back to when the buildx plugin is
+// missing).
+//
+// Mooring owns that name: a directory there (a deploy of a commit with a .dockerignore directory, before the
+// checkout left the name alone, put one in the run dir, and the deleted-file prune empties it but never
+// removes it) is removed first, with a line to onLine (nil: none); otherwise every deploy of a build app
+// would fail on it. A link there is refused and kept, as for any file Mooring writes in the run dir.
+func writeRootDockerignore(rd string, ignore []byte, onLine func(string)) error {
+	if fi, err := safefs.Lstat(rd, ".dockerignore"); err == nil && fi.IsDir() {
+		// Intentional: os.RemoveAll, not safefs, which removes only regular files. Go's RemoveAll on Linux and
+		// macOS removes a tree with unlinkat and openat(O_NOFOLLOW|O_DIRECTORY) relative to the directory it
+		// opened, so it never follows a link inside the tree, and one swapped in for the directory after the
+		// check is unlinked itself; rd is Mooring's own path. Lstat saw a directory, not a link to one.
+		if err := os.RemoveAll(filepath.Join(rd, ".dockerignore")); err != nil {
+			return fmt.Errorf("remove the .dockerignore directory an earlier deploy left in the app directory (Mooring writes its own .dockerignore file there): %w", err)
+		}
+		if onLine != nil {
+			onLine(staleDockerignoreRemoved)
+		}
+	}
+	return atomicWrite(filepath.Join(rd, ".dockerignore"), ignore, 0o644, rd)
+}
+
+// staleDockerignoreRemoved is writeRootDockerignore's line when it removed a .dockerignore directory.
+const staleDockerignoreRemoved = "removed the .dockerignore directory an earlier deploy left in the app directory; Mooring writes its own .dockerignore file there"
+
+// refreshBuildIgnores rewrites, from slug's deployed commit sha, every ignore file a build in its run dir
+// can read: the root .dockerignore and the one next to each generated Dockerfile (.mooring/Dockerfile.<svc>).
+// Each deploy writes them; this is for a run dir that a deploy of an earlier version left. That still holds
+// the repository's own root .dockerignore (with `.mooring` added only when no line already named it, so a
+// repository's `!.mooring/secrets` re-included Mooring's secret files) and no file next to a Dockerfile,
+// and a build outside a deploy — a redeploy, a scheduled task or a start that builds a missing image —
+// reads those until the app is deployed again. A run dir with no generated Dockerfile is left alone:
+// nothing there is built.
+func (s *Server) refreshBuildIgnores(ctx context.Context, slug, sha string) error {
+	rd := filepath.Clean(s.appRunDir(slug))
+	names, err := safefs.ReadDirNames(rd, ".mooring")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var dockerfiles []string
+	for _, n := range names {
+		// Service names hold no dot: Dockerfile.<svc>, never Dockerfile.<svc>.dockerignore.
+		if svc, ok := strings.CutPrefix(n, "Dockerfile."); ok && svc != "" && !strings.Contains(svc, ".") {
+			dockerfiles = append(dockerfiles, n)
+		}
+	}
+	if len(dockerfiles) == 0 {
+		return nil
+	}
+	ignore, err := buildIgnore(ctx, s.existingRepo(slug), sha)
+	if err != nil {
+		return err
+	}
+	if err := writeRootDockerignore(rd, ignore, func(l string) {
+		if s.log != nil {
+			s.log.Info("build ignore files: "+l, "app", slug)
+		}
+	}); err != nil {
+		return err
+	}
+	for _, n := range dockerfiles {
+		if err := atomicWrite(filepath.Join(rd, ".mooring", n+".dockerignore"), ignore, 0o644, rd); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // managedDigests hashes each service's materialized managed files (config_files,
@@ -641,7 +969,7 @@ func (s *Server) managedDigests(rd string, def *definition.Definition) map[strin
 		h := sha256.New()
 		any := false
 		add := func(rel string) {
-			b, err := os.ReadFile(filepath.Join(rd, filepath.FromSlash(rel)))
+			b, err := safefs.ReadFileLimit(rd, rel, maxManagedFile)
 			if err != nil {
 				return
 			}
@@ -669,7 +997,7 @@ func (s *Server) managedDigests(rd string, def *definition.Definition) map[strin
 // readDigestState reads the last deploy's per-service managed-file digests.
 func readDigestState(rd string) map[string]string {
 	out := map[string]string{}
-	b, err := os.ReadFile(filepath.Join(rd, ".mooring", "state", "digests"))
+	b, err := safefs.ReadFileLimit(rd, ".mooring/state/digests", runDirReadCap) // one short line per service
 	if err != nil {
 		return out
 	}
@@ -831,8 +1159,8 @@ func (s *Server) waitForCertBindings(ctx context.Context, def *definition.Defini
 }
 
 // syncCertBindings copies each cert_binding's issued leaf cert+key from the edge's
-// store into the app's managed cert dir (tls.crt 0644, tls.key 0600), confined +
-// symlink-safe. waitForCertBindings runs first, so by here the leaf should exist; the
+// store into the app's managed cert dir (tls.crt and tls.key 0644, the directory 0755), never
+// through a link. waitForCertBindings runs first, so by here the leaf should exist; the
 // not-issued error remains as a fail-closed backstop.
 func (s *Server) syncCertBindings(rd string, def *definition.Definition) error {
 	root := s.caddyCertRoot
@@ -854,18 +1182,16 @@ func (s *Server) syncCertBindings(rd string, def *definition.Definition) error {
 				return fmt.Errorf("service %q cert %s: %w", name, cb.Hostname, err)
 			}
 			dir := filepath.Join(rd, filepath.FromSlash(definition.ManagedCertDir(name, cb.Hostname)))
-			if !confinedUnder(dir, rd) {
+			rel, err := runDirRel(dir, rd)
+			if err != nil {
 				return fmt.Errorf("service %q cert dir escapes the run dir", name)
 			}
 			// The cert dir is bind-mounted into the container, so its non-root user must
-			// be able to TRAVERSE it. MkdirAll is a no-op on a dir that already exists, so
-			// an explicit Chmod is needed to fix a stale 0700 left by an older deploy (the
-			// run dir is not wiped between deploys). The 0700 run dir keeps the host out.
-			if err := os.MkdirAll(dir, 0o755); err != nil {
+			// be able to TRAVERSE it. EnsureDir also sets the mode of a dir that already exists,
+			// fixing a stale 0700 left by an older deploy (the run dir is not wiped between
+			// deploys). The 0700 run dir keeps the host out.
+			if err := safefs.EnsureDir(rd, rel, 0o755); err != nil {
 				return fmt.Errorf("service %q cert dir: %w", name, err)
-			}
-			if err := os.Chmod(dir, 0o755); err != nil {
-				return fmt.Errorf("service %q cert dir chmod: %w", name, err)
 			}
 			if err := atomicWrite(filepath.Join(dir, "tls.crt"), cdata, 0o644, rd); err != nil {
 				return fmt.Errorf("service %q cert: %w", name, err)
@@ -937,49 +1263,26 @@ func defBindSources(def *definition.Definition) []string {
 
 // materializeBindDirs pre-creates each bind source as a Mooring-owned directory under
 // the run dir BEFORE `docker compose up`, so a missing bind isn't created by the Docker
-// daemon as root. Each is confined under the run dir (symlink-safe); an existing path
-// (file or dir) is left untouched.
+// daemon as root. A link anywhere on the path is refused (a container could plant one or
+// swap a directory for one); an existing non-directory (a file, a socket) is left untouched.
 func materializeBindDirs(rd string, binds []string) error {
 	for _, src := range binds {
 		if src == "" {
 			continue
 		}
-		dest := filepath.Join(rd, filepath.FromSlash(src))
-		// confinedUnder resolves symlinks, so a dest (or ancestor) pointing outside rd
-		// is rejected here.
-		if !confinedUnder(dest, rd) {
+		rel, err := runDirRel(filepath.Join(rd, filepath.FromSlash(src)), rd)
+		if err != nil {
 			return fmt.Errorf("bind source %q escapes the app directory", src)
 		}
-		if fi, err := os.Lstat(dest); err == nil {
-			// A symlinked bind source could be swapped to escape rd — refuse it.
-			if fi.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("bind source %q is a symlink", src)
-			}
-			// Pre-existing dir: re-apply 0755 so a non-root container can traverse the
-			// bind mount. MkdirAll is a no-op here, so a stale 0700 from an older deploy
-			// (the run dir isn't wiped) would otherwise persist → "permission denied".
-			if fi.IsDir() {
-				if err := os.Chmod(dest, 0o755); err != nil {
-					return fmt.Errorf("bind dir %q chmod: %w", src, err)
-				}
-			}
+		if fi, err := safefs.Lstat(rd, rel); err == nil && !fi.IsDir() && fi.Mode()&fs.ModeSymlink == 0 {
 			continue
-		}
-		// No ancestor may be a symlink BEFORE we create through it (no-follow), and we
-		// re-check AFTER MkdirAll to fail closed on a symlink planted during the race.
-		if err := noSymlinkComponents(dest, rd); err != nil {
-			return fmt.Errorf("bind source %q: %w", src, err)
 		}
 		// 0755 (traversable): a bind-mounted dir must be enterable by the container's
 		// non-root user. It's a subdir of the 0700 run dir, so the host stays confined.
-		// Chmod after MkdirAll so the mode is exact regardless of umask.
-		if err := os.MkdirAll(dest, 0o755); err != nil {
-			return fmt.Errorf("create bind dir %q: %w", src, err)
-		}
-		if err := os.Chmod(dest, 0o755); err != nil {
-			return fmt.Errorf("bind dir %q chmod: %w", src, err)
-		}
-		if err := noSymlinkComponents(dest, rd); err != nil {
+		// EnsureDir sets the mode of an existing dir too, so a stale 0700 from an older
+		// deploy (the run dir isn't wiped) doesn't persist → "permission denied". It refuses
+		// a link on the way or at the bind source itself, and reports any other problem.
+		if err := safefs.EnsureDir(rd, rel, 0o755); err != nil {
 			return fmt.Errorf("bind source %q: %w", src, err)
 		}
 	}

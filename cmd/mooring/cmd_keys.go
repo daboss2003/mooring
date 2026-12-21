@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -37,15 +38,49 @@ func cmdGenKey(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	key := crypto.RandomBytes(32)
-	fmt.Printf("encryption_key: %q\n", base64.StdEncoding.EncodeToString(key))
+	fmt.Printf("encryption_key: %q\n", newEncryptionKey())
 	fmt.Fprintln(os.Stderr, "Paste this into /etc/mooring/config.yaml (root:mooring, mode 0640). Back it up offsite, separately from the DB.")
 	return nil
 }
 
+// newEncryptionKey is a new encryption_key value: 32 random bytes, base64 (gen-key, config init).
+func newEncryptionKey() string {
+	return base64.StdEncoding.EncodeToString(crypto.RandomBytes(32))
+}
+
+// minPasswordLen is the shortest password hash-password and config init accept.
+const minPasswordLen = 12
+
+// hashOwnerPassword is the argon2id auth.password_hash of pw with memMiB of memory cost
+// (hash-password, config init). The caller checks the length.
+func hashOwnerPassword(pw string, memMiB uint) (string, error) {
+	params := crypto.DefaultArgon2Params
+	params.Memory = uint32(memMiB) * 1024
+	return crypto.HashPassword([]byte(pw), params)
+}
+
+// defaultArgon2MemMiB is hash-password's default --memory-mib.
+const defaultArgon2MemMiB = 8
+
+// totpURL is the otpauth URL an authenticator app adds sec from.
+func totpURL(issuer, account, sec string) string {
+	return fmt.Sprintf("otpauth://totp/%s:%s?secret=%s&issuer=%s&algorithm=SHA1&digits=6&period=30",
+		url.PathEscape(issuer), url.PathEscape(account), sec, url.QueryEscape(issuer))
+}
+
+// printTOTPEnrollment shows otpauth for adding to an authenticator app: a terminal QR code to
+// scan, then the URL for manual entry (also the fallback when the QR can't be rendered).
+func printTOTPEnrollment(w io.Writer, otpauth string) {
+	fmt.Fprintln(w, "Scan this with your authenticator app:")
+	if err := printQR(w, otpauth); err != nil {
+		fmt.Fprintf(w, "(could not render the QR code: %v)\n", err)
+	}
+	fmt.Fprintf(w, "\nOr add it manually:\n%s\n", otpauth)
+}
+
 func cmdHashPassword(args []string) error {
 	fs := flag.NewFlagSet("hash-password", flag.ContinueOnError)
-	memMiB := fs.Uint("memory-mib", 8, "argon2id memory cost in MiB (raise on a larger host)")
+	memMiB := fs.Uint("memory-mib", defaultArgon2MemMiB, "argon2id memory cost in MiB (raise on a larger host)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -53,7 +88,7 @@ func cmdHashPassword(args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(pw) < 12 {
+	if len(pw) < minPasswordLen {
 		return errors.New("password must be at least 12 characters")
 	}
 	confirm, err := readSecretTTY("Confirm password: ")
@@ -63,9 +98,7 @@ func cmdHashPassword(args []string) error {
 	if pw != confirm {
 		return errors.New("passwords do not match")
 	}
-	params := crypto.DefaultArgon2Params
-	params.Memory = uint32(*memMiB) * 1024
-	hash, err := crypto.HashPassword([]byte(pw), params)
+	hash, err := hashOwnerPassword(pw, *memMiB)
 	if err != nil {
 		return err
 	}
@@ -85,16 +118,7 @@ func cmdGenTOTP(args []string) error {
 		return err
 	}
 	fmt.Printf("totp_secret: %q\n", sec)
-	otpauth := fmt.Sprintf("otpauth://totp/%s:%s?secret=%s&issuer=%s&algorithm=SHA1&digits=6&period=30",
-		url.PathEscape(*issuer), url.PathEscape(*account), sec, url.QueryEscape(*issuer))
-	// Scan-to-add: render the otpauth URL as a terminal QR so the operator just points
-	// their authenticator at it instead of hand-typing a URL. The URL + secret are still
-	// printed below as a fallback (manual entry, or a render failure on a dumb terminal).
-	fmt.Fprintln(os.Stderr, "Scan this with your authenticator app:")
-	if err := printQR(os.Stderr, otpauth); err != nil {
-		fmt.Fprintf(os.Stderr, "(could not render the QR code: %v)\n", err)
-	}
-	fmt.Fprintf(os.Stderr, "\nOr add it manually:\n%s\n", otpauth)
+	printTOTPEnrollment(os.Stderr, totpURL(*issuer, *account, sec))
 	return nil
 }
 

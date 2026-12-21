@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,10 +23,8 @@ import (
 	"github.com/daboss2003/mooring/internal/compose"
 	"github.com/daboss2003/mooring/internal/crypto"
 	"github.com/daboss2003/mooring/internal/definition"
-	"github.com/daboss2003/mooring/internal/dockerexec"
 	"github.com/daboss2003/mooring/internal/git"
 	"github.com/daboss2003/mooring/internal/gitstore"
-	"github.com/daboss2003/mooring/internal/monitor"
 )
 
 // M6 repo-path GitOps (plan §7.6). The read plane fetches the configured ref into
@@ -65,6 +64,10 @@ const (
 	maxWebhookNonceLen = 128
 )
 
+// deployLeaseEvery is how often a deploy renews the app's expected_down lease while it holds it (a variable so
+// tests can shrink it).
+var deployLeaseEvery = 5 * time.Minute
+
 // --- in-memory webhook replay (nonce) cache ---
 
 // nonceCache remembers recently-seen (token,nonce) pairs to make each signed
@@ -79,6 +82,15 @@ type nonceCache struct {
 
 func newNonceCache(ttl time.Duration) *nonceCache {
 	return &nonceCache{ttl: ttl, seen: make(map[string]time.Time), lastSweep: time.Now()}
+}
+
+// has reports whether key was recorded within the TTL, without recording it.
+func (n *nonceCache) has(key string) bool {
+	now := time.Now()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	t, ok := n.seen[key]
+	return ok && now.Sub(t) <= n.ttl
 }
 
 // seenOrAdd records key and reports whether it was already present within the TTL
@@ -107,12 +119,13 @@ func (n *nonceCache) seenOrAdd(key string) bool {
 
 // --- one-time webhook-token flash ---
 
-// tokenFlash hands the freshly-rotated webhook token to the operator's NEXT page
-// render WITHOUT ever putting the secret in a URL/redirect (which would persist
-// in browser history and any full-URL access log). The redirect carries only an
-// opaque, single-use, short-lived handle; the token lives server-side until the
-// matching GET consumes it once. Bound to (handle, project) — a different page
-// cannot pull it (review: token in redirect query param).
+// tokenFlash hands the freshly-rotated webhook URL token and signing secret to the
+// operator's NEXT page render WITHOUT ever putting either in a URL/redirect (which
+// would persist in browser history and any full-URL access log). The redirect
+// carries only an opaque, single-use, short-lived handle; the values live
+// server-side until the matching GET consumes them once. Bound to (handle, project,
+// session) — a different page, or another signed-in user holding the handle,
+// cannot pull them (review: token in redirect query param).
 type tokenFlash struct {
 	mu  sync.Mutex
 	ttl time.Duration
@@ -121,7 +134,9 @@ type tokenFlash struct {
 
 type flashEntry struct {
 	token   string
+	secret  string
 	project string
+	owner   string // flashOwner of the session that rotated
 	exp     time.Time
 }
 
@@ -129,8 +144,8 @@ func newTokenFlash(ttl time.Duration) *tokenFlash {
 	return &tokenFlash{ttl: ttl, m: make(map[string]flashEntry)}
 }
 
-// put stores token for project and returns a fresh opaque handle.
-func (f *tokenFlash) put(project, token string) string {
+// put stores token and secret for (project, owner) and returns a fresh opaque handle.
+func (f *tokenFlash) put(project, owner, token, secret string) string {
 	handle := crypto.RandomToken(18)
 	now := time.Now()
 	f.mu.Lock()
@@ -143,23 +158,41 @@ func (f *tokenFlash) put(project, token string) string {
 	if len(f.m) > 1024 { // flood backstop
 		f.m = make(map[string]flashEntry)
 	}
-	f.m[handle] = flashEntry{token: token, project: project, exp: now.Add(f.ttl)}
+	f.m[handle] = flashEntry{token: token, secret: secret, project: project, owner: owner, exp: now.Add(f.ttl)}
 	return handle
 }
 
-// take consumes the token for (handle, project) exactly once.
-func (f *tokenFlash) take(handle, project string) (string, bool) {
+// take consumes the values for (handle, project, owner) exactly once.
+func (f *tokenFlash) take(handle, project, owner string) (token, secret string, ok bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	e, ok := f.m[handle]
-	if !ok {
-		return "", false
+	e, found := f.m[handle]
+	if !found {
+		return "", "", false
 	}
-	delete(f.m, handle) // single-use regardless of match/expiry
+	// Intentional: the handle is consumed even when the project, session or expiry check fails —
+	// a wrong presenter must not leave the secret waiting for a second attempt.
+	delete(f.m, handle)
 	if time.Now().After(e.exp) || e.project != project {
-		return "", false
+		return "", "", false
 	}
-	return e.token, true
+	// An empty binding never matches: a request without a session cookie gets nothing.
+	if owner == "" || !crypto.ConstantTimeEqualString(e.owner, owner) {
+		return "", "", false
+	}
+	return e.token, e.secret, true
+}
+
+// flashOwner identifies the session a webhook flash belongs to: a hash of the session cookie, so
+// the raw session id is not kept in a second place. "" without the cookie. Both callers sit
+// behind requireAuth/requirePerm, which have already validated that cookie.
+func (s *Server) flashOwner(r *http.Request) string {
+	c, err := r.Cookie(s.cookieName())
+	if err != nil || c.Value == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("webhook-flash\x00" + c.Value))
+	return hex.EncodeToString(sum[:])
 }
 
 // --- repo layout (Mooring-owned) ---
@@ -202,6 +235,9 @@ type gitView struct {
 	CredKind            string
 	HasWebhook          bool
 	WebhookToken        string // shown ONCE, right after a rotate
+	WebhookSecret       string // the signing secret; shown ONCE with the token, to the session that rotated
+	WebhookBase         string // https://host the webhook URLs are shown under (Automation page)
+	WebhookNoHost       bool   // the dashboard has no hostname, so WebhookBase is a placeholder
 	DeployedCommit      string
 	StagedCommit        string
 	UpdateState         string
@@ -285,8 +321,8 @@ func (s *Server) gitViewFor(ctx context.Context, project string) *gitView {
 }
 
 // gitPageView builds the FULL git page view model — the base summary (gitViewFor) plus the fields
-// only the git sub-pages need: deploy history, preview-envs state, the reinstall-key eligibility, and
-// the one-time webhook-token flash. A project with no git config comes back Configured=false so the
+// only the git sub-pages need: deploy history, preview-envs state and the reinstall-key eligibility.
+// The one-time webhook flash is consumed by the Automation page alone (handleGitAutomation). A project with no git config comes back Configured=false so the
 // Overview can show the connect form.
 func (s *Server) gitPageView(r *http.Request, project string) *gitView {
 	gv := s.gitViewFor(r.Context(), project)
@@ -305,13 +341,6 @@ func (s *Server) gitPageView(r *http.Request, project string) *gitView {
 			if _, _, gok := parseGitHubRepo(cfg.RepoURL); gok {
 				gv.CanReinstallKey = true
 			}
-		}
-	}
-	// Consume the one-time rotated-token flash (opaque handle in the URL; the secret only ever lived
-	// server-side). Shown on the Automation sub-page after a rotate.
-	if h := r.URL.Query().Get("wh"); h != "" {
-		if t, ok := s.webhookFlash.take(h, project); ok {
-			gv.WebhookToken = t
 		}
 	}
 	return gv
@@ -407,6 +436,17 @@ func (s *Server) handleGitAutomation(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/apps/"+url.PathEscape(project)+"/git", http.StatusSeeOther)
 		return
 	}
+	// Consume the one-time flash (opaque handle in the URL; the values only ever lived
+	// server-side). The take runs for any presenter, so a handle is spent whoever shows it; the
+	// values are rendered only to the session that rotated, and only while its role may rotate.
+	if h := r.URL.Query().Get("wh"); h != "" {
+		token, secret, ok := s.webhookFlash.take(h, project, s.flashOwner(r))
+		if ok && s.canAdmin(sessionUser(r)) {
+			gv.WebhookToken, gv.WebhookSecret = token, secret
+		}
+	}
+	base, hasHost := s.webhookBaseURL()
+	gv.WebhookBase, gv.WebhookNoHost = base, !hasHost
 	s.renderGitPage(w, r, "git_automation.html", "Automation", gv, "automation")
 }
 
@@ -481,6 +521,19 @@ func (s *Server) handleGitSave(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/apps/"+project+"/git/connection", http.StatusSeeOther)
 }
 
+// webhookBaseURL is the https://host the webhook URLs are shown under, and whether the dashboard
+// has a hostname at all. Without one it is a placeholder for the operator to fill in.
+//
+// Intentional: the host comes from the configuration only, never from the request. A dashboard
+// reached through the SSH tunnel is asked for as http://127.0.0.1:9000, which no CI system or
+// GitHub can reach, and a Host header is the client's to choose.
+func (s *Server) webhookBaseURL() (base string, ok bool) {
+	if h := s.cfg.AdminHostnameResolved(); h != "" {
+		return "https://" + h, true
+	}
+	return "https://<dashboard hostname>", false
+}
+
 func (s *Server) handleGitWebhookRotate(w http.ResponseWriter, r *http.Request) {
 	if s.gitStore == nil {
 		http.Error(w, "gitops unavailable", http.StatusServiceUnavailable)
@@ -492,15 +545,16 @@ func (s *Server) handleGitWebhookRotate(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	token, err := s.gitStore.RotateWebhook(r.Context(), project)
+	token, secret, err := s.gitStore.RotateWebhook(r.Context(), project)
 	if err != nil {
 		http.Error(w, "could not rotate webhook", http.StatusInternalServerError)
 		return
 	}
 	_ = s.audit.Log(r.Context(), audit.Event{Actor: sessionUser(r), IP: ClientIP(r.Context()).String(), Action: "git_webhook_rotate", Target: project, Outcome: audit.OK, Level: audit.Security})
-	// Hand the token to the next render via a one-time server-side flash; the
-	// redirect carries only an opaque single-use handle (never the secret itself).
-	handle := s.webhookFlash.put(project, token)
+	// Hand the token and the signing secret to the next render via a one-time server-side
+	// flash bound to this session; the redirect carries only an opaque single-use handle
+	// (never either value).
+	handle := s.webhookFlash.put(project, s.flashOwner(r), token, secret)
 	http.Redirect(w, r, "/apps/"+project+"/git/automation?wh="+handle, http.StatusSeeOther)
 }
 
@@ -640,6 +694,37 @@ func (s *Server) handleGitDeploy(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// errDeployPanic is what a deploy that panicked returns: the panic itself is in the Mooring log.
+var errDeployPanic = errors.New("internal error: the deploy stopped (see the Mooring log); nothing further was changed")
+
+// recoverDeploy is deferred by a goroutine that runs a fetch or a deploy. It turns a panic into a
+// logged failure (and a line on the deploy output when there is one), so the goroutine's other
+// deferred calls release the deploy gate and the process keeps running.
+func (s *Server) recoverDeploy(where, project string, emit func(string)) {
+	rec := recover()
+	if rec == nil {
+		return
+	}
+	s.logDeployPanic(where, project, rec)
+	if emit != nil {
+		emit("deploy failed: " + errDeployPanic.Error())
+	}
+}
+
+// logDeployPanic logs a recovered deploy panic.
+// Intentional: the panic's type (or the runtime's own message) and the stack, never the panic
+// value: a value built from deploy input can hold an env value.
+func (s *Server) logDeployPanic(where, project string, rec any) {
+	if s.log == nil {
+		return
+	}
+	class := fmt.Sprintf("%T", rec)
+	if re, ok := rec.(runtime.Error); ok {
+		class = re.Error()
+	}
+	s.log.Error("deploy panic recovered", "where", where, "project", project, "panic", class, "stack", string(debug.Stack()))
+}
+
 // streamKeepalive is how long a deploy stream may stay silent before streamDeploy writes a progress line,
 // so a proxy or browser doesn't drop the response during a long quiet phase (an image export, a wait).
 var streamKeepalive = 20 * time.Second
@@ -667,6 +752,8 @@ func (s *Server) streamDeploy(w http.ResponseWriter, opening string, run func(bg
 			default: // client gone / slow — drop rather than block the deploy
 			}
 		}
+		// Registered last so it runs first: the failure line is written before lines is closed.
+		defer s.recoverDeploy("deploy stream", "", emit)
 		if opening != "" {
 			emit(opening)
 		}
@@ -813,9 +900,61 @@ func (s *Server) handleVersionDelete(w http.ResponseWriter, r *http.Request) {
 //
 // It returns the services a paced rollout couldn't bring up cleanly; the deploy went ahead
 // regardless ("deployed with problems"). A non-nil error means the deploy failed.
-func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, source, actor string, rollback, atOnce bool, onLine func(string)) ([]rolloutProblem, error) {
+func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, source, actor string, rollback, atOnce bool, onLine func(string)) (retProblems []rolloutProblem, retErr error) {
 	bg := context.Background() // FSM/DB writes persist even if the client disconnects
 	defer s.beginForeground()()
+	// Whatever the outcome, the record of what keeps the app from running or deploying follows the deploy (a
+	// failed deploy leaves the previous definition deployed). Registered before the recover below, so it runs
+	// after it: skipped when the deploy panicked (the panic may have left the single DB connection busy, and the
+	// gate must be released), and a panic of its own is logged without turning the deploy into a failure.
+	defer func() {
+		if retErr == errDeployPanic {
+			return
+		}
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.logDeployPanic("app rules record", cfg.Project, rec)
+			}
+		}()
+		nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		s.noteAppRules(nctx, cfg.Project)
+	}()
+	// What the mount stop step (below) stops or finds dormant, and its end. Created and deferred before any of the
+	// work, and before the recover below so it runs after it: a panic anywhere, in the stop step too, still ends
+	// the deploy's holds and gives up the stop's lease, and counts as a failure for the lines about them. Running
+	// after that recover, it has its own: a panic in it is logged, and the deploy's outcome stays as it was.
+	mounts := &mountStops{slug: cfg.Project}
+	defer func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.logDeployPanic("mount stops", cfg.Project, rec)
+			}
+		}()
+		s.finishMountStops(mounts, retErr != nil, onLine)
+	}()
+	// A deploy runs on repository content. A panic anywhere in it ends as a failed deploy, the way
+	// an error return does (blocked state, the deploy record closed, the caller's own failure
+	// handling and audit), instead of ending the process. The deferred cleanups below (env file,
+	// expected-down lease, putting back the compose file) have run by the time this does.
+	var depID int64
+	defer func() {
+		rec := recover()
+		if rec == nil {
+			return
+		}
+		s.logDeployPanic("deploy", cfg.Project, rec)
+		// Bounded: if the panic left the single DB connection busy, give up instead of waiting on it.
+		wctx, cancel := context.WithTimeout(bg, 5*time.Second)
+		defer cancel()
+		if s.gitStore != nil {
+			s.gitStore.SetState(wctx, cfg.Project, "update_blocked")
+		}
+		if depID != 0 && s.db != nil {
+			_, _ = s.db.ExecContext(wctx, `UPDATE deploys SET finished_at=?, exit_code=-1, outcome='error' WHERE id=? AND finished_at=0`, time.Now().Unix(), depID)
+		}
+		retProblems, retErr = nil, errDeployPanic
+	}()
 	slug := cfg.Project
 	rd := filepath.Clean(s.appRunDir(slug))
 	if !filepath.IsAbs(rd) || rd == "/" || isSensitiveDir(rd) {
@@ -823,6 +962,11 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	}
 	if !isFullSha40(sha) {
 		return nil, errors.New("a full commit sha is required")
+	}
+	// The compose project every docker call of this deploy runs: the run dir and the app's compose file.
+	target, terr := s.composeTarget(slug)
+	if terr != nil {
+		return nil, terr
 	}
 
 	repo, err := git.Open(s.gitObjectDir(slug))
@@ -920,17 +1064,27 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		return nil, fmt.Errorf("secrets: %w", err)
 	}
 	env := s.repoComposeEnv(ctx, repo, sha, cfg)
-	res := compose.ValidateBytes(composeBytes, env, rd, compose.Options{ProtectedPaths: s.protectedHostPaths()})
-	if !res.OK() {
-		if s.cfg.ComposeValidation.Mode != "review" {
-			res.SortViolations()
-			onLine("generated compose rejected by the §5.6 validator:")
-			for _, v := range res.Violations {
-				onLine("  - " + v.String())
-			}
-			s.gitStore.SetState(bg, slug, "update_blocked")
-			return nil, fmt.Errorf("compose validation failed (%d finding(s))", len(res.Violations))
+	// An env renderEnvFile would refuse fails here, before the stop step, the checkout and the cert waits:
+	// .env values too large once filled in, as Mooring reads the file or as docker compose does, or too costly
+	// for compose to fill in, alone or in this compose file. renderEnvFile checks again on the run dir's files.
+	if err := s.envFileRefusal(cfg.Project, env, deployDotEnv(ctx, repo, sha, rd), composeBytes); err != nil {
+		s.gitStore.SetState(bg, slug, "update_blocked")
+		return nil, err
+	}
+	res := compose.ValidateBytes(composeBytes, env, rd, s.composeOptions())
+	if review := s.cfg.ComposeValidation.Mode == "review"; res.Refused(review) {
+		res.SortViolations()
+		refusing := res.Refusing(review)
+		onLine("generated compose rejected by the compose validator:")
+		for _, v := range refusing {
+			onLine("  - " + v.String())
 		}
+		if review {
+			onLine("compose_validation.mode: review doesn't waive these: they limit the work of filling in variables")
+		}
+		s.gitStore.SetState(bg, slug, "update_blocked")
+		return nil, fmt.Errorf("compose validation failed (%d finding(s))", len(refusing))
+	} else if !res.OK() {
 		onLine(fmt.Sprintf("WARNING (review mode): %d validator finding(s); proceeding.", len(res.Violations)))
 	}
 
@@ -941,6 +1095,13 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	if err := s.preDeployPlaneCheck(ctx, onLine); err != nil {
 		s.gitStore.SetState(bg, slug, "update_blocked")
 		return nil, err
+	}
+	// Before anything is written into the run dir, stop the running containers that could swap part of a bind
+	// source of the new release for a symlink, or whose bind sources the new release could swap (mountguard.go).
+	// This deploy replaces them; if it ends before it starts the new release, they are started again.
+	if merr := s.stopMountConflicts(ctx, mounts, composeBytes, onLine); merr != nil {
+		s.gitStore.SetState(bg, slug, "update_blocked")
+		return nil, merr
 	}
 
 	// (3) archive-extract the pinned tree (Mooring-owned run dir).
@@ -956,10 +1117,12 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	// ONLY git-tracked paths, so it never disturbs Mooring-owned files (.mooring/),
 	// relative-bind data dirs, or named volumes — none are git-tracked (data-safe).
 	if prev := repo.RefSha(ctx, git.DeployedRef); prev != "" && prev != sha {
-		if n, derr := s.pruneDeletedTrackedFiles(ctx, repo, prev, sha, rd); derr != nil {
-			onLine("warning: could not reconcile deleted files: " + derr.Error())
-		} else if n > 0 {
+		n, derr := s.pruneDeletedTrackedFiles(ctx, repo, prev, sha, rd)
+		if n > 0 {
 			onLine(fmt.Sprintf("removed %d file(s) deleted since the last deploy", n))
+		}
+		if derr != nil {
+			onLine("warning: a file deleted since the last deploy was not removed: " + derr.Error())
 		}
 	}
 	onLine("extracting " + shortSha(sha) + " → run dir")
@@ -968,24 +1131,41 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		return nil, fmt.Errorf("checkout: %w", err)
 	}
 
-	// (4) Mooring owns the compose: write the GENERATED compose into the run dir
-	// (overwriting whatever the repo shipped), then render the Dockerfile(s) for build
-	// services. Then materialize config files + the 0600 env-file.
-	composeAbs := filepath.Join(rd, "docker-compose.yml")
-	// Symlink-safe write (temp + rename replaces a symlinked dest rather than
-	// following it; ancestors checked) — never follow a planted symlink out of rd.
-	if err := atomicWrite(composeAbs, composeBytes, 0o644, rd); err != nil {
+	// (4) Mooring owns the compose: write the GENERATED, validated bytes to the app's compose file, which
+	// lives under data_dir where no container can reach it — so the file the validator judged is the file
+	// every compose call reads, however long the build and cert waits below take. Then render the
+	// Dockerfile(s) for build services, and materialize config files + the 0600 env-file.
+	// The file it replaces (or the fact that there was none) is kept for a failure to put back.
+	// The app's expected_down lease is held from here until the deploy ends, whatever was stopped above: once the
+	// new file is in place, self-heal's recreate and restore and the autoscaler's scale-up (they re-read the lease
+	// inside the docker slot) would run a release this deploy hasn't started, and a failed deploy would then put
+	// the old file back under containers of the new one. The Dockerfiles, cert waits, build and release job can
+	// outlast one lease, so it is renewed meanwhile. Every return releases it (deferred); a put-back of the old
+	// file (deferred later) runs before that.
+	defer s.leaseExpectedDown(ctx, slug)()
+	defer s.renewLeaseEvery(slug, deployLeaseEvery)()
+	prevCompose, werr := s.replaceComposeFile(ctx, slug, composeBytes)
+	if werr != nil {
 		s.gitStore.SetState(bg, slug, "update_blocked")
-		return nil, fmt.Errorf("write generated compose: %w", err)
+		return nil, fmt.Errorf("write generated compose: %w", werr)
 	}
-	// Until a service of the new version is started, a failure puts back the deployed release's compose: the
-	// new one names this deploy's commit (MOORING_COMMIT) and config, which restarts and scale-ups would
-	// otherwise apply to the old images. A deploy with a release job does this on each of its failure paths.
+	// A compose file an earlier version wrote into the run dir is never read again.
+	switch out := s.retireLegacyCompose(slug); {
+	case out == "removed":
+		onLine("removed the old docker-compose.yml from the app directory (Mooring keeps the compose file outside it)")
+	case out != "none":
+		onLine("warning: the old docker-compose.yml in the app directory was " + out + "; nothing reads it")
+	}
+	// Until a service of the new version is started, a failure puts back the compose file this deploy replaced
+	// (removes this deploy's when there was none): the new one names this deploy's commit (MOORING_COMMIT) and
+	// config, which restarts and scale-ups would otherwise apply to the old images, and for an app that had no
+	// compose file it is a release that never ran. A deploy with a release job does this on each of its
+	// failure paths (restoreRelease).
 	var rel *releaseRun
 	startedNew := false
 	defer func() {
 		if !startedNew && rel == nil {
-			s.putBackDeployedCompose(slug, rd, env, onLine)
+			s.putBackCompose(ctx, prevCompose, "", onLine)
 		}
 	}()
 	nonrootSvcs, dfErr := s.writeGeneratedDockerfiles(ctx, repo, sha, rd, def, onLine)
@@ -1023,7 +1203,11 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		s.gitStore.SetState(bg, slug, "update_blocked")
 		return nil, err
 	}
-	app := &monitor.App{Project: slug, WorkingDir: rd, ConfigFiles: []string{composeAbs}}
+	app, aerr := s.composeApp(slug, nil)
+	if aerr != nil {
+		s.gitStore.SetState(bg, slug, "update_blocked")
+		return nil, aerr
+	}
 	if err := s.materializeConfigFiles(app, env); err != nil {
 		s.gitStore.SetState(bg, slug, "update_blocked")
 		return nil, fmt.Errorf("config-file materialization: %w", err)
@@ -1046,16 +1230,19 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	// Scheduled-only services are never force-recreated: naming one in `up … -- <svc>` would start it.
 	changed := withoutScheduled(def, changedServices(prevDigests, newDigests))
 
-	depID := s.recordRepoDeployStart(bg, slug, source, actor, "git_deploy")
-	// Suppress the self-healing supervisor for this app from here to the end of the deploy (plan §8.5):
-	// the build can starve the running app of CPU and the up recreates it — neither may read as a crash loop.
-	defer s.leaseExpectedDown(ctx, slug)()
+	depID = s.recordRepoDeployStart(bg, slug, source, actor, "git_deploy")
+	// The self-healing supervisor stays off this app until the deploy ends (plan §8.5; the lease taken before the
+	// compose file was written): the build can starve the running app of CPU and the up recreates it — neither
+	// may read as a crash loop. The build gets a full lease.
+	s.renewExpectedDown(bg, slug)
 	declared := declaredServiceSet(def)
-	upJob := dockerexec.Job{Project: slug, Dir: rd, ConfigFiles: app.ConfigFiles, EnvFile: envFile}
+	upJob := target
+	upJob.EnvFile = envFile
 	paced := !atOnce && s.startGate != nil && s.cfg.Server.StartGateSettings().Enabled
 	// spec.release: a failed build or job puts back the previous release's compose and images (release.go).
 	if release := s.releaseToRun(cfg.PreviewOf, def, onLine); release != nil {
-		rel = &releaseRun{slug: slug, dir: rd, def: def, rel: release, base: upJob, env: env, paced: paced, prev: &releasePrev{}}
+		rel = &releaseRun{slug: slug, dir: rd, def: def, rel: release, base: upJob, env: env, paced: paced, prev: &releasePrev{},
+			mountStopped: mounts.names(), compose: prevCompose}
 		// Keep each built ref's current image alive across the build, for a failed build or job to go back to.
 		rel.prev.images = s.backupBuildImages(ctx, slug, def, onLine)
 		defer s.dropBuildImageBackups(slug, rel.prev, onLine)
@@ -1081,7 +1268,8 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		}
 		for _, g := range groups {
 			onLine("$ docker compose build " + strings.Join(g, " "))
-			bjob := dockerexec.Job{Project: slug, Dir: rd, ConfigFiles: app.ConfigFiles, EnvFile: envFile, Action: buildAction(g)}
+			bjob := upJob
+			bjob.Action = buildAction(g)
 			if berr := s.runner.Run(bctx, bjob, onLine); berr != nil {
 				bcancel()
 				if rel != nil {
@@ -1123,6 +1311,9 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	if rel != nil {
 		rel.vols = reconciledVols
 		rr, rerr := s.runRelease(ctx, *rel, onLine)
+		// The job's dependencies it started run the new version even if the deploy ends here (finishMountStops
+		// judges what it stopped against them, and says so).
+		mounts.releaseDepsStarted(rr.started)
 		if rerr != nil {
 			return nil, failed(rerr)
 		}
@@ -1142,22 +1333,38 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		return nil, failed(err)
 	}
 	startedNew = true // from here on containers of the new version may run
+	// The new release's own services start here (paced rollout, or the up and the changed-services recreate):
+	// from now on compose owns what the mount step stopped. A release job that failed above, its dependencies
+	// started or not, left them to finishMountStops, which starts them again.
+	mounts.newReleaseStarting()
 	if paced {
 		// Remove the containers of services no longer in the definition first, as the whole-project
 		// `up --remove-orphans` did: a renamed service may need the host port its old name still holds.
 		s.removeOrphanContainers(ctx, slug, declared, onLine)
 		// (5b) Start the new version one service at a time, dependencies first (deploy_rollout.go). Build
 		// services were built in (5a), so no `up` builds.
-		out, rerr := s.runDeployRollout(ctx, deployRollout{slug: slug, def: def, base: upJob, changed: changed}, onLine)
-		if out.allFailed() {
+		rctx, stepsRun := countUpCalls(ctx)
+		out, rerr := s.runDeployRollout(rctx, deployRollout{slug: slug, def: def, base: upJob, changed: changed}, onLine)
+		// Cut off (rerr: the deadline) with every step that ran failed — none ran, say — started nothing either.
+		// Every rollout step's `up` goes through runUpWithConflictReap, which counts it.
+		noneStarted := rerr != nil && stepsRun() == len(out.failedToStart(out.steps))
+		if out.allFailed() || noneStarted {
 			// Nothing started, so the OLD containers are still running: undo as for a failed whole-project up
-			// (a volume a dependency the job started uses keeps the new owner).
+			// (a volume a dependency the job started uses keeps the new owner), and the containers the mount step
+			// stopped are started again (finishMountStops), as before the boundary.
+			mounts.newReleaseNotStarted()
 			s.rollbackVolumeOwnership(bg, volumesNotUsedBy(def, slug, reconciledVols, relStarted), onLine)
 			if rel == nil {
-				s.putBackDeployedCompose(slug, rd, env, onLine)
+				s.putBackCompose(ctx, prevCompose, "", onLine)
 			}
 			s.streamOOMHint(ctx, slug, declared, onLine)
-			return nil, failed(fmt.Errorf("docker compose up failed: %s", deployProblemsText(out.problems)))
+			if out.allFailed() {
+				return nil, failed(fmt.Errorf("docker compose up failed: %s", deployProblemsText(out.problems)))
+			}
+			if len(out.problems) > 0 {
+				return nil, failed(fmt.Errorf("the deploy stopped before any service was started (%s): %w", deployProblemsText(out.problems), rerr))
+			}
+			return nil, failed(fmt.Errorf("the deploy stopped before any service was started: %w", rerr))
 		}
 		problems = withReleaseProblems(relProblems, out.problems, out.steps)
 		if len(problems) > 0 {
@@ -1191,6 +1398,17 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		// The deploy never waits on the start gate (it may be the fix for the unhealthy service), but the
 		// autoscaler and self-heal wait for what it started to settle before starting more.
 		s.recordStart(slug, "", upStart, false)
+		if refusal := (*StartRefusal)(nil); errors.As(runErr, &refusal) {
+			// The start guard refused the first `up` before compose ran: nothing of the new release was created or
+			// started (a refused retry after a name-conflict reap carries no *StartRefusal: the first up ran).
+			// Undo as for a paced rollout where nothing started: the containers the mount step stopped
+			// are started again (through the guard), and the compose file this deploy replaced is put back
+			// (unless a release job ran: then the new one stays, as for a failed rollout).
+			mounts.newReleaseNotStarted()
+			if rel == nil {
+				s.putBackCompose(ctx, prevCompose, "", onLine)
+			}
+		}
 		if runErr != nil {
 			// The `up` failed, so the OLD containers are still running. Roll any volume ownership we
 			// changed back to its prior UID, or that still-running old container (a different UID) would
@@ -1269,7 +1487,8 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	// containers of its service, and the docker CLI (the write plane) lists those containers too.
 	psIDs := func(c context.Context, svc string) ([]string, error) {
 		var ids []string
-		pjob := dockerexec.Job{Project: slug, Dir: rd, ConfigFiles: app.ConfigFiles, EnvFile: envFile, Action: []string{"ps", "-q"}, Service: svc}
+		pjob := upJob
+		pjob.Action, pjob.Service = []string{"ps", "-q"}, svc
 		err := s.runner.Run(c, pjob, func(l string) {
 			if l = strings.TrimSpace(l); hexIDRe.MatchString(l) {
 				ids = append(ids, l)
@@ -1314,62 +1533,33 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 
 // pruneDeletedTrackedFiles removes from the run dir the git-tracked files present in
 // oldSha but absent from newSha — so a file deleted in a commit actually propagates (git
-// archive|tar only adds/overwrites, never deletes). It removes ONLY regular files, each
-// confined under rd, so it can never delete a bind-mounted data directory, a Mooring-owned
-// file under .mooring/, or anything outside the run dir (none of those are git-tracked).
-// Returns the number of files removed.
+// archive|tar only adds/overwrites, never deletes). It removes ONLY regular files reached
+// without passing a link (git.RemoveDeleted), so it never deletes a bind-mounted data
+// directory, a Mooring-owned file (mooringOwnedPath), or anything a container redirected
+// with a link. Returns the number of files removed and the first refusal.
 func (s *Server) pruneDeletedTrackedFiles(ctx context.Context, repo *git.Repo, oldSha, newSha, rd string) (int, error) {
-	oldFiles, err := repo.LsFiles(ctx, oldSha)
-	if err != nil {
-		return 0, err
-	}
-	newFiles, err := repo.LsFiles(ctx, newSha)
-	if err != nil {
-		return 0, err
-	}
-	return removeDeletedTrackedFiles(oldFiles, newFiles, rd), nil
+	return repo.PruneDeleted(ctx, oldSha, newSha, rd, mooringOwnedPath)
 }
 
-// mooringOwnedPath reports whether a repo-relative path is one Mooring writes itself in the run dir: the
-// generated docker-compose.yml and everything under .mooring/. The checkout never writes these and the
-// deleted-file prune never removes them, so a repo's own docker-compose.yml can't become the file that
-// scheduled tasks, self-healing and certificate renewals run, not even when the checkout fails halfway.
+// mooringOwnedPath reports whether a repo-relative path is one Mooring keeps for itself in the run dir:
+// everything under .mooring/; .dockerignore at the top, which Mooring writes at each deploy from the
+// deployed commit's own .dockerignore (read from git) with its own lines last; and docker-compose.yml at the
+// top, where earlier versions wrote the generated compose (it now lives under data_dir; a leftover is
+// removed, never read). Each name owns everything under it too: a commit with a .dockerignore DIRECTORY would
+// otherwise put one in the run dir, which the prune empties but never removes, and Mooring's own root
+// .dockerignore could never be written again (every later deploy of a build app would fail). The checkout
+// never writes these and the deleted-file prune never removes them, so a repo's own files never land where
+// Mooring's are (a failed checkout can't leave the repo's raw .dockerignore for a build), and nothing of the
+// repo can pass for Mooring's own files. Setup captures refuse the same paths (setup.go checks this function;
+// sandbox.reservedCapture refuses the same names and everything under them when the setup is submitted).
 func mooringOwnedPath(rel string) bool {
 	rel = strings.TrimPrefix(path.Clean("/"+rel), "/")
-	return rel == "docker-compose.yml" || rel == ".mooring" || strings.HasPrefix(rel, ".mooring/")
-}
-
-// removeDeletedTrackedFiles deletes from rd each path in oldFiles that is absent from
-// newFiles — but ONLY regular files confined under rd. Directories (a bind-mounted data
-// dir), symlinks, non-git-tracked paths (.mooring/, named volumes), and anything that
-// resolves outside rd are never removed. Split out from the git lookup so it's unit
-// testable. Returns the count removed.
-func removeDeletedTrackedFiles(oldFiles, newFiles []string, rd string) int {
-	keep := make(map[string]bool, len(newFiles))
-	for _, f := range newFiles {
-		keep[f] = true
-	}
-	removed := 0
-	for _, f := range oldFiles {
-		if keep[f] || mooringOwnedPath(f) {
-			continue
-		}
-		p := filepath.Join(rd, filepath.FromSlash(f))
-		if !confinedUnder(p, rd) {
-			continue // never delete outside the run dir
-		}
-		fi, statErr := os.Lstat(p)
-		if statErr != nil {
-			continue // already gone
-		}
-		if !fi.Mode().IsRegular() {
-			continue // only plain files — never a directory (bind data) or a symlink
-		}
-		if os.Remove(p) == nil {
-			removed++
+	for _, own := range []string{".mooring", ".dockerignore", "docker-compose.yml"} {
+		if rel == own || strings.HasPrefix(rel, own+"/") {
+			return true
 		}
 	}
-	return removed
+	return false
 }
 
 // repoComposeEnv builds the env used for BOTH §5.6 validation and the deploy
@@ -1408,33 +1598,49 @@ const (
 // triggers a read-plane fetch and, only when auto_deploy is on AND the fetch
 // produced a clean fast-forward update, the same gated promote a human would run.
 func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
-	token := r.PathValue("token")
-	if s.gitStore == nil || token == "" {
-		notFound(w) // never reveal whether the feature/token exists
-		return
-	}
-	// Per-token rate limit (in addition to the general per-IP limiter).
-	if !s.webhookRL.allow("wh:" + token) {
-		http.Error(w, "rate limited", http.StatusTooManyRequests)
-		return
-	}
-	project, hmacSecret, ok := s.gitStore.WebhookLookup(token)
+	// The order is: token form → lookup → signature → replay → per-token budget (webhookApp says
+	// why the lookup is before the budget).
+	// Intentional: the signature is verified BEFORE the per-token budget is charged. Were the
+	// budget first, anyone who knows only the URL could spend it with unsigned calls and the real
+	// sender would get 429. An unsigned call costs one HMAC and is bounded by the caller's
+	// per-address budget (rateLimitMiddleware).
+	project, hmacSecret, ok := s.webhookApp(w, r)
 	if !ok {
-		s.auditWebhook(r, "", audit.Deny, "unknown token")
-		notFound(w)
 		return
 	}
 	ts := r.Header.Get("X-Mooring-Timestamp")
 	nonce := r.Header.Get("X-Mooring-Nonce")
 	sig := r.Header.Get("X-Mooring-Signature")
 	if !verifyWebhookSig(hmacSecret, ts, nonce, sig) {
-		s.auditWebhook(r, project, audit.Deny, "bad signature or stale timestamp")
+		s.auditWebhookDeny(r, project, "bad signature or stale timestamp")
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	// The used-nonce cache is in memory, so it is empty after a start: a call signed before this
+	// process started could be a replay of one the previous process already accepted. It is
+	// refused as stale (same answer as a timestamp outside the window); the sender signs a new
+	// call. Calls signed since the start are covered by the nonce cache as before.
+	if webhookSignedBefore(ts, processStart) {
+		s.auditWebhookDeny(r, project, "stale timestamp: signed before this Mooring process started")
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	// Replay: each (token,nonce) is single-use within the window.
-	if s.webhookSeen.seenOrAdd(token + ":" + nonce) {
-		s.auditWebhook(r, project, audit.Deny, "replayed nonce")
+	// Intentional: a replay is refused before the budget is charged (a captured call must not
+	// spend the sender's budget), and the nonce is recorded only after it (so a call refused by
+	// the budget adds nothing to the replay cache, which therefore grows by at most the budget).
+	// The second check catches two concurrent calls with one nonce.
+	nonceKey := r.PathValue("token") + ":" + nonce
+	if s.webhookSeen.has(nonceKey) {
+		s.auditWebhookDeny(r, project, "replayed nonce")
+		http.Error(w, "replay rejected", http.StatusConflict)
+		return
+	}
+	if !s.webhookBudget(w, r, "wh:") {
+		return
+	}
+	if s.webhookSeen.seenOrAdd(nonceKey) {
+		s.auditWebhookDeny(r, project, "replayed nonce")
 		http.Error(w, "replay rejected", http.StatusConflict)
 		return
 	}
@@ -1462,6 +1668,7 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	s.auditWebhook(r, project, audit.OK, "accepted")
 	go func() {
 		defer s.gitDeploy.Release()
+		defer s.recoverDeploy("webhook deploy", project, nil) // a webhook deploy runs on untrusted repo content
 		ctx, cancel := context.WithTimeout(context.Background(), s.repoDeployTimeout())
 		defer cancel()
 		s.fetchAndMaybeDeploy(ctx, project, "webhook")
@@ -1511,6 +1718,16 @@ func (s *Server) fetchAndMaybeDeploy(ctx context.Context, project, actor string)
 	}
 }
 
+// processStart is when this process started; see its use in handleWebhook.
+var processStart = time.Now()
+
+// webhookSignedBefore reports whether the (already verified) timestamp of a signed call is
+// earlier than start, to the second. A call signed in the second of the start is accepted.
+func webhookSignedBefore(tsStr string, start time.Time) bool {
+	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	return err != nil || ts < start.Unix()
+}
+
 // verifyWebhookSig verifies HMAC-SHA256(secret, "<ts>.<nonce>") in constant time
 // and that ts is within the replay window. The signed message is JUST the
 // timestamp + nonce — the body is never part of the signature, reinforcing that
@@ -1536,6 +1753,72 @@ func verifyWebhookSig(secret []byte, tsStr, nonce, sigHex string) bool {
 		return false
 	}
 	return hmac.Equal(got, expected)
+}
+
+// webhookApp resolves the {token} of a webhook request to its app and signing secret. When it
+// returns ok=false it has written the answer.
+//
+// The order matters, because the caller is anyone on the internet:
+//  1. A value that does not have the form of a token is refused with the 404 an unknown token
+//     gets, before any lookup — it can be megabytes long.
+//  2. The lookup runs before the per-token limiter (webhookBudget), so only a token that exists
+//     gets a limiter entry. Intentional: were the limiter first, made-up tokens would fill its
+//     table and an app's real token would be refused as a new key. Unknown tokens are bounded by
+//     the caller's own per-address budget (rateLimitMiddleware) instead.
+func (s *Server) webhookApp(w http.ResponseWriter, r *http.Request) (project string, secret []byte, ok bool) {
+	token := r.PathValue("token")
+	if s.gitStore == nil {
+		notFound(w) // never reveal whether the feature/token exists
+		return "", nil, false
+	}
+	if gitstore.WebhookTokenShaped(token) {
+		project, secret, ok = s.gitStore.WebhookLookup(token)
+	}
+	if !ok {
+		s.auditWebhookUnknown(r)
+		notFound(w)
+		return "", nil, false
+	}
+	return project, secret, true
+}
+
+// webhookBudget charges one call to the per-token budget (30 a minute) of the request's {token}
+// and reports whether the call is within it; when it is not, the 429 has been written. The caller
+// has verified the call's signature: only correctly signed calls are counted. kind ("wh:" or
+// "pr:") separates the two webhooks' budgets. The limiter key is the token's SHA-256, never the
+// token: a fixed size, and no credential kept in memory.
+func (s *Server) webhookBudget(w http.ResponseWriter, r *http.Request, kind string) bool {
+	sum := sha256.Sum256([]byte(r.PathValue("token")))
+	if !s.webhookRL.allow(kind + hex.EncodeToString(sum[:])) {
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+		return false
+	}
+	return true
+}
+
+// auditWebhookUnknown records a webhook call with a token no app has. Anyone can send these, so
+// the row is written only within the address's outside-audit budget.
+func (s *Server) auditWebhookUnknown(r *http.Request) {
+	ok, note := s.outsideAudit.admit(ClientIP(r.Context()))
+	if !ok {
+		return
+	}
+	s.auditWebhook(r, "", audit.Deny, "unknown token"+note)
+}
+
+// auditWebhookDeny records a refused webhook call to a known token: a bad signature, a replay, a
+// PR call to an app without previews. A caller outside ip_allowlist needs only the URL to cause
+// these, so its rows are written within the address's outside-audit budget; a caller inside
+// ip_allowlist gets a row for every refusal.
+func (s *Server) auditWebhookDeny(r *http.Request, project, detail string) {
+	if fromOutside(r.Context()) {
+		ok, note := s.outsideAudit.admit(ClientIP(r.Context()))
+		if !ok {
+			return
+		}
+		detail += note
+	}
+	s.auditWebhook(r, project, audit.Deny, detail)
 }
 
 func (s *Server) auditWebhook(r *http.Request, project string, outcome audit.Outcome, detail string) {

@@ -31,7 +31,7 @@ import (
 )
 
 // Uploader is the S3 subset the archive needs (*s3.Client). Get must return an error matching
-// s3.ErrNotFound for a missing object.
+// s3.ErrNotFound for a missing object, and for nothing else: every other answer stops the upload.
 type Uploader interface {
 	Put(ctx context.Context, key string, r io.Reader, size int64, contentType string) error
 	Get(ctx context.Context, key string) (io.ReadCloser, int64, error)
@@ -40,8 +40,13 @@ type Uploader interface {
 }
 
 // Alerter raises the archive's alerts (alertstore EnqueueInfra-shaped); nil = log only.
-// ArchiveFailing(true, detail) is sent once when uploads have failed for an hour (or six sealed
-// segments are waiting) and ArchiveFailing(false, "") once when an upload works again.
+// ArchiveFailing(true, detail) is sent once when uploads have failed for a cause on this host (the
+// store, a segment or temp file, the encryption) for an hour, or with six sealed segments waiting,
+// and ArchiveFailing(false, "") once when an upload works again. A failed S3 request is never
+// alerted here: it is reported to Options.Result, and whoever follows the bucket alerts it. That
+// memory is the running process's only, so ArchiveFailing(false, "") is also sent for the first
+// upload that works after a start, whether or not an alert was raised before it: the receiver
+// ends the alert if one is open and does nothing otherwise.
 // SegmentChanged(segment, detail) is sent once for a segment whose file changed after it was
 // sealed (a separate alert: it has no "resolved", and an upload recovering must not close it).
 type Alerter interface {
@@ -63,6 +68,29 @@ type Options struct {
 	// PreviousKey (optional) is the master key before a rotation: a seal already in the bucket
 	// that authenticates with it still counts as this archiver's own. New seals use Key.
 	PreviousKey []byte
+	// Explain turns a failed S3 request into the plain words the dashboard status and the archive's
+	// own event carry (s3.Explain for the bucket). nil: s3.Explain's sentence without a
+	// bucket name. The log keeps the technical error next to it.
+	Explain func(err error) string
+	// Result receives the outcome of each segment's S3 requests (nil: uploaded). nil: not reported.
+	Result func(err error)
+	// Local receives an attempt that failed for a reason on this host (the store, a segment or temp
+	// file, the encryption), which Result is not told about. nil: not reported.
+	Local func(err error)
+}
+
+// remoteError marks an error as the answer to (or the failure of) an S3 request, as opposed to one
+// from this host's files or store: only those are put through Options.Explain.
+type remoteError struct{ err error }
+
+func (e *remoteError) Error() string { return e.err.Error() }
+func (e *remoteError) Unwrap() error { return e.err }
+
+func remote(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &remoteError{err}
 }
 
 // segmentStore is the part of *store.Store the archiver uses; an interface so tests can stand in
@@ -79,7 +107,7 @@ type segmentStore interface {
 const (
 	tickInterval    = time.Minute
 	maxBackoff      = 30 * time.Minute
-	alertAfter      = time.Hour // failing this long raises the alert
+	alertAfter      = time.Hour // failing this long is reported (the event; the alert for a local cause)
 	alertBehind     = 6         // or this many sealed segments waiting while failing
 	firstPruneAfter = 10 * time.Minute
 	pruneInterval   = 24 * time.Hour
@@ -112,17 +140,27 @@ type Archiver struct {
 	mu           sync.Mutex
 	lastArchived time.Time
 	behind       int
-	lastErr      string
+	lastErr      string // why uploads are not happening (S3 or this host); "" once an upload works
+	stuckErr     string // why the oldest segment skipped for a taken key is not uploaded; "" when none is
 
 	// Owned by the Run goroutine.
 	fails        int       // consecutive failed attempts
 	failingSince time.Time // the first failure of the current run of failures
+	localSince   time.Time // the first of the newest failures in a row with a cause on this host; zero: the last one was an S3 request's
 	nextTry      time.Time // no upload attempt before this (backoff)
+	noted        bool      // the current run of failures is in the log and the security log
 	alerted      bool      // ArchiveFailing(true) sent for the current run of failures
+	worked       bool      // an upload worked since start
 	nextPrune    time.Time
 	tmpDir       string
-	reported     map[string]bool      // "<kind>:<segment>" already reported (gone, taken)
-	recheck      map[string]time.Time // segment skipped for a taken key -> its next check
+	reported     map[string]bool     // "<kind>:<segment>" already reported (gone, taken)
+	recheck      map[string]takenSeg // segments skipped for a taken key
+}
+
+// takenSeg is a segment skipped because its archive key holds a different seal.
+type takenSeg struct {
+	next   time.Time // its next check
+	detail string    // what the status says while it is skipped
 }
 
 // New builds an Archiver. Unusable options (no store or uploader, a key that isn't 32 bytes, an
@@ -142,7 +180,7 @@ func newArchiver(opt Options, st segmentStore) *Archiver {
 	if opt.Now == nil {
 		opt.Now = time.Now
 	}
-	a := &Archiver{opt: opt, st: st, reported: map[string]bool{}, recheck: map[string]time.Time{}}
+	a := &Archiver{opt: opt, st: st, reported: map[string]bool{}, recheck: map[string]takenSeg{}}
 	if err := a.check(); err != nil {
 		a.invalid = err.Error()
 		a.lastErr = a.invalid
@@ -223,6 +261,9 @@ func (a *Archiver) tick(ctx context.Context, now time.Time) {
 	}
 	a.setBehind(len(segs))
 	a.forgetReported(segs)
+	// On every way out of the tick: a segment the store no longer lists, or one uploaded in this
+	// tick, is not stuck any more.
+	defer a.setStuck(segs)
 	if len(segs) == 0 {
 		return
 	}
@@ -235,7 +276,7 @@ func (a *Archiver) tick(ctx context.Context, now time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
-		if next, ok := a.recheck[seg.Name]; ok && now.Before(next) {
+		if tk, ok := a.recheck[seg.Name]; ok && now.Before(tk.next) {
 			continue // its key is taken; checked again hourly, not every minute
 		}
 		at, mismatch, err := a.archiveOne(ctx, seg)
@@ -249,12 +290,14 @@ func (a *Archiver) tick(ctx context.Context, now time.Time) {
 		if errors.Is(err, errKeyTaken) {
 			// Intentional: never overwrite another seal. Like a gone file it is skipped (it stays in
 			// Behind and is alerted once), so one collision doesn't stop the rest of the archive.
-			a.reportTaken(ctx, now, seg)
-			a.recheck[seg.Name] = now.Add(takenRecheck)
+			a.recheck[seg.Name] = takenSeg{next: now.Add(takenRecheck), detail: a.reportTaken(ctx, now, seg)}
 			continue
 		}
 		delete(a.recheck, seg.Name)
 		if err != nil {
+			if ctx.Err() != nil {
+				return // Mooring is stopping: not an upload failure
+			}
 			a.failed(now, fmt.Errorf("segment %s: %w", seg.Name, err))
 			a.checkAlert(ctx, now, seg.Name)
 			return
@@ -347,7 +390,7 @@ func (a *Archiver) archiveOne(ctx context.Context, seg store.Segment) (at time.T
 		return at, "", err
 	}
 	if err := a.opt.Up.Put(uctx, encKey, tmp, cw.n, "application/octet-stream"); err != nil {
-		return at, "", err
+		return at, "", remote(err)
 	}
 	at = a.opt.Now().UTC()
 	seal := Seal{
@@ -368,7 +411,7 @@ func (a *Archiver) archiveOne(ctx context.Context, seg store.Segment) (at time.T
 		return at, "", err
 	}
 	if err := a.opt.Up.Put(uctx, sealKey, bytes.NewReader(body), int64(len(body)), "application/json"); err != nil {
-		return at, "", err
+		return at, "", remote(err)
 	}
 	if err := a.st.MarkArchived(seg.Name, encKey, at); err != nil {
 		return at, "", fmt.Errorf("record the upload: %w", err)
@@ -378,18 +421,21 @@ func (a *Archiver) archiveOne(ctx context.Context, seg store.Segment) (at time.T
 
 // existingSeal reads the seal already at key, if any. found with a zero Seal means something
 // unreadable is there.
+// Intentional: only s3.ErrNotFound (the object is missing) means "no seal". Any other answer,
+// a missing bucket or a refused request included, is a failed upload: the segment is not uploaded
+// over a seal that could not be looked at.
 func (a *Archiver) existingSeal(ctx context.Context, key string) (s Seal, found bool, err error) {
 	body, _, err := a.opt.Up.Get(ctx, key)
 	if errors.Is(err, s3.ErrNotFound) {
 		return s, false, nil
 	}
 	if err != nil {
-		return s, false, fmt.Errorf("check for an existing seal: %w", err)
+		return s, false, fmt.Errorf("check for an existing seal: %w", remote(err))
 	}
 	defer body.Close()
 	b, err := io.ReadAll(io.LimitReader(body, maxSealBytes+1))
 	if err != nil {
-		return s, false, fmt.Errorf("read the existing seal: %w", err)
+		return s, false, fmt.Errorf("read the existing seal: %w", remote(err))
 	}
 	if len(b) > maxSealBytes || json.Unmarshal(b, &s) != nil {
 		return Seal{}, true, nil
@@ -497,30 +543,64 @@ func (a *Archiver) failed(now time.Time, err error) {
 	}
 	// Measured from the tick's start, so a 1-minute backoff never skips the next tick.
 	a.nextTry = now.Add(back)
+	// What the operator reads (the dashboard status, the alert, the archive's own event) is the
+	// explained sentence for an S3 request's failure; the log keeps the technical error beside it.
 	msg := cleanErr(err)
+	problem := msg
+	var re *remoteError
+	if errors.As(err, &re) {
+		problem = cleanText(a.explain(re.err))
+		a.localSince = time.Time{}
+		if a.opt.Result != nil {
+			a.opt.Result(re.err)
+		}
+	} else {
+		if a.localSince.IsZero() {
+			a.localSince = now
+		}
+		if a.opt.Local != nil {
+			a.opt.Local(err)
+		}
+	}
 	a.mu.Lock()
-	a.lastErr = msg
+	a.lastErr = problem
 	a.mu.Unlock()
-	a.opt.Log.Warn("security-log archive: upload failed", "err", msg, "attempt", a.fails, "retry_in", back)
+	a.opt.Log.Warn("security-log archive: upload failed", "problem", problem, "err", msg, "attempt", a.fails, "retry_in", back)
 }
 
-// checkAlert raises the failing alert once per run of failures.
+func (a *Archiver) explain(err error) string {
+	if a.opt.Explain != nil {
+		return a.opt.Explain(err)
+	}
+	sentence, _ := s3.Explain(err, s3.Target{})
+	return sentence
+}
+
+// checkAlert reports a run of failures once it has lasted alertAfter or alertBehind segments wait:
+// once in the log and the security log, whatever the cause, and once as an alert when the newest
+// failures have a cause on this host for that long.
 func (a *Archiver) checkAlert(ctx context.Context, now time.Time, oldest string) {
-	if a.alerted || a.fails == 0 {
+	if a.fails == 0 {
 		return
 	}
 	behind := a.Behind()
-	if now.Sub(a.failingSince) < alertAfter && behind < alertBehind {
-		return
+	due := func(since time.Time) bool {
+		return !since.IsZero() && (now.Sub(since) >= alertAfter || behind >= alertBehind)
 	}
-	a.alerted = true
-	lastErr := a.Err()
-	detail := fmt.Sprintf("%d sealed segment(s) not uploaded; uploads failing since %s: %s",
-		behind, a.failingSince.UTC().Format(time.RFC3339), lastErr)
-	a.opt.Log.Error("security-log archive failing", "behind", behind, "since", a.failingSince.UTC(), "err", lastErr)
-	a.event(now, siem.LvlError, oldest, detail)
-	if a.opt.Alerts != nil {
-		a.opt.Alerts.ArchiveFailing(ctx, true, detail)
+	detail := func(since time.Time) string {
+		return fmt.Sprintf("%d sealed segment(s) not uploaded; uploads failing since %s: %s",
+			behind, since.UTC().Format(time.RFC3339), a.Err())
+	}
+	if !a.noted && due(a.failingSince) {
+		a.noted = true
+		a.opt.Log.Error("security-log archive failing", "behind", behind, "since", a.failingSince.UTC(), "err", a.Err())
+		a.event(now, siem.LvlError, oldest, detail(a.failingSince))
+	}
+	if !a.alerted && due(a.localSince) {
+		a.alerted = true
+		if a.opt.Alerts != nil {
+			a.opt.Alerts.ArchiveFailing(ctx, true, detail(a.localSince))
+		}
 	}
 }
 
@@ -528,16 +608,22 @@ func (a *Archiver) succeeded(ctx context.Context, at time.Time, left int) {
 	a.mu.Lock()
 	a.lastArchived, a.lastErr, a.behind = at, "", left
 	a.mu.Unlock()
+	if a.opt.Result != nil {
+		a.opt.Result(nil)
+	}
 	if a.fails > 0 {
 		a.opt.Log.Info("security-log archive: uploads work again", "after_attempts", a.fails)
 	}
-	a.fails, a.failingSince, a.nextTry = 0, time.Time{}, time.Time{}
-	if a.alerted {
+	a.fails, a.failingSince, a.localSince, a.nextTry, a.noted = 0, time.Time{}, time.Time{}, time.Time{}, false
+	// Intentional: also for the first upload since start. An alert raised before a restart is in
+	// the receiver's store, not in this process's memory, and this is the only signal that ends it.
+	if a.alerted || !a.worked {
 		a.alerted = false
 		if a.opt.Alerts != nil {
 			a.opt.Alerts.ArchiveFailing(ctx, false, "")
 		}
 	}
+	a.worked = true
 }
 
 func (a *Archiver) reportMismatch(ctx context.Context, at time.Time, seg store.Segment, actual string) {
@@ -557,20 +643,40 @@ func (a *Archiver) reportGone(now time.Time, seg store.Segment) {
 	a.event(now, siem.LvlError, seg.Name, "the sealed segment's file is gone from this host before it was uploaded")
 }
 
-func (a *Archiver) reportTaken(ctx context.Context, now time.Time, seg store.Segment) {
+// reportTaken alerts once for a segment whose key is taken, and returns what the status says
+// about it for as long as it is skipped.
+func (a *Archiver) reportTaken(ctx context.Context, now time.Time, seg store.Segment) string {
 	_, sk := objectKeys(a.opt.Prefix, seg.Box, seg.Hour, seg.Seq)
-	detail := fmt.Sprintf("the archive key %s already holds a different seal; not overwriting it (another host uses the box name %q in this bucket and prefix, or the object was changed in the bucket)", sk, seg.Box)
-	a.mu.Lock()
-	a.lastErr = cleanErr(fmt.Errorf("segment %s: %s", seg.Name, detail))
-	a.mu.Unlock()
+	// The operator text (status, alert, event) names the segment by its hour and number, never by
+	// its S3 object key; the key is in the log line only.
+	detail := fmt.Sprintf("segment %s (hour %s UTC, number %d) was not uploaded: its place in the bucket already holds a different seal; not overwriting it (another host uses the box name %q in this bucket and prefix, or the object was changed in the bucket)",
+		seg.Name, seg.Hour.UTC().Format("2006-01-02 15:04"), seg.Seq, seg.Box)
 	if a.once("taken", seg.Name) {
-		return
+		return cleanText(detail)
 	}
-	a.opt.Log.Error("security-log archive: "+detail, "segment", seg.Name)
+	a.opt.Log.Error("security-log archive: "+detail, "segment", seg.Name, "key", sk)
 	a.event(now, siem.LvlCritical, seg.Name, detail)
 	if a.opt.Alerts != nil {
 		a.opt.Alerts.SegmentChanged(ctx, seg.Name, detail)
 	}
+	return cleanText(detail)
+}
+
+// setStuck sets the status text for the segments skipped for a taken key: the oldest one's (segs
+// is oldest first), "" when none is skipped.
+func (a *Archiver) setStuck(segs []store.Segment) {
+	stuck := ""
+	if len(a.recheck) > 0 {
+		for _, seg := range segs {
+			if tk, ok := a.recheck[seg.Name]; ok {
+				stuck = tk.detail
+				break
+			}
+		}
+	}
+	a.mu.Lock()
+	a.stuckErr = stuck
+	a.mu.Unlock()
 }
 
 // once reports whether kind was already reported for segment, and marks it reported.
@@ -625,7 +731,7 @@ func (a *Archiver) setBehind(n int) {
 	a.mu.Unlock()
 }
 
-// LastArchived, Behind and Err are for the dashboard status.
+// LastArchived, Behind, Failing and Waiting are for the dashboard status.
 func (a *Archiver) LastArchived() time.Time {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -638,16 +744,42 @@ func (a *Archiver) Behind() int {
 	return a.behind
 }
 
+// Failing reports whether uploads are not happening, and why: the last attempt failed, for a
+// refused or unanswered S3 request or for a reason on this host (the store, a temp file, the
+// encryption), and none has worked since; or the options can't be used at all. No later segment is
+// uploaded while it lasts.
+func (a *Archiver) Failing() (reason string, ok bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.lastErr, a.lastErr != ""
+}
+
+// Waiting is why the oldest segment skipped for a taken key is not uploaded, "" when none is. The
+// other segments are uploaded past it, so it says nothing about uploads failing, and one working
+// upload does not clear it.
+func (a *Archiver) Waiting() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.stuckErr
+}
+
+// Err is one text for both: why uploads are failing, else why a segment is waiting. A caller that
+// shows "failing" must use Failing.
 func (a *Archiver) Err() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.lastErr
+	if a.lastErr != "" {
+		return a.lastErr
+	}
+	return a.stuckErr
 }
 
 // cleanErr is an error's text on one line, bounded. The s3 client's errors never carry the
 // secret key (they are scrubbed of both credentials).
-func cleanErr(err error) string {
-	return siem.Cut(strings.Join(strings.Fields(err.Error()), " "), maxErrLen)
+func cleanErr(err error) string { return cleanText(err.Error()) }
+
+func cleanText(s string) string {
+	return siem.Cut(strings.Join(strings.Fields(s), " "), maxErrLen)
 }
 
 func isSHA256Hex(s string) bool {

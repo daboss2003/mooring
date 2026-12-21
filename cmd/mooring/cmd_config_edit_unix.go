@@ -297,21 +297,9 @@ func checkEditDir(dir string) error {
 // acquireLock takes the editing lock without waiting. The lock file stays behind on purpose:
 // removing it would let two editors each lock a different file of the same name.
 func (e *configEdit) acquireLock(dir string) error {
-	name := filepath.Join(dir, configLockName)
-	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	f, err := lockConfigDir(dir, e.path)
 	if err != nil {
-		return fmt.Errorf("lock %s: %w", name, err)
-	}
-	if fi, serr := f.Stat(); serr != nil || !fi.Mode().IsRegular() {
-		f.Close()
-		return fmt.Errorf("lock %s: not a regular file", name)
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return fmt.Errorf("%s is already being edited (another `mooring config edit` holds %s)", e.path, name)
-		}
-		return fmt.Errorf("lock %s: %w", name, err)
+		return err
 	}
 	e.mu.Lock()
 	e.lock = f
@@ -319,9 +307,34 @@ func (e *configEdit) acquireLock(dir string) error {
 	return nil
 }
 
+// lockConfigDir takes the editing lock of the config file at path, in its directory dir, without
+// waiting. Closing the returned file releases it. config edit and config init share it.
+func lockConfigDir(dir, path string) (*os.File, error) {
+	name := filepath.Join(dir, configLockName)
+	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("lock %s: %w", name, err)
+	}
+	if fi, serr := f.Stat(); serr != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("lock %s: not a regular file", name)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("%s is already being edited (another `mooring config edit` holds %s)", path, name)
+		}
+		return nil, fmt.Errorf("lock %s: %w", name, err)
+	}
+	return f, nil
+}
+
 // removeStale deletes copies a killed run left behind (they hold the file's secrets). Only called
 // with the lock held, so no live editor owns one.
-func (e *configEdit) removeStale(dir, base string) {
+func (e *configEdit) removeStale(dir, base string) { removeStaleCopies(dir, base) }
+
+// removeStaleCopies is removeStale: the caller holds the lock of dir.
+func removeStaleCopies(dir, base string) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -415,14 +428,19 @@ func (e *configEdit) startFromExample(t *editTarget) error {
 	}
 	t.content = raw
 	t.uid = os.Geteuid()
-	if gid, ok := e.groupID(configGroup); ok {
-		t.gid, t.mode = gid, 0o640
-		return nil
-	}
-	t.gid, t.mode = os.Getegid(), 0o600
-	t.note = fmt.Sprintf("note: this host has no %q group, so the file is readable by root only. The service runs as %s: after creating that user, run  sudo chgrp %s %s && sudo chmod 0640 %s",
-		configGroup, configGroup, configGroup, e.path, e.path)
+	t.gid, t.mode, t.note = newConfigOwner(e.groupID, e.path)
 	return nil
+}
+
+// newConfigOwner is the group and mode of a config file created at path: the service's group and
+// 0640 (what the service reads), or this user's group and 0600 with a note when the host has no
+// such group yet.
+func newConfigOwner(groupID func(name string) (gid int, ok bool), path string) (gid int, mode fs.FileMode, note string) {
+	if gid, ok := groupID(configGroup); ok {
+		return gid, 0o640, ""
+	}
+	return os.Getegid(), 0o600, fmt.Sprintf("note: this host has no %q group, so the file is readable by root only. The service runs as %s: after creating that user, run  sudo chgrp %s %s && sudo chmod 0640 %s",
+		configGroup, configGroup, configGroup, path, path)
 }
 
 // createPrivate makes a new 0600 file of this user in dir (it never opens an existing name) with
@@ -438,6 +456,24 @@ func (e *configEdit) createPrivateLocked(dir, prefix, suffix string, content []b
 	if e.interrupted {
 		return "", nil, errors.New("interrupted")
 	}
+	name, f, err := newPrivateFile(dir, prefix, suffix)
+	if err != nil {
+		return "", nil, err
+	}
+	if e.temps == nil {
+		e.temps = map[string]struct{}{}
+	}
+	e.temps[name] = struct{}{}
+	if err := fillPrivateFile(f, content); err != nil {
+		f.Close()
+		return "", nil, err
+	}
+	return name, f, nil
+}
+
+// newPrivateFile creates a new, empty file of this user in dir under a random name between prefix
+// and suffix. It never opens an existing name or follows a symlink.
+func newPrivateFile(dir, prefix, suffix string) (string, *os.File, error) {
 	var rnd [8]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return "", nil, err
@@ -447,22 +483,48 @@ func (e *configEdit) createPrivateLocked(dir, prefix, suffix string, content []b
 	if err != nil {
 		return "", nil, err
 	}
-	if e.temps == nil {
-		e.temps = map[string]struct{}{}
-	}
-	e.temps[name] = struct{}{}
-	err = f.Chmod(0o600) // the umask may have cleared more; never less than private
+	return name, f, nil
+}
+
+// fillPrivateFile makes f private (0600), writes content and flushes it. f stays open.
+func fillPrivateFile(f *os.File, content []byte) error {
+	err := f.Chmod(0o600) // the umask may have cleared more; never less than private
 	if err == nil {
 		_, err = f.Write(content)
 	}
 	if err == nil {
 		err = f.Sync()
 	}
-	if err != nil {
-		f.Close()
-		return "", nil, err
+	return err
+}
+
+// sealConfigFile gives the new file f its owner, group and mode, flushes it and closes it.
+// Owner and group before the mode, so the file is never readable by a group it doesn't have yet.
+func sealConfigFile(f *os.File, uid, gid int, mode fs.FileMode, chown func(f *os.File, uid, gid int) error) error {
+	err := chown(f, uid, gid)
+	if err == nil {
+		err = f.Chmod(mode)
 	}
-	return name, f, nil
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// chownFile is fchown(2) on f.
+func chownFile(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
+
+// syncDir flushes dir's entries (a rename or a link in it) to disk.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // readEditedCopy opens the editor's copy again BY NAME. An editor may have saved by replacing the
@@ -573,20 +635,9 @@ func (e *configEdit) install(dir, base, editCopy string, t *editTarget, edited [
 	if err != nil {
 		return fmt.Errorf("write the new file: %w; %s was not changed", err, e.path)
 	}
-	// Owner and group before the mode, so the file is never readable by a group it doesn't have yet.
 	// Intentional: the ORIGINAL owner, group and mode, not 0600 root:root. The supported install is
 	// root:mooring 0640; a root-only file is one the service can't read.
-	err = f.Chown(t.uid, t.gid)
-	if err == nil {
-		err = f.Chmod(t.mode)
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
+	if err := sealConfigFile(f, t.uid, t.gid, t.mode, chownFile); err != nil {
 		return fmt.Errorf("write the new file: %w; %s was not changed", err, e.path)
 	}
 	if e.hook != nil {
@@ -602,10 +653,7 @@ func (e *configEdit) install(dir, base, editCopy string, t *editTarget, edited [
 	if e.hook != nil {
 		e.hook("after-rename")
 	}
-	if d, derr := os.Open(dir); derr == nil {
-		_ = d.Sync()
-		d.Close()
-	}
+	_ = syncDir(dir)
 
 	// Intentional (owner decision): a file serve refuses for its owner or mode is still installed
 	// with the owner and mode it had, and the operator is told afterwards. Changing them here
@@ -634,21 +682,27 @@ func (e *configEdit) install(dir, base, editCopy string, t *editTarget, edited [
 // warnServeRefusal says, after an install, that serve will not start with the file for its owner,
 // group or mode (or because the service can't reach it), with the command that fixes that.
 func (e *configEdit) warnServeRefusal() {
-	if e.serveRefusal == nil {
+	printServeRefusal(e.out, e.path, e.serveRefusal, "Its owner and mode were kept as they were. To fix them:")
+}
+
+// printServeRefusal is warnServeRefusal for the file at path: serveRefusal judges it (nil func:
+// not asked), and fixLead introduces the command that fixes its owner and mode.
+func printServeRefusal(out io.Writer, path string, serveRefusal func(path string) error, fixLead string) {
+	if serveRefusal == nil {
 		return
 	}
-	err := e.serveRefusal(e.path)
+	err := serveRefusal(path)
 	if err == nil {
 		return
 	}
-	fmt.Fprintf(e.out, "warning: mooring serve will not start with %s as it is now, whatever is in it: %v\n", e.path, err)
+	fmt.Fprintf(out, "warning: mooring serve will not start with %s as it is now, whatever is in it: %v\n", path, err)
 	var cant *serviceCantUseError
 	if errors.As(err, &cant) && cant.advice != "" {
-		text, _ := serviceViewFix(e.path, err)
-		fmt.Fprintf(e.out, "  %s\n", text)
+		text, _ := serviceViewFix(path, err)
+		fmt.Fprintf(out, "  %s\n", text)
 		return
 	}
-	fmt.Fprintf(e.out, "  Its owner and mode were kept as they were. To fix them:\n  %s\n", permsFixCommand(e.path))
+	fmt.Fprintf(out, "  %s\n  %s\n", fixLead, permsFixCommand(path))
 }
 
 // ask prompts until one of choices is answered; the end of input is the last (the safe) choice.

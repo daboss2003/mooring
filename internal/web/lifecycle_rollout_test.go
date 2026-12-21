@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -38,11 +39,15 @@ func lcDocker(t *testing.T, extra string) func() []string {
 	return func() []string {
 		b, _ := os.ReadFile(logf)
 		if s := strings.TrimSpace(string(b)); s != "" {
-			return strings.Split(s, "\n")
+			// The env file's name is random per call (renderEnvFile): the comparisons are about the
+			// compose action and its target, so the flag is left out of them.
+			return strings.Split(lcEnvFileFlag.ReplaceAllString(s, ""), "\n")
 		}
 		return nil
 	}
 }
+
+var lcEnvFileFlag = regexp.MustCompile(` --env-file \S+`)
 
 // lcFailOn is a lcDocker extra: invocations whose argv contains pattern exit 1.
 func lcFailOn(pattern string) string {
@@ -82,7 +87,8 @@ spec:
 `
 
 // lcEnv is a server whose write plane runs the fake docker CLI, with operator holds and lcDefYAML as the
-// app's definition; paced adds a start gate. It returns the app's working dir (with its compose file).
+// app's definition; paced adds a start gate. It returns the app's run dir; its compose file is written
+// where Mooring keeps it (lcComposeFile).
 func lcEnv(t *testing.T, paced bool) (*testEnv, string) {
 	t.Helper()
 	e := buildServer(t, []string{"127.0.0.1/32"}, false, nil, "")
@@ -101,12 +107,21 @@ func lcEnv(t *testing.T, paced bool) (*testEnv, string) {
 	if _, err := e.srv.defStore.SaveCanonical(context.Background(), d, "deploy", ""); err != nil {
 		t.Fatal(err)
 	}
-	wd := t.TempDir()
+	wd := e.srv.appRunDir("shop")
+	if err := os.MkdirAll(wd, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	compose := "services:\n  api:\n    image: nginx:1.27\n  store:\n    image: postgres:16\n  worker:\n    image: busybox:1.36\n"
-	if err := os.WriteFile(filepath.Join(wd, "docker-compose.yml"), []byte(compose), 0o644); err != nil {
+	if err := e.srv.writeComposeFile("shop", []byte(compose)); err != nil {
 		t.Fatal(err)
 	}
 	return e, wd
+}
+
+// lcComposeFile is the compose file of the app whose run dir is dir: <data_dir>/compose/<slug>/
+// docker-compose.yml, for a run dir <data_dir>-apps/<slug>.
+func lcComposeFile(dir string) string {
+	return filepath.Join(strings.TrimSuffix(filepath.Dir(dir), "-apps"), "compose", filepath.Base(dir), "docker-compose.yml")
 }
 
 // lcSnapshots serves the app with svcs until the fake docker CLI has run, then with every container
@@ -114,7 +129,7 @@ func lcEnv(t *testing.T, paced bool) (*testEnv, string) {
 // them settle at once.
 func lcSnapshots(calls func() []string, wd string, svcs []monitor.ServiceStatus, extra ...monitor.ServiceStatus) func() *monitor.Snapshot {
 	return func() *monitor.Snapshot {
-		app := monitor.App{Project: "shop", WorkingDir: wd, ConfigFiles: []string{filepath.Join(wd, "docker-compose.yml")}}
+		app := monitor.App{Project: "shop", WorkingDir: wd, ConfigFiles: []string{lcComposeFile(wd)}}
 		if len(calls()) == 0 {
 			app.Services = append(app.Services, svcs...)
 		} else {
@@ -142,9 +157,9 @@ func lcDo(e *testEnv, service, action, query string) string {
 	return w.Body.String()
 }
 
-// lcCompose is the fake docker's argv for a compose call on the app "shop" run from dir.
+// lcCompose is the fake docker's argv for a compose call on the app "shop" with run dir dir.
 func lcCompose(dir, action string) string {
-	return "compose -p shop --project-directory " + dir + " -f " + filepath.Join(dir, "docker-compose.yml") + " " + action
+	return "compose -p shop --project-directory " + dir + " -f " + lcComposeFile(dir) + " " + action
 }
 
 func lcLastDeployOutcome(t *testing.T, e *testEnv) string {
@@ -186,7 +201,7 @@ func TestPacedAppRestartGoesCopyByCopyInDependencyOrder(t *testing.T) {
 		{Service: "store", ContainerID: lcStore, State: "running"},
 	})
 	out := lcDo(e, "", "restart", "")
-	want := []string{"restart " + lcStore, "restart " + lcAPI1, "restart " + lcAPI2, "restart " + lcWorker}
+	want := []string{"restart -- " + lcStore, "restart -- " + lcAPI1, "restart -- " + lcAPI2, "restart -- " + lcWorker}
 	if got := calls(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("docker calls = %q\nwant %q\n%s", got, want, out)
 	}
@@ -275,7 +290,7 @@ func TestPacedAppStartStartsOnlyWhatIsDown(t *testing.T) {
 		{Service: "api", ContainerID: lcAPI2, State: "exited"},
 	}, monitor.ServiceStatus{Service: "worker", ContainerID: lcWorker})
 	out := lcDo(e, "", "start", "")
-	want := []string{"start " + lcAPI2, lcCompose(wd, "up -d --no-deps -- worker")}
+	want := []string{"start -- " + lcAPI2, lcCompose(wd, "up -d --no-deps -- worker")}
 	if got := calls(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("docker calls = %q\nwant %q\n%s", got, want, out)
 	}
@@ -296,7 +311,7 @@ func TestPacedAppStartReleasesHoldsPerStep(t *testing.T) {
 		{Service: "worker", ContainerID: lcWorker, State: "exited"},
 	})
 	out := lcDo(e, "", "start", "")
-	if got, want := calls(), []string{"start " + lcStore, "start " + lcAPI2, "start " + lcWorker}; !reflect.DeepEqual(got, want) {
+	if got, want := calls(), []string{"start -- " + lcStore, "start -- " + lcAPI2, "start -- " + lcWorker}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("docker calls = %q\nwant %q (the rollout carries on past a failed start)\n%s", got, want, out)
 	}
 	if got, want := lcHeld(t, e), map[selfheal.Key]bool{{App: "shop", Service: "api"}: true}; !reflect.DeepEqual(got, want) {
@@ -351,7 +366,7 @@ func TestPerCopyRestartGoesThroughTheRollout(t *testing.T) {
 				{Service: "api", ContainerID: lcAPI2, State: "running"},
 			})
 			out := lcDo(e, "api", "restart", "copy="+lcAPI2+tc.query)
-			if got, want := calls(), []string{"restart " + lcAPI2}; !reflect.DeepEqual(got, want) {
+			if got, want := calls(), []string{"restart -- " + lcAPI2}; !reflect.DeepEqual(got, want) {
 				t.Fatalf("docker calls = %q\nwant %q\n%s", got, want, out)
 			}
 			if got := strings.Contains(out, "[failed: api: "); got != tc.rollout {
@@ -370,7 +385,7 @@ func TestPacedPerCopyStart(t *testing.T) {
 		{Service: "api", ContainerID: lcAPI2, State: "exited"},
 	})
 	out := lcDo(e, "api", "start", "copy="+lcAPI2)
-	if got, want := calls(), []string{"start " + lcAPI2}; !reflect.DeepEqual(got, want) {
+	if got, want := calls(), []string{"start -- " + lcAPI2}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("docker calls = %q\nwant %q\n%s", got, want, out)
 	}
 	if !strings.Contains(out, "[done") || strings.Contains(out, "[failed") {
@@ -378,8 +393,8 @@ func TestPacedPerCopyStart(t *testing.T) {
 	}
 }
 
-// Abuse: a copy id that isn't a hex container id never reaches `docker restart|start` (which has no
-// `--` before its ids), even if the snapshot lists it.
+// Abuse: a copy id that isn't a hex container id never reaches `docker restart|start`, even if the
+// snapshot lists it.
 func TestCopyActionRefusesAMalformedID(t *testing.T) {
 	calls := lcDocker(t, "")
 	for _, paced := range []bool{true, false} {
@@ -450,7 +465,7 @@ spec:
 }
 
 func lcRenewJob(rd string) dockerexec.Job {
-	return dockerexec.Job{Project: "shop", Dir: rd, ConfigFiles: []string{filepath.Join(rd, "docker-compose.yml")}}
+	return dockerexec.Job{Project: "shop", Dir: rd, ConfigFiles: []string{lcComposeFile(rd)}}
 }
 
 // lcCertSnapshots shows the renewal's services running (and, once recreated, just started and healthy),

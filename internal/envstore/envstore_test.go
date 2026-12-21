@@ -90,7 +90,7 @@ func TestVersionsAndRollback(t *testing.T) {
 		t.Fatalf("versions wrong: %+v", vs)
 	}
 	// rollback to v1 → creates v4 with v1's content
-	nv, err := st.Rollback(ctx, "app", 1, "op")
+	nv, err := st.Rollback(ctx, "app", 1, "op", nil)
 	if err != nil || nv != 4 {
 		t.Fatalf("rollback: nv=%d err=%v", nv, err)
 	}

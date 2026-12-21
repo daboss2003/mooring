@@ -10,13 +10,16 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
-	slugRe    = regexp.MustCompile(`^[a-z][a-z0-9-]{1,30}$`)
-	svcRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
-	envKeyRe  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	volNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+	slugRe   = regexp.MustCompile(`^[a-z][a-z0-9-]{1,30}$`)
+	svcRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+	envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	// At least two characters: docker compose reads a one-letter name before ':' in `v:/x` as a
+	// Windows drive letter (an anonymous volume with target "v:/x"), not as the volume v.
+	volNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,62}$`)
 	imageRe   = regexp.MustCompile(`^[A-Za-z0-9._/:@-]+$`)
 )
 
@@ -244,6 +247,9 @@ func (svc Service) validate(siblings map[string]bool) error {
 		if strings.Contains(e.Value, "${") || strings.ContainsAny(e.Value, "\x00\n") {
 			return fmt.Errorf("env %q literal value is unsafe", e.Key)
 		}
+		if !utf8.ValidString(e.Value) {
+			return fmt.Errorf("env %q value %s", e.Key, notUTF8)
+		}
 	}
 	if err := validateExec(svc.Command); err != nil {
 		return fmt.Errorf("command: %w", err)
@@ -274,6 +280,9 @@ func (v Volume) validate() error {
 	if hasName == hasBind {
 		return fmt.Errorf("volume must set exactly one of name or source")
 	}
+	if !utf8.ValidString(v.Source) || !utf8.ValidString(v.Target) {
+		return fmt.Errorf("volume %s", notUTF8)
+	}
 	// ':' is the field separator in compose's short volume syntax — a path
 	// component containing it would shift source/target/mode fields, so reject it
 	// (a real path never needs ':').
@@ -281,6 +290,9 @@ func (v Volume) validate() error {
 		return fmt.Errorf("volume target must be an absolute container path (no ':')")
 	}
 	if hasName {
+		if len(v.Name) == 1 && volNameRe.MatchString(v.Name+v.Name) { // a valid name but for its length
+			return fmt.Errorf("volume name %q must be at least two characters: docker compose reads a one-letter name before ':' as a Windows drive letter", v.Name)
+		}
 		if !volNameRe.MatchString(v.Name) {
 			return fmt.Errorf("volume name %q is invalid", v.Name)
 		}
@@ -308,9 +320,17 @@ func validateExec(argv []string) error {
 		if strings.ContainsAny(a, "\x00\n") {
 			return fmt.Errorf("argument contains a control character")
 		}
+		if !utf8.ValidString(a) {
+			return fmt.Errorf("argument %s", notUTF8)
+		}
 	}
 	return nil
 }
+
+// notUTF8 ends the error for a string that is not UTF-8 text: yaml.v3 would write it with an
+// explicit !!binary tag, which docker compose decodes and the compose validator refuses. (A
+// mooring.yaml value written with !!binary is the only way to get one.)
+const notUTF8 = "is not UTF-8 text (was it written with a !!binary tag?)"
 
 // validateImageRef requires a non-empty, charset-safe reference WITH an explicit
 // tag or digest — never a silent :latest (plan §7).

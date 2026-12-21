@@ -12,9 +12,10 @@ read-only except one narrow, re-authenticated action (deleting an old `.deb`).
 - **Top processes by memory** — the processes using the most resident memory, with
   PID, name, state, and RSS. This is read-only: Mooring can't signal or kill
   processes.
-- **Disk usage** — how much space Mooring itself is using, broken down by its data
-  directory (database, git deploy history, secrets, state) and its app working dirs
-  (repo clones, generated compose/Dockerfile). It also explains where the **build
+- **Disk usage** — how much space Mooring itself is using, in two rows: **Mooring data (DB,
+  git deploy history, secrets, state)** is `data_dir`, and **App working dirs (repo checkouts,
+  generated Dockerfiles)** is `<data_dir>-apps`. The generated compose files are under
+  `<data_dir>/compose/`, so they count in the first row. It also explains where the **build
   caches** live: Mooring discards its own interrupted-deploy leftovers on boot, but
   **Docker's** build cache, dangling images, and stopped containers accumulate
   separately — Mooring reclaims those for you (see **Reclaiming disk** below).
@@ -261,7 +262,7 @@ A failed scan:
 | `the scan report is not valid JSON` | The report is not JSON. |
 | `the scan report is not in the format Mooring reads` | The JSON is not a Trivy report in the expected form. |
 
-Alerts (see [Alerts](./alerting.md#host-and-edge-maintenance-alerts)):
+Alerts (see [Alerts](./alerting.md#built-in-alerts)):
 
 - `host_vulnerabilities` — a scan finds a High or Critical finding with a fixed version that no
   earlier `host_vulnerabilities` alert included since Mooring started. A finding is identified by

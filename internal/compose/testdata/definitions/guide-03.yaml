@@ -1,0 +1,39 @@
+apiVersion: mooring/v1
+kind: App
+metadata:
+  slug: notes
+spec:
+  compose:
+    services:
+      web:
+        build:
+          language: python
+          start: [gunicorn, --bind, "0.0.0.0:8000", app:app]
+        ports:
+          - internal: 8000
+        env:
+          DB_HOST: db
+          DB_NAME: notes
+          DB_USER: notes
+          DB_PASSWORD: { secret: DB_PASSWORD }
+        depends_on: [db]
+        restart: unless-stopped
+      db:
+        image: postgres:16
+        env:
+          POSTGRES_DB: notes
+          POSTGRES_USER: notes
+          POSTGRES_PASSWORD: { secret: DB_PASSWORD }
+        volumes:
+          - name: db_data
+            target: /var/lib/postgresql/data
+        healthcheck: [pg_isready, -U, notes]
+        restart: unless-stopped
+  secrets:
+    - name: DB_PASSWORD
+      generate: password:32
+  edge:
+    routes:
+      - hostname: notes.example.com
+        service: web
+        port: 8000

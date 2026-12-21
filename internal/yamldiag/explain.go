@@ -9,8 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
-
-	"gopkg.in/yaml.v3"
 )
 
 func explain(raw []byte, target reflect.Type, cause error, o Options) (d *Diagnostics) {
@@ -121,9 +119,7 @@ func (d *Diagnostics) semantic(raw []byte, problems []Problem, cause error, o Op
 		p.Msg, p.Hint, p.Path = cleanText(p.Msg, maxMsg), cleanText(p.Hint, maxMsg), cleanText(p.Path, maxMsg)
 		inFile := false // the position is this path's own, found here
 		if p.Line == 0 && ix != nil && p.Path != "" {
-			var key, val *yaml.Node
-			key, val, inFile = ix.lookup(p.Path)
-			p.Pos = posOf(key, val)
+			p.Pos, inFile = ix.pos(p.Path)
 			// The key is not in the document that was read: it may be in a later one.
 			if p.Hint == "" && !inFile {
 				p.Hint = src.laterDocument()
@@ -169,37 +165,68 @@ func (s *source) laterDocument() string {
 	return s.later
 }
 
-func (s *source) findLaterDocument() string {
-	nothing := func(text string) bool { // blank, or a comment
-		text = strings.TrimLeft(text, " \t")
-		return text == "" || text[0] == '#'
-	}
+// blankLine: blank, or a comment.
+func blankLine(text string) bool {
+	text = strings.TrimLeft(text, " \t")
+	return text == "" || text[0] == '#'
+}
+
+// firstDocumentEnd is the line of the marker that ends the first document, 0 when nothing does.
+func (s *source) firstDocumentEnd() int {
 	open := false // the first document has started
-	end := 0      // the line of the marker that ended it
 	for i, line := range s.lines {
+		switch marker := isDocMarker(line); {
+		case marker && open:
+			return i + 1 // what follows a "---" on its own line is the second document's
+		case marker:
+			// The "---" that opens the first document. A "..." with nothing before it ends nothing.
+			open = line[0] == '-'
+		default:
+			// A directive (%YAML) before the first document is not part of it.
+			open = open || !blankLine(line) && line[0] != '%'
+		}
+	}
+	return 0
+}
+
+func (s *source) findLaterDocument() string {
+	end := s.firstDocumentEnd()
+	if end == 0 {
+		return ""
+	}
+	for _, line := range s.lines[end-1:] {
 		rest, marker := line, isDocMarker(line)
 		if marker {
 			rest = line[3:]
 		}
-		if end == 0 {
-			switch {
-			case marker && open:
-				end = i + 1 // what follows a "---" on its own line is the second document's
-			case marker:
-				// The "---" that opens the first document. A "..." with nothing before it ends nothing.
-				open = line[0] == '-'
-				continue
-			default:
-				// A directive (%YAML) before the first document is not part of it.
-				open = open || !nothing(line) && line[0] != '%'
-				continue
-			}
-		}
-		if !nothing(rest) && (marker || line[0] != '%') {
+		if !blankLine(rest) && (marker || line[0] != '%') {
 			return fmt.Sprintf("only the first document of the file is read; it ends at the %q on line %d", s.lines[end-1][:3], end)
 		}
 	}
 	return ""
+}
+
+// secondDocument is where the second document starts (SecondDocument). A "---" that ends the first
+// document starts the second, even with nothing after it. A "..." only ends the first: the second
+// starts at the next line that is not blank, a comment or another "...".
+func (s *source) secondDocument() Pos {
+	end := s.firstDocumentEnd()
+	if end == 0 {
+		return Pos{}
+	}
+	if s.lines[end-1][0] == '-' {
+		return Pos{end, 1}
+	}
+	for i := end - 1; i < len(s.lines); i++ {
+		line := s.lines[i]
+		if strings.HasPrefix(line, "...") && isDocMarker(line) {
+			line = line[3:]
+		}
+		if !blankLine(line) {
+			return Pos{i + 1, 1}
+		}
+	}
+	return Pos{}
 }
 
 // commentHint explains a value cut short by " #": `color: #fff` is an empty value and a comment.

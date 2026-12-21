@@ -1,10 +1,12 @@
 package definition
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
@@ -25,40 +27,108 @@ var ErrNotDeletable = errors.New("version not found, or it is the live version o
 // the full pipeline (re-derive, never a verbatim replay), and the per-row HMAC is
 // defence-in-depth so a DB tamper that still parses is caught.
 type Store struct {
-	db  *store.DB
-	key []byte
+	db       *store.DB
+	key      []byte // rowMAC: rows written before redirect_http took effect
+	meantKey []byte // rowMACMeant: every row SaveCanonical writes
 }
 
-// NewStore derives a domain-separated HMAC key from the encryption key.
+// NewStore derives two domain-separated HMAC keys from the encryption key, one per tag form.
 func NewStore(db *store.DB, encKey []byte) *Store {
-	h := sha256.New()
-	h.Write([]byte("mooring/definition-hmac/v1\x00"))
-	h.Write(encKey)
-	return &Store{db: db, key: h.Sum(nil)}
+	derive := func(label string) []byte {
+		h := sha256.New()
+		h.Write([]byte(label + "\x00"))
+		h.Write(encKey)
+		return h.Sum(nil)
+	}
+	return &Store{db: db, key: derive("mooring/definition-hmac/v1"), meantKey: derive("mooring/definition-hmac/v2")}
 }
 
-func (s *Store) mac(b []byte) []byte {
-	m := hmac.New(sha256.New, s.key)
+func mac(key, b []byte) []byte {
+	m := hmac.New(sha256.New, key)
 	m.Write(b)
 	return m.Sum(nil)
 }
 
-// rowMAC is the per-row integrity tag. It binds the canonical YAML AND the deploy-control
-// commit_sha, so a DB tamper cannot repoint a version's rollback target to an unreviewed
-// commit (the rollback path skips the git-ref staged cross-check, so this MAC is what keeps
-// it fail-closed). Backward-compatible: a row with no commit (legacy + every dashboard edit)
-// tags over the YAML alone — byte-identical to the pre-commit_sha scheme — so existing rows
-// still verify. commit is always "" or 40 hex chars, and canonical YAML never contains NUL,
-// so the 0x00 separator is unambiguous.
+// validCommit reports whether commit is a value a row may carry: "" (a dashboard edit) or a full
+// SHA-1 commit id as git prints it, 40 lower-case hex characters. Every deploy checks its commit
+// against the same rule before anything is saved (web.deployRepoApp), so no stored row has another.
+func validCommit(commit string) bool {
+	if commit == "" {
+		return true
+	}
+	if len(commit) != 40 {
+		return false
+	}
+	for i := 0; i < len(commit); i++ {
+		if c := commit[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// rowMAC is the tag of a row written before redirect_http took effect (no release writes it any
+// more; rows carrying it are never rewritten). It binds the canonical YAML and the deploy-control
+// commit_sha, so a DB tamper cannot repoint a version's rollback target to an unreviewed commit (the
+// rollback path skips the git-ref staged cross-check, so the tag is what keeps it fail-closed). Under
+// key: the YAML alone for a row with no commit, else YAML, 0x00, commit. verifyRow accepts it only
+// for a YAML without NUL and a validCommit, which is what keeps the 0x00 separator unambiguous.
 func (s *Store) rowMAC(canon []byte, commit string) []byte {
 	if commit == "" {
-		return s.mac(canon)
+		return mac(s.key, canon)
 	}
 	buf := make([]byte, 0, len(canon)+1+len(commit))
 	buf = append(buf, canon...)
 	buf = append(buf, 0)
 	buf = append(buf, commit...)
-	return s.mac(buf)
+	return mac(s.key, buf)
+}
+
+// rowMACMeant is the tag SaveCanonical writes. It binds what rowMAC binds, and by its form also
+// says the row's redirect_http values are the operator's. Under meantKey: the YAML's length as 8
+// bytes big-endian, the YAML, the commit.
+//
+// Intentional: a second key, not a longer message under the first. The two forms then cannot be
+// confused whatever the YAML and commit columns hold: no input under one key gives the tag of any
+// input under the other. (A label appended after a second 0x00 under the same key could: the row
+// (yaml, commit "") in that form had the tag of (yaml, commit 0x00+label) in the old one, so editing
+// only commit_sha made a row read as written before redirect_http took effect.) The length prefix
+// makes (YAML, commit) → message one-to-one without relying on what either may contain.
+func (s *Store) rowMACMeant(canon []byte, commit string) []byte {
+	buf := make([]byte, 0, 8+len(canon)+len(commit))
+	buf = binary.BigEndian.AppendUint64(buf, uint64(len(canon)))
+	buf = append(buf, canon...)
+	buf = append(buf, commit...)
+	return mac(s.meantKey, buf)
+}
+
+// verifyRow checks a row's tag. legacy reports a row tagged with rowMAC: one written before
+// redirect_http took effect. A commit that is not validCommit, or a YAML with a NUL byte, is a row
+// Mooring never wrote: it verifies under neither form, whatever its tag.
+func (s *Store) verifyRow(canon, tag []byte, commit string) (legacy, ok bool) {
+	if !validCommit(commit) || bytes.IndexByte(canon, 0) >= 0 {
+		return false, false
+	}
+	if hmac.Equal(tag, s.rowMACMeant(canon, commit)) {
+		return false, true
+	}
+	if hmac.Equal(tag, s.rowMAC(canon, commit)) {
+		return true, true
+	}
+	return false, false
+}
+
+// dropUnmeantPlainHTTP forgets redirect_http: false on every route of a definition read from a
+// legacy row. Before the edge redirected, the canonical wrote redirect_http: false for every route
+// whose file did not say true, and nothing acted on it, so that false is not a request for plain
+// HTTP. Forgotten, the route takes the default (redirect), and the next version saved from this
+// definition no longer carries the key.
+func dropUnmeantPlainHTTP(d *Definition) {
+	for i := range d.Spec.Edge.Routes {
+		if r := &d.Spec.Edge.Routes[i]; !r.RedirectsHTTP() {
+			r.RedirectHTTP = nil
+		}
+	}
 }
 
 // VersionMeta is one history row (no content). Commit is the git sha this version was
@@ -78,9 +148,13 @@ func (s *Store) SaveCanonical(ctx context.Context, d *Definition, note, commit s
 	if err != nil {
 		return 0, err
 	}
+	// A row verifyRow would refuse is never written.
+	if !validCommit(commit) {
+		return 0, errors.New("definition: the commit of a version must be a full 40-character lower-case sha, or empty")
+	}
 	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO definition_versions(slug, yaml, hmac, note, commit_sha, created_at) VALUES(?,?,?,?,?, unixepoch())`,
-		d.Metadata.Slug, string(canon), s.rowMAC(canon, commit), note, commit)
+		d.Metadata.Slug, string(canon), s.rowMACMeant(canon, commit), note, commit)
 	if err != nil {
 		return 0, err
 	}
@@ -245,10 +319,18 @@ func (s *Store) Version(slug string, id int64) (*Definition, error) {
 }
 
 func (s *Store) verifyAndParse(yamlText, mac []byte, commit string) (*Definition, error) {
-	if !hmac.Equal(mac, s.rowMAC(yamlText, commit)) {
+	legacy, ok := s.verifyRow(yamlText, mac, commit)
+	if !ok {
 		return nil, ErrTampered
 	}
-	return ParseStored(yamlText) // re-derive: a stored def is re-validated, never trusted blindly
+	d, err := ParseStored(yamlText) // re-derive: a stored def is re-validated, never trusted blindly
+	if err != nil {
+		return nil, err
+	}
+	if legacy {
+		dropUnmeantPlainHTTP(d)
+	}
+	return d, nil
 }
 
 // List returns a slug's version history, newest first.
@@ -317,7 +399,7 @@ func (s *Store) CommitForVersion(slug string, id int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !hmac.Equal(mac, s.rowMAC([]byte(yamlText), commit)) {
+	if _, ok := s.verifyRow([]byte(yamlText), mac, commit); !ok {
 		return "", ErrTampered
 	}
 	return commit, nil

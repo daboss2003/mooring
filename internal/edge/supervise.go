@@ -4,9 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -33,28 +30,6 @@ func Available(caddyBin string) (bool, string) {
 		return false, "caddy binary not found on PATH"
 	}
 	return true, ""
-}
-
-// VerifyDigest checks the caddy binary's SHA-256 against a pinned digest (supply
-// chain — refuse on mismatch, plan §6). An empty want skips the check.
-func VerifyDigest(caddyPath, want string) error {
-	if want == "" {
-		return nil
-	}
-	f, err := os.Open(caddyPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return err
-	}
-	got := hex.EncodeToString(h.Sum(nil))
-	if got != want {
-		return fmt.Errorf("edge: caddy binary digest mismatch (refusing to launch)")
-	}
-	return nil
 }
 
 // Supervisor launches + supervises the child Caddy. It is fail-closed: if the

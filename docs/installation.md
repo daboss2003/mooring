@@ -1,549 +1,969 @@
 # Install Mooring
 
-> **Getting started, 2 of 3** · [← Introduction](./introduction.md) · Next: [Deploy your first app →](./first-steps.md)
-
-This guide takes a fresh Linux server to a running Mooring you can sign in to. Do the steps in
-order: each one ends with a **Check**, so you know it worked before you move on. It's all over SSH
-and takes about 15 minutes. After this, you work in the dashboard.
-
-The commands are for **Ubuntu 22.04 / 24.04 and Debian 12**. On another distribution, follow the
-same steps and use [the raw binary](#other-linux-install-the-raw-binary) in Step 3.
-
-## Before you start
-
-You need:
-
-| | |
-|---|---|
-| A Linux server with `systemd` | any VPS; **1 GB of RAM or more** if apps are built on the box |
-| SSH access with `sudo` | every command below runs over SSH |
-| A domain whose DNS you control | for the dashboard (optional) and for your apps |
-| Your own public IP address | only if you'll put the dashboard on a hostname (`curl -s https://ifconfig.me`) |
-
-> **Why can't Mooring install all of this itself?** The running service is deliberately
-> **unprivileged**: it can't install packages, edit host DNS or grant capabilities, so a
-> compromised dashboard can't either. Everything that needs root is a one-time step you run here.
-
-## Step 1. Open ports 80 and 443
-
-Mooring's edge serves HTTPS on **443** and needs **80** to get certificates from Let's Encrypt.
-
-- **Cloud firewall** (AWS security group, Lightsail networking, Hetzner/DigitalOcean firewall):
-  allow inbound **TCP 22, 80 and 443**.
-- **`ufw` on the server** (only if you use it; allow SSH first, or you lock yourself out):
-
-  ```bash
-  sudo ufw allow OpenSSH
-  sudo ufw allow 80/tcp
-  sudo ufw allow 443/tcp
-  sudo ufw enable
-  ```
-
-**Check:** `sudo ufw status` lists 22, 80 and 443 (or your cloud console shows the three rules).
-
-## Step 2. Install Docker
-
-Install Docker **before** Mooring: the Mooring package adds its service user to the `docker` group,
-and it can only do that if the group already exists.
-
-If these already print versions (Compose `v2.x`), skip to Step 3:
-
-```bash
-docker --version
-docker compose version     # note the space: the v2 Compose plugin, not docker-compose
-docker buildx version
-```
-
-Otherwise install the engine with the Compose and Buildx plugins from Docker's own repository
-(Mooring needs all three: it builds images with BuildKit):
-
-```bash
-# 1. Docker's signing key
-sudo apt update
-sudo apt install -y ca-certificates curl
-sudo install -m 0755 -d /etc/apt/keyrings
-sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-sudo chmod a+r /etc/apt/keyrings/docker.asc
-
-# 2. Docker's repository
-sudo tee /etc/apt/sources.list.d/docker.sources >/dev/null <<EOF
-Types: deb
-URIs: https://download.docker.com/linux/ubuntu
-Suites: $(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")
-Components: stable
-Architectures: $(dpkg --print-architecture)
-Signed-By: /etc/apt/keyrings/docker.asc
-EOF
-sudo apt update
-
-# 3. The engine and the two plugins
-sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-```
-
-On **Debian**, replace both `ubuntu` above with `debian`. Other distributions:
-<https://docs.docker.com/engine/install/>.
-
-**Check:** the three commands at the top of this step print versions, and `docker compose
-version` says `v2.x`.
-
-## Step 3. Install Mooring
-
-Add Mooring's signed APT repository once, then install. Updates then come from the same repository
-(see [Keep Mooring up to date](#keep-mooring-up-to-date)), and every download is signature-checked:
-
-```bash
-curl -fsSL https://daboss2003.github.io/mooring/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/mooring.gpg
-echo "deb [signed-by=/usr/share/keyrings/mooring.gpg] https://daboss2003.github.io/mooring stable main" | sudo tee /etc/apt/sources.list.d/mooring.list
-sudo apt update && sudo apt install -y mooring
-```
-
-<details>
-<summary>Or install the <code>.deb</code> file directly (no repository)</summary>
-
-```bash
-cd /tmp       # a folder apt's sandbox can read (a home dir gives a harmless "unsandboxed" note)
-ARCH=$(dpkg --print-architecture)
-TAG=$(curl -fsSL https://api.github.com/repos/daboss2003/mooring/releases/latest | grep -oP '"tag_name":\s*"\K[^"]+')
-curl -fsSLO "https://github.com/daboss2003/mooring/releases/download/${TAG}/mooring_${TAG#v}_linux_${ARCH}.deb"
-sudo apt install -y "./mooring_${TAG#v}_linux_${ARCH}.deb"
-```
-
-Fedora / RHEL: the same release has `mooring_<version>_linux_<arch>.rpm`
-(`sudo dnf install ./mooring_<version>_linux_amd64.rpm`).
-</details>
-
-The package creates the `mooring` service user, its folders (`/etc/mooring`, `/var/lib/mooring`,
-`/var/lib/mooring-apps`, `/var/lib/caddy`), a config template, and the systemd service. It does
-**not** start the service: that happens in Step 8, once the config exists. The service user is also
-added to the `adm` group, which lets [security logs](./security-logs.md) (on by default) read the
-host's auth and Fail2Ban logs.
-
-**Check:** `mooring version` prints a version, and `systemctl list-unit-files mooring.service`
-shows the service (disabled for now).
-
-## Step 4. Install Caddy, the HTTPS edge
-
-Mooring runs its own copy of [Caddy](https://caddyserver.com) for ports 80/443 and certificates. It
-must be **Caddy's official build, version 2.11 or later**. Ubuntu's and Debian's own `caddy`
-package is too old (Ubuntu ships 2.6.2) and can't take the DNS plugins wildcard certificates need,
-so don't use `apt install caddy` on its own.
-
-1. See whether a Caddy is already there:
-
-   ```bash
-   caddy version 2>/dev/null || echo "no caddy"
-   ```
-
-   | It prints | Do this |
-   |---|---|
-   | `no caddy` | go on to 2 |
-   | `v2.11…` or later (official builds start with `v`) | go on to 2 |
-   | `2.6.2`, anything without a leading `v`, or below `v2.11` | go on to 2 — setup upgrades it in place |
-
-2. Let Mooring install the official Caddy and prepare the host. Without `--yes` it only prints what
-   it would do; read it, then apply:
-
-   ```bash
-   sudo mooring setup          # the plan
-   sudo mooring setup --yes    # apply it
-   ```
-
-   This installs Caddy from Caddy's official repository, or upgrades an older Caddy in place from
-   that repository, turns off the separate `caddy` service that package brings (Mooring supervises
-   its own Caddy, and the packaged service would take ports 80/443), and caps Docker's container
-   logs so they can't fill the disk. Capping the logs restarts Docker, which is why you do this
-   before deploying any app.
-
-   If the upgrade can't run (another apt process holds its lock, or Caddy's repository can't be
-   reached), setup prints a warning, keeps the current Caddy and carries on with the other steps.
-   Run `sudo mooring setup --yes` again once apt is free.
-
-   Setup reads `/etc/mooring/config.yaml` when it exists. With `edge.mode: external` (your own
-   proxy fronts Mooring), setup doesn't install, upgrade or turn off Caddy or nginx, or their
-   services: write that config (Step 6) before you run setup. With no config file yet, setup
-   prepares the default managed edge as described above. If the file exists but doesn't load,
-   setup leaves Caddy and nginx alone until it does: `sudo mooring doctor` shows the error.
-
-**Check:**
-
-```bash
-caddy version              # v2.11 or later
-systemctl is-enabled caddy # disabled (or "not-found")
-```
-
-After a package upgrade replaces Caddy or nginx, Mooring restarts its own copy on the updated files
-within a few minutes. A Caddy that Mooring starts again uses the `ip_allowlist` in force for the
-dashboard hostname, including one applied by a reload.
-
-When `edge.dns01` is set for a namespace, Mooring installs a Caddy build with that DNS provider's
-plugin as `/var/lib/mooring/bin/caddy` and runs the edge from it. The Caddy package you installed
-stays as the fallback. This needs outbound HTTPS to `caddyserver.com`. See
-[DNS-01 and the Caddy DNS plugin](./edge-and-tls.md#dns-01-and-the-caddy-dns-plugin).
-
-## Step 5. Create your master key and password
-
-Run these and keep the output for Step 6. Run them over SSH only, never in a browser.
-
-```bash
-mooring gen-key            # the master key that encrypts your stored secrets
-mooring hash-password      # asks for your dashboard password, prints its hash
-mooring gen-totp           # optional, recommended: two-factor sign-in (shows a QR code to scan)
-```
-
-> **Back up the master key now**, somewhere off this server. It's what decrypts your stored
-> secrets: lose it and they can't be recovered.
-
-## Step 6. Write the config file
-
-`/etc/mooring/config.yaml` is the only file you edit by hand. Open it:
-
-```bash
-sudo mooring config edit
-```
-
-The file doesn't exist yet, so the command offers to start from the template
-(`/usr/share/mooring/config.example.yaml`); answer `y`. It opens the template in your editor
-(`$EDITOR`, else `nano` or `vi`), checks what you saved, and creates the file only when it is
-valid. A mistake is shown with its line and a hint, and you can edit again.
-
-Make it look like this, pasting in your values from Step 5:
-
-```yaml
-# /etc/mooring/config.yaml
-bind_addr: "127.0.0.1:9000"          # the dashboard listens on this server only
-
-encryption_key: "<from mooring gen-key>"
-
-ip_allowlist:                         # who may open the dashboard
-  - "127.0.0.1/32"                    # needed for the SSH tunnel (Step 9)
-  - "::1/128"
-  # - "203.0.113.10/32"               # your own IP, only if you add admin.hostname below
-
-auth:
-  username: "operator"
-  password_hash: "<from mooring hash-password>"
-  # totp_secret: "<from mooring gen-totp>"
-
-edge:
-  mode: "managed"                     # Mooring runs the HTTPS edge for you
-  acme_email: "you@example.com"       # Let's Encrypt's contact for your certificates
-  acme_ca: "https://acme-v02.api.letsencrypt.org/directory"
-
-data_dir: "/var/lib/mooring"
-```
-
-| Setting | What to put | Required |
-|---|---|---|
-| `bind_addr` | keep `127.0.0.1:9000`. It must be loopback: the edge, or your SSH tunnel, is the only way in | yes |
-| `encryption_key` | the output of `mooring gen-key` | yes |
-| `ip_allowlist` | keep both loopback lines: requests through an SSH tunnel come from `127.0.0.1`, and anything not listed gets a plain 404, even the tunnel. Add your own IP only if you put the dashboard on a hostname | yes, at least one entry |
-| `auth.username` / `auth.password_hash` | your login, the hash from `mooring hash-password` | yes |
-| `auth.totp_secret` | the secret from `mooring gen-totp` | no, but strongly recommended |
-| `edge.mode` | `managed` | yes |
-| `edge.acme_email` | an email address you read | yes |
-| `edge.acme_ca` | Let's Encrypt's directory, exactly as above. (Testing? `https://acme-staging-v02.api.letsencrypt.org/directory` issues untrusted test certificates without Let's Encrypt's rate limits) | yes, Mooring won't start without it |
-| `data_dir` | keep `/var/lib/mooring` | yes |
-
-Want the dashboard on its own address instead of the SSH tunnel? Add `admin.hostname` now or
-later: see [Put the dashboard on its own hostname](#optional-put-the-dashboard-on-its-own-hostname).
-
-`config edit` creates the file owned by `root:mooring` with mode `0640`. Mooring refuses to start
-if anyone but root can write it, or if it's readable by anyone outside the `mooring` group. If you
-created the file another way (`sudo cp /usr/share/mooring/config.example.yaml /etc/mooring/config.yaml`
-and an editor), set the owner and mode yourself:
-
-```bash
-sudo chown root:mooring /etc/mooring/config.yaml
-sudo chmod 0640 /etc/mooring/config.yaml
-```
-
-**Check:** `sudo mooring config check` prints `OK: /etc/mooring/config.yaml is valid`, and
-`sudo ls -l /etc/mooring/config.yaml` shows `-rw-r----- 1 root mooring`. When the file is
-readable by root only, or belongs to another group than `mooring`, the check refuses it (exit
-status `78`) and prints the `chown` and `chmod` command above. It also refuses a file in a
-directory the `mooring` user cannot enter, and prints the command for the directory.
-
-## Step 7. Point DNS at the server
-
-Skip this for now if you'll use the SSH tunnel and have no app yet: come back when you give an app
-a domain.
-
-At your DNS provider, add an **A** record (and **AAAA** if the server has IPv6) pointing at the
-server's public IP for:
-
-- the dashboard's hostname, if you set `admin.hostname` (e.g. `admin.example.com`);
-- each app hostname, or one wildcard record `*.<base_domain>` if you use
-  [`edge.base_domain`](./edge-and-tls.md#subdomain-namespaces-colocating-apps-under-one-apex).
-
-**Using Cloudflare?** Set every record to **DNS only** (the grey cloud), not proxied. Mooring issues
-and serves its own certificates, and Cloudflare's free certificate doesn't cover names two levels
-deep, such as `shop.app.example.com`.
-
-**Check:** `dig +short admin.example.com` prints the server's IP. Mooring requests a hostname's
-certificate only once the name resolves to this server.
-
-## Step 8. Start Mooring
-
-```bash
-sudo systemctl enable --now mooring
-sudo systemctl status mooring --no-pager     # → active (running)
-sudo -u mooring mooring verify-key           # → verify-key: OK — key matches the DB
-sudo mooring doctor                          # every line reads ok
-```
-
-Run `verify-key` as the `mooring` user: on a fresh install it creates the database, which must
-belong to the service. Use `sudo` for `systemctl`: without it, `systemctl enable` waits on a
-password prompt you never see.
-
-**Check:** `status` says `active (running)` and `doctor` has no `fail` lines. If Mooring doesn't
-start, the reason is in its log: `sudo journalctl -u mooring -n 50 --no-pager`. With a mistake in
-the config file the service logs one `ERROR` line and stays stopped: `sudo mooring config check`
-shows the line to fix; then `sudo systemctl start mooring`. The service also stays stopped, with
-one `ERROR` line and its `hint`, when the `mooring` user cannot read the config file, the file
-belongs to another group, `encryption_key` does not match the database, or `setup.enabled` is set
-without a working sandbox. With a missing config file, or a required directory that is missing
-or not writable, the service logs the `ERROR` line and systemd starts it again every 2 seconds.
-See [Troubleshooting](#troubleshooting).
-
-## Step 9. Open the dashboard
-
-**Through an SSH tunnel** (works right away). On your own computer:
-
-```bash
-ssh -L 9000:127.0.0.1:9000 <you>@<server>
-```
-
-then open <http://127.0.0.1:9000> and sign in with the username and password from Step 5.
-
-**On its own hostname**, if you set it up: open `https://admin.example.com`.
-
-You're done. **Next: [Deploy your first app →](./first-steps.md)**
+How to take a fresh Ubuntu or Debian server to a running Mooring with a dashboard you can sign in
+to. Every command says where to run it: on the server (over SSH) or on your own computer.
+
+Previous: [Introduction](./introduction.md) · Next: [Deploy your first app](./first-steps.md) ·
+When a step fails: [Troubleshooting](./troubleshooting.md)
 
 ---
 
-## Optional: one wildcard certificate for all subdomains (DNS-01)
+## Before you start
 
-By default every hostname gets its own certificate over HTTP. Switch a domain to **one
-`*.<base_domain>` wildcard certificate** when you run many subdomains, when a name isn't reachable
-over HTTP, or when an app uses a [catch-all route](./edge-and-tls.md#catch-all-routes) (which
-requires one). This example uses **Cloudflare**. Mooring passes the token to the provider's
-[caddy-dns](https://github.com/orgs/caddy-dns/repositories) module as `api_token`, so a provider whose
-module takes other credentials (Route 53, for example) is refused; see
-[DNS-01 and the Caddy DNS plugin](./edge-and-tls.md#dns-01-and-the-caddy-dns-plugin).
+| You need | Detail |
+|---|---|
+| A Linux server with `systemd` | Ubuntu or Debian for the commands on this page. 64-bit x86 (`amd64`) or ARM (`arm64`). |
+| Memory | 900 MiB of RAM and swap together, or deploys are disabled. Under 2 GiB, add swap: [Small servers](#small-servers). |
+| SSH access with `sudo` | Every server command on this page is run over SSH. |
+| A domain whose DNS records you can edit | For the app hostnames, and for the dashboard when it gets its own hostname. |
+| An authenticator app on your phone | For two-factor sign-in. Optional. |
 
-1. **Create a Cloudflare API token** (never the Global API Key):
-   1. Cloudflare dashboard → your profile (top right) → **API Tokens** → **Create Token** → the
-      **Edit zone DNS** template → **Use template**.
-   2. **Permissions:** keep **Zone / DNS / Edit** and add **Zone / Zone / Read**.
-   3. **Zone Resources:** **Include / Specific zone /** your domain (the registered domain, e.g.
-      `example.com`, even when the wildcard is for `app.example.com`).
-   4. Optional: **Client IP Address Filtering → Is in →** every address this server calls out
-      from, IPv4 **and IPv6**: `curl -4 -s https://ifconfig.me` and `curl -6 -s https://ifconfig.me`
-      on the server. A server with IPv6 reaches Cloudflare's API over IPv6, and a token that lists
-      only the IPv4 address is refused (`Code 9109: Cannot use the access token from location`).
-   5. **Continue to summary → Create Token**, and copy it: it's shown once. Don't set an expiry:
-      Mooring renews the certificate with it.
-2. **Check the token** from the server, without leaving it in your shell history:
+On another distribution, follow [Other Linux: install the raw binary](#other-linux-install-the-raw-binary).
 
-   ```bash
-   read -rs CF_TOKEN    # paste, then Enter
-   curl -s -H "Authorization: Bearer $CF_TOKEN" https://api.cloudflare.com/client/v4/user/tokens/verify
-   unset CF_TOKEN
-   ```
+The service runs as the unprivileged user `mooring`. It cannot install packages or change the
+server's DNS, so the steps that need root are commands you run here.
 
-   It answers `"status": "active"`.
-3. **Add it to the config** (it lives only in this root-owned file):
+### How you will reach the dashboard
 
-   ```yaml
-   edge:
-     base_domain: app.example.com
-     dns01:
-       provider: cloudflare
-       api_token: "<the token>"
-   ```
+The dashboard is the web page you manage apps from. It listens on `127.0.0.1:9000` on the server
+and is not reachable from the internet. Choose one of two ways to open it. You can add the second
+later.
 
-4. **DNS:** a wildcard record `*.app.example.com` → the server (DNS only on Cloudflare), plus a
-   record for `app.example.com` itself if the base name serves a site (a wildcard never covers it).
-5. **Restart:** `sudo systemctl restart mooring`. On startup Mooring installs a Caddy build with the
-   Cloudflare plugin as `/var/lib/mooring/bin/caddy` (in the background; the edge stays up), restarts
-   the edge on it, and requests the wildcard. This takes a minute or two.
+| Way | What it needs | Use it when |
+|---|---|---|
+| SSH tunnel (default) | Nothing more than SSH. | You are the only operator, or you are starting out. |
+| Its own hostname over HTTPS | A DNS record, and the public IP addresses you will open it from. | Several people use it, or you want to open it without SSH. |
 
-**Check:**
+### DNS records
+
+A hostname reaches the server only after its DNS record points at the server's public IP address.
+Create the records at your DNS provider. A new record can take a few minutes to appear.
+
+| Record | When |
+|---|---|
+| `mooring.example.com  A  203.0.113.5` | The dashboard's hostname, when you choose that way. |
+| `app.example.com  A  203.0.113.5` | One per app hostname. You create these when you deploy an app. |
+
+Add an `AAAA` record when the server has an IPv6 address. With a CDN (a proxy service in front of
+the server, such as proxied Cloudflare records), set the dashboard's record to DNS only (not
+proxied): the dashboard checks the address of the connection, and behind a CDN that is the CDN's
+address.
+
+Check a record from your own computer:
+
+```console
+$ dig +short app.example.com
+203.0.113.5
+```
+
+### Firewall
+
+Open these ports to the internet in your provider's firewall, and in the server's own firewall
+when it has one.
+
+| Port | Used for |
+|---|---|
+| 22/tcp | SSH. |
+| 80/tcp | Certificate validation, and the redirect from `http://` to `https://`. |
+| 443/tcp | HTTPS. |
+| 443/udp | HTTP/3. Without it browsers use HTTP/2 over 443/tcp. |
+
+With `ufw` on the server, allow SSH first:
 
 ```bash
-sudo -u mooring /var/lib/mooring/bin/caddy list-modules | grep dns.providers.cloudflare
-sudo journalctl -u mooring --since "5 min ago" | grep -i wildcard
-# → edge: issuing a *.app.example.com wildcard cert via ACME DNS-01
+sudo ufw allow OpenSSH
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+sudo ufw allow 443/udp
+sudo ufw enable
 ```
 
-If the log says `edge: Caddy DNS plugin install failed` instead, the line carries the reason; the
-usual one is that the server can't reach `caddyserver.com` (allow outbound HTTPS to it). Mooring
-retries on its own, and `sudo mooring doctor` shows the plugin's state.
+Check: `sudo ufw status` lists the four rules. Open no other port. The dashboard port 9000 stays
+closed.
 
-## Optional: several domains on one server (namespaces)
+---
 
-Running more than one domain on one server, say production and staging? Declare **named
-namespaces** under `edge.base_domains`, each with its own optional `dns01`, and apps pick one by
-name. A namespace can also allow one app a [catch-all route](./edge-and-tls.md#catch-all-routes)
-with `catch_all: true` (it needs `dns01`):
+## The steps
 
-```yaml
-edge:
-  base_domains:
-    - name: prod
-      domain: app.example.com
-      dns01: { provider: cloudflare, api_token: "<token>" }
-      catch_all: true
-```
+Do them in this order. Each section ends with a check.
 
-Namespaces must not overlap (no domain inside another). See
-[namespaces](./definition-file.md#specedgebase_domain-namespaces).
+1. [Install Docker](#install-docker)
+2. [Install the Mooring package](#install-the-mooring-package)
+3. [Run setup](#run-setup)
+4. [Create the config file](#create-the-config-file)
+5. [Check the server](#check-the-server)
+6. [Start Mooring](#start-mooring)
+7. [Open the dashboard](#open-the-dashboard)
 
-## Optional: put the dashboard on its own hostname
+## Install Docker
 
-Instead of the SSH tunnel, Mooring can serve the dashboard over HTTPS at its own address:
+Run on the server. Install Docker before Mooring: the Mooring package adds its service user to the
+`docker` group, and the group must exist.
 
-1. In the config (`sudo mooring config edit`), add your own public IP to `ip_allowlist` (never a
-   catch-all such as `0.0.0.0/0`: Mooring refuses that) and set either:
+1. Follow Docker's instructions for the engine with the Compose and Buildx plugins:
+   <https://docs.docker.com/engine/install/ubuntu/> or
+   <https://docs.docker.com/engine/install/debian/>. Install the packages `docker-ce`,
+   `docker-ce-cli`, `containerd.io`, `docker-buildx-plugin` and `docker-compose-plugin`.
+2. Check all three:
 
-   ```yaml
-   admin:
-     hostname: "admin.example.com"     # a full name, or…
-   #  subdomain: admin                  # …admin.<edge.base_domain>, covered by your wildcard
+   ```console
+   $ docker --version
+   Docker version 27.3.1, build ce12230
+   $ docker compose version
+   Docker Compose version v2.29.7
+   $ docker buildx version
+   github.com/docker/buildx v0.17.1 3b943f4
    ```
 
-2. Turn on two-factor sign-in (`auth.totp_secret`): the login is now on the internet, behind your
-   allow-list.
-3. Point the name's DNS at the server ([Step 7](#step-7-point-dns-at-the-server)), then
-   `sudo systemctl restart mooring` (a reload isn't enough for `admin.*`).
+Success: the three commands print a version, and `docker compose version` (with a space) says
+`v2`. Your version numbers will differ.
 
-Later changes to `ip_allowlist` alone need only `sudo systemctl reload mooring`: the reload applies
-the list to the dashboard and to the edge route of the dashboard hostname. The log line
-`config reload: the edge serves the reloaded ip_allowlist for the dashboard hostname` confirms the
-edge took it.
+If it fails: [Installing and starting](./troubleshooting.md#installing-and-starting).
 
-Removing the `admin` block needs a restart. After a reload only, the edge still serves the
-dashboard hostname and refuses a list with an entry that admits every address (`0.0.0.0/0`,
-`::/0`): the previous list stays at the edge until the restart. See
-[`ip_allowlist` at the edge](./config-editing.md#ip_allowlist-at-the-edge).
+## Install the Mooring package
 
-| At the dashboard hostname you see | Cause |
+Run on the server.
+
+1. Add Mooring's signed APT repository and install the package:
+
+   ```bash
+   curl -fsSL https://daboss2003.github.io/mooring/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/mooring.gpg
+   echo "deb [signed-by=/usr/share/keyrings/mooring.gpg] https://daboss2003.github.io/mooring stable main" | sudo tee /etc/apt/sources.list.d/mooring.list
+   sudo apt update && sudo apt install -y mooring
+   ```
+
+2. Read what the installer prints:
+
+   ```text
+   Mooring installed. Next steps (over SSH):
+     1. Install Caddy:      sudo mooring setup --yes
+     2. Write the config:   sudo mooring config init
+     3. Check the host:     sudo mooring doctor
+     4. Start it:           sudo systemctl enable --now mooring
+   ```
+
+   These are the next four sections of this page.
+3. Check the install:
+
+   ```console
+   $ mooring version
+   mooring v0.35.0
+   ```
+
+The package creates:
+
+| What | Where |
 |---|---|
-| The page times out | Port 443 is closed in your provider's firewall, or the name's DNS record doesn't point at this server. |
-| A plain **404** | Your address isn't in `ip_allowlist`. |
-| A certificate error | Port 80 is closed, or the DNS record is proxied by a CDN, so the certificate could not be issued. |
+| The binary | `/usr/local/bin/mooring` |
+| The service user and group `mooring`, added to the groups `docker` and `adm` | |
+| The config directory (`root:mooring`, mode `0750`) | `/etc/mooring` |
+| The state directories (owned by `mooring`, mode `0700`) | `/var/lib/mooring`, `/var/lib/mooring-apps`, `/var/lib/caddy` |
+| The systemd unit, not enabled and not started | `/usr/lib/systemd/system/mooring.service` |
+| The example config file and the JSON Schemas | `/usr/share/mooring/` |
 
-The dashboard must be a subdomain, never the base domain itself. The SSH tunnel keeps working
-alongside it. Using **Connect with GitHub**? Set your OAuth App's callback to
-`https://<admin hostname>/github/callback`.
+The `adm` group lets Mooring read the server's sign-in logs for
+[security monitoring](./security-overview.md).
 
-## Optional: team members and roles
+To install without the repository, download `mooring_<version>_linux_amd64.deb` (or `_arm64.deb`)
+from the [latest release](https://github.com/daboss2003/mooring/releases/latest) into `/tmp` and
+run `sudo apt install ./mooring_<version>_linux_amd64.deb`. The same release has `.rpm` packages.
 
-The `auth:` block is your primary operator, always an **owner**. To let others in, add a `users:`
-list. Mint each entry the same way (`mooring hash-password`, optionally `mooring gen-totp`) and give
-it a **role**:
+If it fails: [Installing and starting](./troubleshooting.md#installing-and-starting).
+
+## Run setup
+
+Run on the server. `mooring setup` prepares the server for the edge: the web server (Caddy) that
+Mooring runs to serve your apps over HTTPS.
+
+1. Print the plan. Nothing changes:
+
+   ```bash
+   sudo mooring setup
+   ```
+
+2. Apply it:
+
+   ```bash
+   sudo mooring setup --yes
+   ```
+
+   On a fresh server the plan is:
+
+   ```text
+   Plan — 7 step(s):
+     1. add the Caddy apt repo + signing key
+     2. apt-get update
+     3. install caddy
+     4. disable the distro caddy.service (Mooring supervises its own child)
+     5. cap Docker container logs (json-file max-size=10m) in /etc/docker/daemon.json
+     6. restart docker to apply the log cap — BOUNCES running containers (run setup before deploying apps)
+     7. enable the mooring service (start on boot)
+   ```
+
+   It ends with `Done.`
+
+| Setup does | Detail |
+|---|---|
+| Installs Caddy | From Caddy's own APT repository. A Caddy older than 2.11 (the Ubuntu and Debian package is 2.6.2) is upgraded from that repository. |
+| Stops and disables `caddy.service` | Mooring starts its own Caddy process. The packaged service would hold ports 80 and 443. |
+| Caps Docker's container logs | Adds `max-size: 10m` and `max-file: 3` to `/etc/docker/daemon.json` (the old file is kept as `daemon.json.mooring.bak`) and restarts Docker. Running containers restart. |
+| Enables `mooring.service` | The service starts at boot. Setup does not start it now. |
+| Adds `mooring` to the `adm` group | Only when the user is not in it. |
+
+- `sudo mooring setup --l4 --yes` also installs nginx with its stream module and disables
+  `nginx.service`. You need it only for [the L4 load balancer](#the-l4-load-balancer).
+- Setup never changes the server's DNS settings or its firewall.
+- Setup uses `apt-get`. On a server without it, setup prints a message and changes nothing.
+- When the Caddy upgrade cannot run (another `apt` process holds the lock), setup prints a
+  `WARNING`, keeps the current Caddy and continues. Run it again later.
+
+Check:
+
+```console
+$ caddy version
+v2.11.0 h1:…
+$ systemctl is-enabled caddy
+disabled
+$ systemctl is-enabled mooring
+enabled
+```
+
+If it fails: [Installing and starting](./troubleshooting.md#installing-and-starting).
+
+## Create the config file
+
+Run on the server. `/etc/mooring/config.yaml` holds Mooring's own settings: the master key, your
+sign-in, who may open the dashboard, and the edge's settings. `mooring config init` asks a few
+questions and writes it.
+
+```bash
+sudo mooring config init
+```
+
+It asks, in this order:
+
+| Question | What to answer |
+|---|---|
+| `Owner username [operator]:` | The name you sign in with. Enter keeps `operator`. |
+| `Password (at least 12 characters; it is not shown):` then `Confirm password:` | Your dashboard password. Only its hash is stored. |
+| `Two-factor sign-in with an authenticator app? (Y/n):` | Enter for yes. It shows a QR code: scan it with the app, then type the 6-digit code at `Code from the app (6 digits):`. |
+| `Email address for the certificate authority's account (Let's Encrypt):` | An address you read. Let's Encrypt issues the HTTPS certificates. |
+| `Choice [1]:` under `How the dashboard is opened:` | `1` for the SSH tunnel, `2` for a hostname. With `2` it asks for the hostname and the IP addresses allowed to open it. |
+| `Base domain for the apps' subdomains, for example apps.example.com (blank: none):` | Enter for none. See [base domains](./edge-and-tls.md#use-a-base-domain-and-subdomains). |
+
+A run that chooses the SSH tunnel:
+
+```text
+$ sudo mooring config init
+This writes /etc/mooring/config.yaml: a new encryption key, the owner's sign-in and the edge's settings.
+Nothing is written before the last answer. Ctrl-C stops without writing.
+
+Owner username [operator]:
+Password (at least 12 characters; it is not shown):
+Confirm password:
+Two-factor sign-in with an authenticator app? (Y/n):
+
+The secret below is shown once, here. Anyone who sees it can make your codes: add it to the app now.
+Scan this with your authenticator app:
+[QR code]
+
+Or add it manually:
+otpauth://totp/Mooring:operator?secret=<SECRET>&issuer=Mooring&algorithm=SHA1&digits=6&period=30
+
+Code from the app (6 digits): 123456
+  Code accepted.
+Email address for the certificate authority's account (Let's Encrypt): you@example.com
+
+How the dashboard is opened:
+  1  through an SSH tunnel; it is not reachable from the internet
+  2  at its own hostname over HTTPS, from the IP addresses you list (the SSH tunnel works too)
+Choice [1]:
+Base domain for the apps' subdomains, for example apps.example.com (blank: none):
+/etc/mooring/config.yaml created (uid 0, gid 998, mode 0640)
+
+Back up the encryption key now: the encryption_key line of /etc/mooring/config.yaml (readable by root).
+Keep a copy off this server. Without it the secrets Mooring stores and its backups cannot be read.
+It is not printed here.
+
+Next:
+  sudo mooring doctor
+  sudo systemctl enable --now mooring
+
+The dashboard: on your own computer run
+  ssh -L 9000:127.0.0.1:9000 <you>@<server>
+then open http://127.0.0.1:9000 and sign in with the username and password you chose.
+```
+
+The file it writes (secrets replaced here):
+
+```yaml
+# yaml-language-server: $schema=https://daboss2003.github.io/mooring/schema/config.schema.json
+encryption_key: "<generated master key>"
+
+ip_allowlist:
+  - "127.0.0.1/32"
+  - "::1/128"
+
+auth:
+  username: "operator"
+  password_hash: "<hash of your password>"
+  totp_secret: "<generated two-factor secret>"
+
+edge:
+  acme_email: "you@example.com"
+  acme_ca: "https://acme-v02.api.letsencrypt.org/directory"
+```
+
+- `encryption_key` is the master key. It encrypts the secrets Mooring stores and its backups.
+- `ip_allowlist` lists the addresses that may open the dashboard. The two entries are the
+  server's own (loopback) addresses, `127.0.0.1` and `::1`: an SSH tunnel arrives from them.
+- A setting that is not in the file uses its default. Every setting is in the
+  [`config.yaml` reference](./host-file.md).
+
+With choice `2` the wizard prints `This session comes from <address>.` and offers that address for
+`ip_allowlist`. It writes the addresses you give after the two loopback entries, and an `admin`
+block with the hostname.
+
+Rules of the wizard:
+
+- It needs root and a terminal. It takes no answers from arguments, the environment or a pipe.
+- It never overwrites. When the file exists it stops with
+  `/etc/mooring/config.yaml already exists: edit it with sudo mooring config edit`.
+- It writes nothing before the last answer. Ctrl-C stops it and creates no file.
+- The file is created as `root:mooring`, mode `0640`. The service reads it through the `mooring`
+  group.
+- After a wrong code it offers `skip` to continue without two-factor sign-in.
+- On a server with under 2 GiB of RAM and swap together it adds the lines described in
+  [Small servers](#small-servers) and prints the commands that add a swap file.
+
+**Back up the master key now.** Show it, and store the value outside this server, for example in a
+password manager:
+
+```bash
+sudo grep '^encryption_key' /etc/mooring/config.yaml
+```
+
+Without the key, stored secrets and backups cannot be read, on this server or on a new one.
+
+Check:
+
+```console
+$ sudo mooring config check
+OK: /etc/mooring/config.yaml is valid
+warning: security_logs: no archive.s3 configured — security logs are kept only on this host (14 days)
+```
+
+The warning is expected until you set up [S3 buckets](#s3-buckets-for-backups-and-security-logs).
+
+To change the file later, use `sudo mooring config edit`
+([Checking and editing `config.yaml`](./config-editing.md)). To write it without the wizard, see
+[Write the config file by hand](#write-the-config-file-by-hand).
+
+If it fails: [Config file problems](./troubleshooting.md#config-file-problems).
+
+## Check the server
+
+Run on the server. `mooring doctor` checks what Mooring needs and changes nothing.
+
+```bash
+sudo mooring doctor
+```
+
+Each line starts with a mark:
+
+| Mark | Meaning | What to do |
+|---|---|---|
+| `✓` | The check passed. | Nothing. |
+| `!` | A warning. Mooring starts and runs. | Read it. The line below it, after `→`, is the fix. |
+| `✗` | A failure. | Fix it before you start Mooring. The line after `→` is the command. |
+| `-` | The check was skipped. | Nothing. The line says why. |
+
+Before the first start the output looks like this (trimmed):
+
+```text
+  ✓ caddy            found at /usr/bin/caddy — v2.11.0, managed HTTPS edge (:80/:443 + ACME)
+  ✓ caddy conflict   no conflicting distro caddy.service
+  ✓ docker           found at /usr/bin/docker — container read/write plane
+  ✓ docker logs      container log rotation is configured
+  ✓ dns              host name resolution works
+  ✓ state dirs       state dirs exist, mooring-owned, in ReadWritePaths
+  ✓ 2fa (totp)       two-factor auth is enabled in the config
+  ! service          mooring.service is not running
+      → sudo systemctl enable --now mooring
+  - edge ports       not checked: mooring.service is not running
+  ✓ memory           3912 MiB of RAM and 0 MiB of swap
+  ! backups          backups are off: app data volumes and Mooring's own state are not backed up
+      → set backups.enabled: true and backups.s3 in /etc/mooring/config.yaml, then sudo systemctl restart mooring (docs/backup-and-recovery.md)
+  ✓ boot-enabled     mooring is enabled — it will start automatically after a reboot
+  ✓ run dir          /run/mooring is created by systemd when the service starts (RuntimeDirectory=)
+  ! socket-proxy     not answering on 127.0.0.1:2375 — the read plane (container view) is unavailable
+```
+
+A server where Mooring installed its own Caddy build (see
+[Edge certificates](./edge-certificates.md#the-caddy-build-with-the-dns-plugin)) also has the line
+`✓ caddy build      the Caddy build Mooring installed is a recorded build`.
+
+Before the first start these lines are expected:
+
+- `! service`, `! socket-proxy` and `! daemon match`: Mooring is not running yet.
+- `! backups` and `! security archive`: no S3 bucket is set. Both are optional.
+
+Fix every other `✗` line before you start Mooring. With a `✗` line doctor ends with
+``Run `sudo mooring setup` to review a fix plan, then `sudo mooring setup --yes` to apply it.``
+and exits with status `1`. Without one it ends with `Required prerequisites are present.`
+
+The lines that tell you whether the server is ready:
+
+| Line | What it reports |
+|---|---|
+| `config` | Only when `config.yaml` is missing (`!`) or refused (`✗`, with the lines to fix). |
+| `service` | Whether `mooring.service` runs. `✗` when it restarts in a loop or stopped on a refused config. |
+| `hostnames` | The hostnames `config.yaml` makes the edge request certificates for. |
+| `dns record` | Whether the dashboard hostname resolves to this server. `!` when it does not resolve, points elsewhere, or is proxied by a CDN. |
+| `edge ports` | Whether something accepts connections on ports 80 and 443 of this server. `✗` when Mooring runs and nothing does. |
+| `dashboard` | With a dashboard hostname: whether the edge answers for it with a valid certificate. `-` with `not checked: mooring.service is not running` while the service is not running. |
+| `memory` | RAM and swap. `!` under 900 MiB (deploys disabled), and under 2 GiB without swap or serial builds. |
+| `fail2ban` | `!` when Fail2Ban is installed: keep its jails away from ports 80 and 443. |
+| `backups` | Whether app data is backed up and whether a copy leaves the server. |
+| `backups bucket`, `archive bucket` | With an S3 block: whether the bucket exists and the key can list, write, read and delete. `✗` when the provider refuses the list or the write, and for the archive the read. |
+
+Behind a provider's NAT the server's public address is on none of its network interfaces. The
+`dns record` line then warns for a correct record and says so.
+
+Run doctor again after Mooring has started. More on its output:
+[Run doctor first](./troubleshooting.md#run-doctor-first).
+
+## Start Mooring
+
+Run on the server.
+
+1. Start the service and enable it at boot:
+
+   ```bash
+   sudo systemctl enable --now mooring
+   ```
+
+2. Check that it runs:
+
+   ```console
+   $ systemctl is-active mooring
+   active
+   $ sudo journalctl -u mooring -n 30 --no-pager | grep -e 'mooring serving' -e 'managed edge started'
+   … level=INFO msg="managed edge started" admin=unix//run/mooring/caddy-admin.sock
+   … level=INFO msg="mooring serving" bind=127.0.0.1:9000 edge_mode=managed db=/var/lib/mooring/mooring.db
+   ```
+
+3. Run `sudo mooring doctor` again. These lines are now `✓`:
+
+   ```text
+     ✓ service          mooring.service is running
+     ✓ edge ports       127.0.0.1:80 and 127.0.0.1:443 accept connections (the edge's ports)
+     ✓ run dir          /run/mooring present for the admin socket
+     ✓ socket-proxy     managed socket-proxy answering on 127.0.0.1:2375
+   ```
+
+   The first start pulls the image of the Docker socket proxy, the container Mooring reads
+   Docker's state through. `socket-proxy` can stay `!` for a minute.
+
+Success: `active`, the two log lines, and no `✗` line in doctor.
+
+If `systemctl is-active` prints `failed` or `activating`, read the service's last lines:
+
+```bash
+sudo journalctl -u mooring -n 50 --no-pager
+```
+
+The cause is one line with `level=ERROR`. Its `msg` is listed in
+[Installing and starting](./troubleshooting.md#installing-and-starting).
+
+## Open the dashboard
+
+### Through an SSH tunnel
+
+An SSH tunnel makes a port of the server reachable on your own computer through your SSH
+connection.
+
+1. On your own computer, open the tunnel and leave the terminal open:
+
+   ```bash
+   ssh -L 9000:127.0.0.1:9000 <you>@<server>
+   ```
+
+   `<you>` and `<server>` are the user and address you use for SSH.
+2. In your browser, open <http://127.0.0.1:9000>.
+
+Success: the sign-in page (`Sign in to the ops dashboard.`). The tunnel works from any address, also after
+you add a hostname.
+
+If it fails: [Reaching the dashboard](./troubleshooting.md#reaching-the-dashboard).
+
+### At its own hostname
+
+Skip this when the tunnel is enough. When you chose `2` in the wizard, steps 2 and 3 are done.
+
+1. At your DNS provider, create the record for the hostname, pointing at the server
+   ([DNS records](#dns-records)).
+2. Find the public IP address you will open the dashboard from. On the server, without `sudo`, this
+   prints the address your SSH session comes from as its first field:
+
+   ```console
+   $ echo $SSH_CLIENT
+   203.0.113.10 51234 22
+   ```
+
+3. On the server, run `sudo mooring config edit`. Add that address to `ip_allowlist` and add the
+   `admin` block:
+
+   ```yaml
+   ip_allowlist:
+     - "127.0.0.1/32"
+     - "::1/128"
+     - "203.0.113.10"
+
+   admin:
+     hostname: "mooring.example.com"
+   ```
+
+   Save and close the editor. The command installs the file only when it is valid.
+4. Check the file:
+
+   ```console
+   $ sudo mooring config check
+   OK: /etc/mooring/config.yaml is valid
+   Certificates are requested for (plus one per app route with its own hostname):
+     mooring.example.com  the dashboard (admin.hostname)
+   ```
+
+5. Restart Mooring: `sudo systemctl restart mooring`. Your apps keep running.
+6. Run `sudo mooring doctor` and read the `dns record` and `dashboard` lines:
+
+   ```text
+     ✓ dns record       mooring.example.com resolves to 203.0.113.5 (this server)
+     ✓ dashboard        https://mooring.example.com/healthz answers through the edge (certificate from E7, valid until 2027-02-23)
+   ```
+
+7. Open `https://mooring.example.com`.
+
+Success: the sign-in page over HTTPS. The certificate can take a minute after the restart. A
+request to `http://mooring.example.com` is redirected to `https://`.
+
+- A request from an address that is not in `ip_allowlist` gets a plain `404`.
+- `ip_allowlist` cannot hold an entry that admits every address (`0.0.0.0/0`, `::/0`) while a
+  dashboard hostname is set.
+- The hostname cannot be a base domain (`edge.base_domain`) itself.
+- To change `ip_allowlist` later: `sudo mooring config edit`, then `sudo systemctl reload mooring`.
+  A change to `admin` needs a restart.
+- Turn on two-factor sign-in for a dashboard with a hostname: its sign-in page is reachable from
+  every address in the list.
+- `POST` requests under `/webhook/` on this hostname reach the dashboard from any address
+  ([webhooks](./gitops.md#turn-on-auto-deploy-and-the-webhook)).
+
+More: [Put the dashboard on its own hostname](./edge-and-tls.md#put-the-dashboard-on-its-own-hostname).
+If it fails: [Reaching the dashboard](./troubleshooting.md#reaching-the-dashboard).
+
+### Sign in
+
+1. Enter **Username** and **Password**.
+2. With two-factor sign-in, enter the current 6-digit code from the authenticator app in **TOTP**.
+3. Press **Sign in**.
+
+Success: the **Overview** page with the server's CPU, memory and disk.
+
+To add two-factor sign-in later, run `mooring gen-totp` on the server, scan the QR code, put the
+printed `totp_secret` under `auth:` with `sudo mooring config edit`, and run
+`sudo systemctl reload mooring`. Every session is signed out.
+
+Next: [Deploy your first app](./first-steps.md).
+
+---
+
+## Write the config file by hand
+
+The alternative to `mooring config init`. Run on the server.
+
+1. Generate the three values. Each command prints one line to paste:
+
+   ```console
+   $ mooring gen-key
+   encryption_key: "<44 characters>"
+   $ mooring hash-password
+   New password:
+   Confirm password:
+   password_hash: "$argon2id$v=19$…"
+   $ mooring gen-totp
+   totp_secret: "<32 characters>"
+   ```
+
+   `gen-totp` also prints a QR code to scan with the authenticator app. It is optional.
+2. Run `sudo mooring config edit`. The file does not exist, so it asks
+   `Start from /usr/share/mooring/config.example.yaml? (y)es / (n)o:`. Answer `y`.
+3. In the editor, replace the placeholders so the file reads:
+
+   ```yaml
+   bind_addr: "127.0.0.1:9000"
+
+   encryption_key: "<from mooring gen-key>"
+
+   ip_allowlist:
+     - "127.0.0.1/32"
+     - "::1/128"
+
+   auth:
+     username: "operator"
+     password_hash: "<from mooring hash-password>"
+     totp_secret: "<from mooring gen-totp>"
+
+   edge:
+     mode: "managed"
+     acme_email: "you@example.com"
+     acme_ca: "https://acme-v02.api.letsencrypt.org/directory"
+
+   data_dir: "/var/lib/mooring"
+   ```
+
+4. Save and close the editor. A mistake is shown with its line and a hint, and you can edit again.
+   The file is created only when it is valid, as `root:mooring`, mode `0640`.
+5. Check: `sudo mooring config check` prints `OK: /etc/mooring/config.yaml is valid`.
+
+| Key | Value |
+|---|---|
+| `bind_addr` | Keep `127.0.0.1:9000`. It must be a loopback address. |
+| `encryption_key` | The master key. Back it up outside the server. |
+| `ip_allowlist` | At least one entry. Keep both loopback entries for the SSH tunnel. |
+| `auth.username`, `auth.password_hash` | Required. |
+| `auth.totp_secret` | Optional. Leave the line out for password-only sign-in. |
+| `edge.mode` | `managed`: Mooring runs the edge. `external` is for a server with its own proxy ([managed and external mode](./edge-and-tls.md#managed-and-external-mode)). |
+| `edge.acme_email`, `edge.acme_ca` | Required with `managed`. For test certificates without rate limits use `https://acme-staging-v02.api.letsencrypt.org/directory`; browsers do not trust them. |
+| `data_dir` | Keep `/var/lib/mooring`. |
+
+Then continue at [Check the server](#check-the-server).
+
+## Small servers
+
+Deploys run `docker compose`, and a service with `build:` is built on the server. Both need memory.
+
+| RAM and swap together | What happens |
+|---|---|
+| Under 900 MiB | Deploys and builds are disabled. Monitoring, the dashboard and the edge run. The journal has `write plane disabled`, and the repository page shows `Write plane unavailable: … Deploy is disabled.` |
+| 900 MiB to 2 GiB | Deploys run. An image build can run out of memory. `mooring doctor` warns on its `memory` line. |
+| 2 GiB or more | No warning. |
+
+Add a 2 GiB swap file. Run on the server:
+
+```bash
+sudo fallocate -l 2G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+sudo systemctl restart mooring
+```
+
+Check: `sudo mooring doctor` shows `✓ memory` with the new amount of swap.
+
+On a server under 2 GiB, `mooring config init` writes these lines and turns no scan off:
+
+```yaml
+server:
+  # A deploy builds its services one at a time.
+  build_concurrency: serial
+  # The vulnerability scans run on this server. Uncomment a line to turn that scan off.
+  # image_scan_enabled: false
+  # host_scan_enabled: false
+```
+
+Options, with what each costs. Apply a change with `sudo systemctl restart mooring`.
+
+| Setting | Effect | Cost |
+|---|---|---|
+| Swap file (above) | More memory for builds. | Disk space; builds that swap are slow. |
+| `server.build_concurrency: serial` | A deploy builds one service at a time. The default `auto` does this with 1 or 2 CPUs. | A deploy with several built services takes longer. |
+| `server.image_scan_enabled: false` | No vulnerability scan of app images. | Known vulnerabilities in app images are not reported. |
+| `server.host_scan_enabled: false` | No vulnerability scan of the server's packages. | Known vulnerabilities in the server's packages are not reported. |
+| `docker.write_plane_min_mb: <MiB>` | Lowers the 900 MiB limit. | Builds and deploys can be killed for lack of memory. |
+
+The scans are described in [The Server tab](./server-tab.md). Symptoms of a server that is out of
+memory: [Small servers](./troubleshooting.md#small-servers).
+
+## S3 buckets for backups and security logs
+
+Two settings store data in an S3-compatible bucket. Both are optional.
+
+| Block in `config.yaml` | What is uploaded | Page |
+|---|---|---|
+| `backups.s3` | A daily encrypted backup of Mooring's own state, and with `backups.enabled: true` the backups of app data volumes. | [Backup and recovery](./backup-and-recovery.md) |
+| `security_logs.archive.s3` | Encrypted hourly segments of the security logs. | [Security logs](./security-logs.md#s3-archive) |
+
+Mooring never creates a bucket. Create it first.
+
+1. At your S3 provider, create the bucket. Use one bucket per block, or one bucket with a different
+   `prefix` for each.
+2. Create an access key that may do only this on the bucket: `s3:PutObject`, `s3:GetObject`,
+   `s3:ListBucket` and `s3:DeleteObject`. `backups.s3` uses `s3:GetObject` only to restore;
+   `security_logs.archive.s3` needs it for every upload.
+3. On the server, run `sudo mooring config edit` and add the block. Replace the bucket name, the
+   endpoint, the region and the two key values with your own:
+
+   ```yaml
+   backups:
+     enabled: true
+     s3:
+       bucket: "example-mooring-backups"
+       endpoint: "s3.eu-west-1.amazonaws.com"
+       region: "eu-west-1"
+       access_key_id: "<access key id>"
+       secret_access_key: "<secret access key>"
+       prefix: "mooring/"
+
+   security_logs:
+     archive:
+       s3:
+         bucket: "example-mooring-security-logs"
+         endpoint: "s3.eu-west-1.amazonaws.com"
+         region: "eu-west-1"
+         access_key_id: "<access key id>"
+         secret_access_key: "<secret access key>"
+         prefix: "mooring/"
+   ```
+
+4. Check the bucket before the restart:
+
+   ```console
+   $ sudo mooring doctor
+     ✓ backups bucket   bucket example-mooring-backups at s3.eu-west-1.amazonaws.com is reachable and writable
+     ✓ archive bucket   bucket example-mooring-security-logs at s3.eu-west-1.amazonaws.com is reachable and writable
+   ```
+
+5. Restart: `sudo systemctl restart mooring`.
+
+What checks the bucket:
+
+| Check | When | What it does on a problem |
+|---|---|---|
+| `mooring doctor` | When you run it. | `✗` for a missing bucket or a refused key, `!` when the endpoint cannot be reached or the key cannot delete. The line after `→` is the fix. |
+| Mooring at start | About 15 seconds after start, then every 10 minutes while the check fails. | Logs `s3 check: the bucket can't be used` with `problem` and `hint`, and raises one alert. The **Backups** and **Security logs** pages show the problem. |
+
+- Both checks list the bucket, then write the empty object `<prefix>mooring-check/write-test`,
+  read it back and delete it. The delete is sent also when the read fails.
+- A key that cannot read: `!` for `backups.s3` (uploads work, a restore from S3 does not), `✗`
+  for `security_logs.archive.s3` (the bucket is failing).
+- On a bucket with versioning each write test that works leaves one noncurrent version. When the
+  service writes the test object:
+  [The bucket check at start](./backup-and-recovery.md#the-bucket-check-at-start).
+- A bucket that works logs `s3 check: the bucket is usable`. An alert ends when a later check or
+  upload works.
+- While the backups bucket fails, backups are kept on the server only. While the archive bucket
+  fails, security logs are kept on the server only.
+- A missing bucket reads `bucket example-mooring-backups doesn't exist in eu-west-1`, with the fix
+  `create the bucket, or fix the name in config.yaml`.
+
+Every message and its fix: [Backups and S3](./troubleshooting.md#backups-and-s3).
+
+## The L4 load balancer
+
+Needed only for a service that does not speak HTTP on a public TCP or UDP port (DNS, MQTT, a
+database port). It is off by default.
+
+1. `sudo mooring setup --l4 --yes` installs nginx with its stream module and disables
+   `nginx.service`.
+2. `sudo mooring doctor --l4` adds the lines `nginx`, `nginx conflict`, `nginx stream` and
+   `port 53`. Fix every `✗`.
+3. Set `edge.l4_enabled: true` with `sudo mooring config edit`.
+4. `sudo systemctl restart mooring`. The journal has `managed L4 LB started`.
+5. Open each L4 route's `listen` port in the firewall.
+
+It runs only with `edge.mode: managed`. Routes, port 53 and keeping the client address are in
+[The L4 load balancer](./edge-proxies-and-load-balancing.md#the-l4-load-balancer).
+
+## Team members and roles
+
+`auth` is the owner. Add other sign-ins as a `users` list with `sudo mooring config edit`. Make
+each `password_hash` with `mooring hash-password` and each optional `totp_secret` with
+`mooring gen-totp`.
 
 ```yaml
 users:
   - username: "alice"
     password_hash: "<from mooring hash-password>"
-    totp_secret: "<from mooring gen-totp>"   # optional
-    role: deployer                           # owner | deployer | viewer
+    totp_secret: "<from mooring gen-totp>"
+    role: deployer
 ```
 
-| Role | Can |
+| `role` | May |
 |---|---|
-| **owner** | Everything: deploy, plus every admin action (delete apps, reveal secrets, run setup scripts, manage backups, connect repos/GitHub, rotate tokens, reclaim disk). |
-| **deployer** | Deploy, roll back, start/stop/restart, and edit an app's env, config files and scaling. **Not** the admin actions above. |
-| **viewer** | Read-only: apps, logs, metrics, events, status. |
+| `owner` | Everything, including connecting and deleting apps. |
+| `deployer` | Fetch, deploy, roll back, start, stop, restart and scale; edit an app's environment and config files; manage alert channels and rules. |
+| `viewer` | Read pages. No changes. |
 
-Roles are enforced on the server for every action. Users live in this root-owned file (there's no
-sign-up page); `sudo systemctl reload mooring` applies a change and signs everyone out once, so a
-removed user's sessions end at once.
+Apply with `sudo systemctl reload mooring`. A change to `auth` or `users` signs every session out.
 
-## Optional: non-HTTP services (DNS, MQTT) and the L4 load balancer
+## Editor support for the config file
 
-For a service on a privileged non-HTTP port, install nginx with the stream module, and set
-`edge.l4_enabled: true` in the config. The L4 load balancer runs only with `edge.mode: managed`;
-with `external`, `setup --l4` installs and disables nothing:
+`mooring config init` and the example file put this comment on the first line of `config.yaml`:
 
-```bash
-sudo mooring setup --l4 --yes
+```yaml
+# yaml-language-server: $schema=https://daboss2003.github.io/mooring/schema/config.schema.json
 ```
 
-Only for a DNS resolver on `:53`, free the port from `systemd-resolved` (Mooring never rewrites
-host DNS for you):
+An editor with the YAML language server uses it to complete key names and mark unknown keys.
 
-```bash
-printf '[Resolve]\nDNSStubListener=no\n' | sudo tee /etc/systemd/resolved.conf.d/no-stub.conf
-sudo systemctl restart systemd-resolved
-sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf   # the real upstreams, NOT stub-resolv.conf
-getent hosts github.com     # host DNS must still resolve
-```
-
-**Check:** `sudo mooring doctor --l4` has no `fail` lines.
-
-## Editing the config file (reload vs restart)
-
-Edit `/etc/mooring/config.yaml` with:
-
-```bash
-sudo mooring config edit
-```
-
-It opens the file in your editor, checks what you saved, and installs it only when it is valid.
-The previous file is kept as `/etc/mooring/config.yaml.last-good`. It then prints which of your
-changes need a reload and which need a restart. It runs neither. To check the file without
-editing it: `sudo mooring config check`.
-
-| You changed… | Apply with |
-|---|---|
-| `ip_allowlist`, `trust_proxy`, `trusted_proxies`, `auth` (`username`, `password_hash`, `totp_secret`), `users`, `retention.*` | `sudo systemctl reload mooring` |
-| Anything else: `encryption_key`, `bind_addr`, `edge.*` (incl. `base_domain`, `base_domains`, `dns01`, `l4_enabled`), `admin.*`, `github.*`, `alerting.*`, `security_logs.*`, `session.*`, `cookie.*`, `docker.*`, `protected_projects`, … | `sudo systemctl restart mooring` |
-
-- A restart applies everything. The dashboard is unavailable for a moment; your apps keep running.
-- A reload does not apply a restart-only setting.
-- A reload applies `ip_allowlist` to the dashboard and, when the dashboard has its own hostname, to
-  the edge route of that hostname. When Caddy refuses the new list the edge keeps the previous one
-  and the service logs a warning ([`ip_allowlist` at the edge](./config-editing.md#ip_allowlist-at-the-edge)).
-- `config edit` keeps the file's owner, group and mode. When the service will not start with them
-  it prints a warning with the `chown` and `chmod` command to run.
-- A reload checks the file first. With a refused file `systemctl reload mooring` fails and the
-  running service keeps its configuration.
-- A change to `auth` or `users` signs everyone out, so you sign in again with the new login or
-  factor.
-- A restart with a refused file does not loop: the service logs one `ERROR` line and stays stopped
-  (exit status `78`) until you fix the file and run `sudo systemctl start mooring`. The same holds
-  for a file the `mooring` user cannot read, a file of another group, an `encryption_key`
-  that does not match the database, and `setup.enabled` without a working sandbox. With a missing
-  file, or a required directory that is missing or not writable, the service exits with status
-  `1` and systemd starts it again every 2 seconds ([the log lines](./config-editing.md#start)).
-
-Full reference: [Checking and editing `config.yaml`](./config-editing.md).
+- `mooring config schema` prints the JSON Schema of `config.yaml`. `mooring config schema mooring`
+  prints the one for `mooring.yaml`, and `mooring config schema host` the one for the Host file.
+- The packages install the three schemas in `/usr/share/mooring/schema/`.
+- The schema is an editor aid. `sudo mooring config check` decides whether the file is valid.
 
 ## Keep Mooring up to date
 
-- **APT repository (Step 3):** `sudo apt-get update && sudo apt-get install --only-upgrade mooring`.
-  The package keeps the service enabled and restarts it on the new version. Before the restart
-  the new version checks `/etc/mooring/config.yaml`, as the `mooring` user and group when
-  `runuser` is installed. If it refuses the file, or the `mooring` user cannot read it, the service is not
-  restarted and the installer prints what to fix. A service that was running keeps running on the
-  previous version; a service that was not running stays stopped. Fix the file, then run
-  `sudo mooring config check` and `sudo systemctl restart mooring`. The package installs
-  `/etc/needrestart/conf.d/mooring.conf`: needrestart lists `mooring.service` as deferred and does
-  not restart it. The package upgrade restarts the service after the config check. A full
-  `sudo apt upgrade` also upgrades Docker when an update for it is available, which restarts Docker
-  and every container on the host.
-- **`.deb` file:** download the newer release the same way and `sudo apt install` it. To let the
-  dashboard's **Server tab** clean up old `.deb` files, download them into
-  `/var/lib/mooring/deb-cache` (create it with
-  `sudo install -d -o mooring -g mooring -m 0755 /var/lib/mooring/deb-cache`) and set
-  `server.deb_cache_dir: /var/lib/mooring/deb-cache` in the config.
+Run on the server:
+
+```bash
+sudo apt-get update && sudo apt-get install --only-upgrade mooring
+```
+
+Check: `mooring version` prints the new version and `systemctl is-active mooring` prints `active`.
+
+What the upgrade does:
+
+- The service stays enabled. The installer restarts it on the new version. Apps keep running.
+- Before the restart the new version checks `/etc/mooring/config.yaml`. When it refuses the file,
+  the service is not restarted and the installer prints
+  `mooring: NOT restarted. This version refuses /etc/mooring/config.yaml:` with what to fix. A
+  service that was running keeps running on the previous version.
+- After fixing the file: `sudo mooring config check`, then `sudo systemctl restart mooring`.
+- The package installs `/etc/needrestart/conf.d/mooring.conf`. needrestart lists `mooring.service`
+  and does not restart it.
+- `sudo apt upgrade` also upgrades Docker when an update is available. That restarts Docker and
+  every container on the server.
+- After a package upgrade replaces Caddy or nginx, Mooring restarts its own Caddy or nginx process
+  on the new files within a few minutes.
+
+Upgrading from a version before v0.35.0:
+
+- `http://` requests to apps are redirected to `https://` after the upgrade, without a deploy. To
+  keep plain HTTP on a route, set `redirect_http: false` on it in `mooring.yaml` and deploy
+  ([HTTP and HTTPS](./edge-and-tls.md#http-and-https)).
+- The upgrade changes the database. An older version does not start on it and logs
+  `database schema version … is newer than this binary's highest migration … (downgrade refused)`.
+  To go back to the older version, restore the
+  [backup](./backup-and-recovery.md#back-up-moorings-state) made before the upgrade.
+- On the first start, each deployed app's compose file is generated again from its stored
+  `mooring.yaml` and written to `/var/lib/mooring/compose/<slug>/docker-compose.yml`. The old
+  `docker-compose.yml` in the app's directory is removed. No container is stopped, started or
+  recreated. The log has `compose file moved out of the app directory, …` for each app.
+- An app whose stored `mooring.yaml` breaks a rule added in v0.35.0, or whose compose file can't be
+  generated again, keeps running. See
+  [apps Mooring can't start or deploy again](#apps-mooring-cant-start-or-deploy-again).
+- At every start, Mooring writes the `.dockerignore` files of each app with a `build` service again
+  from its deployed commit ([files and modes](./config-files-and-secrets.md#files-and-modes)).
+- An app with more than 1024 `generate` secrets, or more than 64 keypairs, keeps running. A deploy
+  of that file is refused ([secrets](./definition-file.md#secrets)).
+- An app's stored values can take at most 16 MiB. Values saved larger before the upgrade stay in
+  use up to 32 MiB and accept only changes that make them smaller; over 32 MiB they can't be read
+  ([size limit](./config-files-and-secrets.md#size-limit)).
+- An app with no stored values whose `.env` is refused, for example over a
+  [value limit](./config-files-and-secrets.md#value-limits) as Docker Compose reads the file, keeps
+  running and is listed as an app Mooring can't start (below), with the reason
+  `its .env is refused: …`.
+- The systemd unit has `OOMPolicy=continue`: when the kernel kills a child process for lack of
+  memory, Mooring and the edge keep running ([the systemd unit](./security.md#the-systemd-unit)).
+
+To upgrade from a `.deb` file, download the newer release and run `sudo apt install ./<file>.deb`.
+
+If it fails: [Upgrades](./troubleshooting.md#upgrades).
+
+### Apps Mooring can't start or deploy again
+
+At every start and after every deploy, Mooring checks each deployed app: its stored `mooring.yaml`
+against the rules this version enforces, and its compose file. An app with a problem keeps
+running, in one of three states:
+
+| State | Cause | Refused |
+|---|---|---|
+| Blocked by a rule | The stored `mooring.yaml` breaks a rule, and the compose file is missing or fails the compose check. | Start, restart, scaling, self-healing restarts, recreates and restores, scheduled tasks, certificate renewals and redeploys. |
+| Can't be deployed again | The compose file passes, and the stored `mooring.yaml` breaks a rule a deploy checks. | A deploy of this commit, or a rollback to it. With a rule on `spec.setup.produces`, a setup run fails when it captures that file. |
+| No compose file | No rule is broken, and the app has no usable compose file, or its env can't be passed to compose (a refused `.env`, stored values Mooring can't read). | The same as for **Blocked by a rule**. |
+
+- **Stop** works in every state. It stops the containers by project name, without the compose file or `.env`.
+- A per-copy **Start** or **Restart** of a service with several copies, and self-healing's restart
+  of one copy, work in every state. They act on one container by id, without the compose file.
+- v0.35.0 added these rules: a volume `source` can't be the app's directory (`.`), `.mooring` or a
+  path in it, or inside another `source`; no `$` in mount paths; a volume `name` has at least two
+  characters; server port `9001` can't be published; a setup `produces` file can't be one of
+  Mooring's files. See [volumes](./definition-file.md#volumes).
+
+The reasons an app has no usable compose file:
+
+| Reason | Fix |
+|---|---|
+| `its stored definition fails its integrity check (after a change of the master key, encryption_key, every stored definition does)` | Deploy the app. See [the master key and key rotation](./backup-and-recovery.md#the-master-key-and-key-rotation). |
+| `its stored definition can't be read by this version of Mooring` | Deploy the app. |
+| `there is no stored definition of its deployed version` | Deploy the app. |
+| `something in its app directory (a link, or a file where a directory goes, that a container may have left) is in the way of one of its mounts` | Remove it from `/var/lib/mooring-apps/<slug>/`, then deploy. A deploy names the path. |
+| `its compose file is missing` | Deploy the app. |
+| `its compose file can't be read: …`, `its compose file can't be written: …` | Fix the path under `/var/lib/mooring/compose/<slug>/` that the message names, then deploy. |
+| `its stored spec (from before mooring.yaml) can't be read`, `its stored spec (from before mooring.yaml) names another app` | An app created before `mooring.yaml`: connect its repository and deploy it. |
+| `its .env is refused: <message>` | The compose file is fine, and the app's `.env` is refused ([the `.env` file](./config-files-and-secrets.md#the-env-file-in-the-apps-directory)): over a value limit as Mooring reads it, or, for an app with no stored values, as Docker Compose reads it or as a file Mooring can't copy. Fix `/var/lib/mooring-apps/<slug>/.env` as the message says, or add the app's variables on the **Environment** page. A deploy alone does not fix it. |
+| `its stored environment can't be read: <message>` | The app's stored values are too large to read ([when the stored values can't be read](./config-files-and-secrets.md#when-the-stored-values-cant-be-read)). Roll them back to an earlier, smaller version on the **Environment** page. |
+| `its stored environment can't be read: a database or decryption error (the reason is in Mooring's log)` | Mooring can't read the app's stored values. Roll them back on the **Environment** page, or check the database and the master key (`encryption_key`). The reason is in Mooring's log: `sudo journalctl -u mooring \| grep 'env store'`. |
+| `its env file can't be written: <message>` | The env file for compose can't be made, for example a value with a NUL byte. Fix what the message names, in `.env` or on the **Environment** page. |
+
+When the record is checked again:
+
+- When Mooring starts, and at the end of each deploy of the app.
+- After a save or a rollback on the app's **Environment** page.
+- For **Blocked by a rule** and **No compose file**: after a **Start**, **Restart** or **Redeploy**
+  of the app or a service that works, paced or **all at once**. A per-copy action does not check it.
+- The last two checks are skipped while a deploy, a fetch or another app change is running on the
+  server. A deploy checks the record when it ends.
+
+For the last four reasons above, a deploy alone does not fix the app: fix `.env` or the
+**Environment** page.
+
+Where it shows:
+
+| Where | Blocked by a rule | Can't be deployed again | No compose file |
+|---|---|---|---|
+| Log at start | `level=ERROR msg="app can't be started or restarted: its deployed mooring.yaml breaks a rule this version of Mooring enforces; …"` | `level=WARN msg="app's deployed version can't be deployed again: …"` | `level=ERROR msg="app can't be started or restarted: <reason>; …"`, ending `are refused until it is deployed again`, `… until its .env is fixed`, `… until Mooring can read its stored environment` or `… until its variables are fixed` |
+| App page | **This app can't be started or restarted.** and each rule | **This version of the app can't be deployed again.**, the commit and each rule | **This app can't be started or restarted: <reason>.** |
+| `sudo mooring doctor` | `! app rules  app <slug> can't be started or restarted: …` | `! app rules  app <slug>'s deployed version can't be deployed again: …` | `! app rules  app <slug> can't be started or restarted: <reason>` |
+
+- A rule line in the log has `app`, `rule`, `where` (the line and key in `mooring.yaml`) and, with
+  several rules, `problems`. A no-compose-file line has `app`, and `detail` when the compose file
+  could not be generated again at start.
+- Doctor reads the record Mooring keeps in `<data_dir>/compose/<slug>/problems.json`. See
+  [the app rules lines](./cli.md#the-app-rules-lines).
+- For a refused `.env` or an env file that can't be written, the app page, doctor and a refused
+  action say to fix `.env` or the **Environment** page instead of deploying again.
+- For stored values Mooring can't read, the app page and doctor say to roll them back on the
+  **Environment** page: `… are refused until Mooring can read the app's stored environment: roll it back to an earlier, smaller version on its Environment page`,
+  or, after a database or decryption error,
+  `… roll it back to an earlier version on its Environment page, or check the database and the master key (encryption_key); the reason is in Mooring's log`.
+  A refused action says `<action> blocked: could not write the env file: <message>`.
+- A refused action says, for example:
+
+  ```text
+  this app's deployed mooring.yaml breaks a rule this version of Mooring enforces, at mooring.yaml line 16 (spec.compose.services.web.volumes[1].source): <rule>. Fix mooring.yaml and deploy it; stop still works
+  this app can't be started or restarted: its compose file is missing. Deploy it again (a deploy writes its compose file); stop still works
+  ```
+
+To fix a rule: change that line in `mooring.yaml`, push, then deploy the app. A deploy of a commit
+that fixes the file clears the state.
+
+Containers created before v0.35.0 from a `source` of `.`, `.mooring`, or a folder inside another
+`source`:
+
+- A start or restart of the app's containers can be refused by
+  [the start check](./security.md#the-start-check) with `not started: …` until the app is deployed
+  from the fixed `mooring.yaml`. The deploy stops such containers before it writes the new release,
+  and removes them once the new release has started.
+- A stopped container with a restart policy other than `no` counts as live for the start check.
+  Docker's own restart of a container (`restart:` in `mooring.yaml`) is not checked. Fix and deploy
+  such apps soon after the upgrade.
 
 ## Other Linux: install the raw binary
 
-No `.deb` or `.rpm`? Use the release tarball (it holds the binary and the systemd unit), then set
-up the service account and folders yourself (the package does this for you):
+For a distribution without `.deb` or `.rpm` packages. The release tarball holds the binary and the
+systemd unit. Run on the server:
 
 ```bash
 ARCH=amd64     # or arm64
@@ -552,12 +972,12 @@ cd /tmp
 curl -fsSLO "https://github.com/daboss2003/mooring/releases/download/${TAG}/mooring_${TAG#v}_linux_${ARCH}.tar.gz"
 tar -xzf "mooring_${TAG#v}_linux_${ARCH}.tar.gz" mooring deploy/systemd/mooring.service
 curl -fsSLO "https://raw.githubusercontent.com/daboss2003/mooring/${TAG}/deploy/nfpm/config.example.yaml"
-sudo install -m 0755 mooring /usr/local/bin/mooring     # the path the unit runs
+sudo install -m 0755 mooring /usr/local/bin/mooring
 
 sudo groupadd --system mooring
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin --gid mooring mooring
 sudo usermod -aG docker mooring
-sudo usermod -aG adm mooring             # security logs read the host's auth and Fail2Ban logs
+sudo usermod -aG adm mooring
 sudo install -d -o root    -g mooring -m 0750 /etc/mooring
 sudo install -d -o mooring -g mooring -m 0700 /var/lib/mooring
 sudo install -d -o mooring -g mooring -m 0700 /var/lib/mooring-apps
@@ -567,52 +987,43 @@ sudo install -m 0644 config.example.yaml /etc/mooring/config.example.yaml
 sudo systemctl daemon-reload
 ```
 
-Then continue at [Step 4](#step-4-install-caddy-the-https-edge) (install Caddy from
-<https://caddyserver.com/docs/install> on a non-Debian system: the official build, 2.11 or later),
-and in Step 6 run `sudo mooring config edit` as on a package install: it looks for the template at
-`/usr/share/mooring/config.example.yaml`, then at `/etc/mooring/config.example.yaml`.
+Then:
+
+1. Install Caddy 2.11 or later from <https://caddyserver.com/docs/install>, and stop its service:
+   `sudo systemctl disable --now caddy`. `mooring setup` works only with `apt-get`.
+2. Continue at [Create the config file](#create-the-config-file).
 
 When you upgrade the binary, install the release's `deploy/systemd/mooring.service` to
-`/etc/systemd/system/mooring.service` again and run `sudo systemctl daemon-reload`. A unit copied
-from a release before v0.34.0 restarts the service every 2 seconds on a refused config file and
-reloads without checking the file.
+`/etc/systemd/system/mooring.service` again and run `sudo systemctl daemon-reload`.
 
-## Troubleshooting
+## Uninstall
 
-| You see | Why | Fix |
-|---|---|---|
-| `edge.acme_ca: required in managed mode` | the config has no ACME issuer | add `edge.acme_ca` exactly as in [Step 6](#step-6-write-the-config-file), restart |
-| `ip_allowlist: empty …` | the allow-list has no entry | add `127.0.0.1/32` and `::1/128` |
-| `systemctl status mooring` says `failed` with exit status `78`; the log has `config.yaml is not valid; not starting` | the config file is refused. The service does not restart on its own | `sudo mooring config check` shows the line; fix it with `sudo mooring config edit`, then `sudo systemctl start mooring` |
-| The service restarts every 2 seconds (exit status `1`); the log has `config.yaml not found; not starting` | the file is missing | create it with `sudo mooring config edit`. The next start picks it up |
-| Exit status `78`; the log has `config.yaml can't be read; not starting` | the `mooring` user cannot read the file | `sudo chown root:mooring /etc/mooring/config.yaml && sudo chmod 0640 /etc/mooring/config.yaml`; then `sudo systemctl start mooring` |
-| `sudo mooring config check` prints `/etc/mooring/config.yaml can't be used by the service (user mooring): stat /etc/mooring/config.yaml: permission denied` (exit status `78`) | the `mooring` user cannot enter `/etc/mooring` | `sudo chown root:mooring /etc/mooring && sudo chmod 0750 /etc/mooring` |
-| Exit status `78`; the log has `config.yaml belongs to another group than the service's; not starting` | the file's group is not `mooring` | `sudo chown root:mooring /etc/mooring/config.yaml && sudo chmod 0640 /etc/mooring/config.yaml`; then `sudo systemctl start mooring` |
-| The service restarts every 2 seconds (exit status `1`); the log has `a required directory is missing or not writable; not starting` | `data_dir`, `<data_dir>-apps` or `/var/lib/caddy` is missing or not writable by the service, or a non-default `data_dir` is not in the unit's `ReadWritePaths` | make it writable by the `mooring` user and list it in `ReadWritePaths`. The next start picks it up (after a change to the unit: `sudo systemctl daemon-reload && sudo systemctl restart mooring`) |
-| `sudo mooring config check` prints `/etc/mooring/config.yaml is readable by root only (mode 0600): the service (user mooring) can't read it`, or `belongs to group id N, not to the service's group mooring` (exit status `78`) | the content is valid; the `mooring` user cannot use the file | `sudo chown root:mooring /etc/mooring/config.yaml && sudo chmod 0640 /etc/mooring/config.yaml` |
-| Exit status `78`; the log has `encryption_key does not match the database; not starting` | the key in the config is not the one the database was created with | put back that `encryption_key`, or restore the database that belongs to this key, then `sudo systemctl restart mooring` |
-| Exit status `78`; the log has `setup.enabled is set but this host has no working sandbox; not starting` | `setup.enabled: true` without a working sandbox | install what the sandbox needs, or set `setup.enabled: false`, then `sudo systemctl restart mooring` |
-| `mooring config check` prints `can't judge /etc/mooring/config.yaml as this user (the file belongs to another group)` | the command was run without `sudo` by a user outside the file's group | `sudo mooring config check` |
-| `systemctl reload mooring` fails | the config file is refused; the running service is unchanged | `sudo mooring config check`, fix the file, reload again |
-| After an upgrade: `mooring: NOT restarted. This version refuses /etc/mooring/config.yaml` | the new version refuses the file, or the `mooring` user cannot read it or it belongs to another group. A service that was running keeps running on the previous version | fix what the installer printed, `sudo mooring config check`, then `sudo systemctl restart mooring` |
-| The dashboard hostname times out | port 443 is closed in your provider's firewall, or the DNS record doesn't point at this server | open port 443 ([Step 1](#step-1-open-ports-80-and-443)); check `dig +short <name>` |
-| A plain **404** at the dashboard hostname | your address isn't in `ip_allowlist` | add it with `sudo mooring config edit`, then `sudo systemctl reload mooring` |
-| A certificate error at the dashboard hostname | port 80 is closed, or the DNS record is proxied by a CDN | open port 80; set the record to DNS-only |
-| A plain **404** at <http://127.0.0.1:9000> through the tunnel | the tunnel arrives from loopback, which isn't in `ip_allowlist` | add `127.0.0.1/32` and `::1/128`, then `sudo systemctl reload mooring` |
-| `bind_addr: must bind loopback only` | `bind_addr` is a public address | set `bind_addr: "127.0.0.1:9000"` |
-| `config: … must not be world-accessible` / `… group-writable` / `… owned by root` | the file's owner or mode is wrong | `sudo chown root:mooring /etc/mooring/config.yaml && sudo chmod 0640 /etc/mooring/config.yaml` |
-| `sudo systemctl enable` seems to hang | it's waiting on a password prompt you can't see | press Ctrl-C and run it with `sudo` |
-| `N: Download is performed unsandboxed as root …` during `apt install ./mooring….deb` | apt's sandbox user can't read your home folder | harmless (`dpkg -l mooring` confirms the install); download into `/tmp` to avoid it |
-| `caddy version` prints `2.6.2` (no leading `v`) | the distribution's old Caddy | `sudo mooring setup --yes` (it upgrades it to Caddy's official release) |
-| `Could not get lock /var/lib/dpkg/lock-frontend` (or `/var/lib/apt/lists/lock`) during `mooring setup --yes` | unattended-upgrades or another apt run is installing updates | wait for it to finish, then run `sudo mooring setup --yes` again |
-| Log: `edge: Caddy DNS plugin install failed`; wildcard names fail with `ERR_SSL_PROTOCOL_ERROR` | the server can't download the plugin build from `caddyserver.com` (the log line has the reason) | allow outbound HTTPS to `caddyserver.com`; Mooring retries on its own. `sudo mooring doctor` shows the plugin's state |
-| Log: `edge child exited: address already in use` | a packaged `caddy` or `nginx` service holds port 80/443 | `sudo mooring setup --yes` (it turns them off), or `sudo systemctl disable --now caddy nginx` |
-| Deploy: *the edge has not issued the TLS cert yet* | the hostname doesn't resolve to this server yet, or port 80 is closed | check [Step 7](#step-7-point-dns-at-the-server) (`dig +short <name>`) and [Step 1](#step-1-open-ports-80-and-443) |
-| `doctor`: `docker` **MISSING** | Docker isn't installed | [Step 2](#step-2-install-docker) |
-| Deploys fail to reach Docker after installing it | Docker was installed after Mooring, so `mooring` isn't in the `docker` group | `sudo usermod -aG docker mooring && sudo systemctl restart mooring` |
+Run on the server.
 
----
+1. Delete each app in the dashboard, or its containers and volumes stay on the server.
+2. Remove the Docker socket proxy container Mooring started:
 
-*The service's hardening (memory caps, sandboxing, network egress lock-down) is in [How it works &
-why it's safe](./architecture.md). Running your own Docker connection instead of the built-in one?
-Set `docker.external_proxy: true`; see [the CLI reference](./cli.md).*
+   ```bash
+   sudo docker compose -f /var/lib/mooring/socket-proxy/docker-compose.yml down
+   ```
+
+3. Remove the package. This stops and disables the service:
+
+   ```bash
+   sudo apt remove mooring
+   ```
+
+4. The package leaves the config and the data in place. To delete them, with the master key, every
+   stored secret and the local backups:
+
+   ```bash
+   sudo rm -rf /etc/mooring /var/lib/mooring /var/lib/mooring-apps /var/lib/caddy
+   ```
+
+5. Optional: remove the repository and its key:
+
+   ```bash
+   sudo rm /etc/apt/sources.list.d/mooring.list /usr/share/keyrings/mooring.gpg
+   ```
+
+Caddy, Docker and the `mooring` user are not removed.

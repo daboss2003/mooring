@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/daboss2003/mooring/internal/store"
 )
@@ -294,5 +295,69 @@ func TestUserAgentFromContext(t *testing.T) {
 	}
 	if got := storedUA(t, db, "none"); got != "" {
 		t.Errorf("none UA = %q", got)
+	}
+}
+
+// A request can put text in the target (the path of a refused request) and in the detail: both are
+// cut to a fixed size on a character boundary and marked, in the row and in what the sink gets. A
+// value that fits is stored as given.
+func TestTargetAndDetailStoredCut(t *testing.T) {
+	db := openDB(t)
+	l := New(db, nil)
+	var rec sinkRec
+	l.SetSink(rec.fn)
+	// "é" is two bytes: an odd prefix puts a character across each limit.
+	long := "/" + strings.Repeat("é", 32<<10)
+	if err := l.Log(context.Background(), Event{
+		Action: "allowlist_deny", Target: long, Detail: long,
+		IP: strings.Repeat("9", 4<<10), Actor: "a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var target, detail, ip string
+	if err := db.QueryRow(`SELECT target, detail, ip FROM events WHERE action = 'allowlist_deny'`).Scan(&target, &detail, &ip); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		got string
+		max int
+	}{"target": {target, maxTarget}, "detail": {detail, maxDetail}, "ip": {ip, maxIP}} {
+		if len(c.got) > c.max || len(c.got) < c.max-4 {
+			t.Errorf("%s stored with %d bytes, want just under %d", name, len(c.got), c.max)
+		}
+		if !strings.HasSuffix(c.got, cutMark) {
+			t.Errorf("%s is cut without the mark: …%q", name, c.got[max(0, len(c.got)-12):])
+		}
+		if !utf8.ValidString(c.got) {
+			t.Errorf("%s is cut inside a character", name)
+		}
+	}
+	evs := rec.all()
+	if len(evs) != 1 || evs[0].e.Target != target || evs[0].e.Detail != detail || evs[0].e.IP != ip {
+		t.Error("the sink got different values than the row")
+	}
+
+	// An action longer than its limit is cut too.
+	if err := l.Log(context.Background(), Event{Action: strings.Repeat("a", 4<<10)}); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT MAX(LENGTH(CAST(action AS BLOB))) FROM events`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n > maxAction {
+		t.Errorf("an action stored with %d bytes, limit %d", n, maxAction)
+	}
+
+	// Values at the limit, and a detail with a newline, are stored unchanged.
+	exactT, exactD := strings.Repeat("t", maxTarget), strings.Repeat("d", maxDetail-2)+"\n!"
+	if err := l.Log(context.Background(), Event{Action: "fits", Target: exactT, Detail: exactD}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT target, detail FROM events WHERE action = 'fits'`).Scan(&target, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if target != exactT || detail != exactD {
+		t.Error("a target or detail that fits was changed")
 	}
 }

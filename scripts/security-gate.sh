@@ -45,6 +45,11 @@ fuzz internal/opsclient FuzzValidateRelPath
 fuzz internal/web       FuzzSingleXFF
 fuzz internal/web       FuzzConfinedUnder
 fuzz internal/web       FuzzVerifyWebhookSig
+fuzz internal/compose   FuzzInterpolateValidate
+fuzz internal/compose   FuzzInterpolateLimit
+fuzz internal/compose   FuzzDotEnvBound
+fuzz internal/safefs    FuzzPaths
+fuzz internal/cfgfile   FuzzRender
 # Security logs: every line an app, the edge or a local user writes is hostile input.
 fuzz internal/siem/query  FuzzParse
 fuzz internal/siem/redact FuzzRedact
@@ -56,9 +61,14 @@ fuzz internal/siem/feeds  FuzzParseSpamhaus
 fuzz internal/siem/feeds  FuzzParseTor
 fuzz internal/siem/feeds  FuzzParseDShield
 fuzz internal/siem/feeds  FuzzDecodeSnapshot
+fuzz internal/siem/enrich FuzzOpenDB
 fuzz internal/siem/detect FuzzEvent
 fuzz internal/siem/detect FuzzPatternMine
 fuzz internal/edge        FuzzRenderBlocked
+fuzz internal/edge        FuzzNoticeFilter
+fuzz internal/edge        FuzzCaddySums
+fuzz internal/edge        FuzzCaddySumsSigned
+fuzz internal/edge        FuzzRenderRedirect
 fuzz internal/yamldiag    FuzzExplain
 
 hr "Phase-1 external static tools (run if installed)"

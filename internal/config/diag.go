@@ -264,5 +264,5 @@ func diffFields(a, b reflect.Value, prefix string, changed *[]string) {
 func yamlStrict(raw []byte, c *Config) error {
 	dec := yaml.NewDecoder(strings.NewReader(string(raw)))
 	dec.KnownFields(true)
-	return dec.Decode(c)
+	return yamldiag.Safe(func() error { return dec.Decode(c) })
 }

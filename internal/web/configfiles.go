@@ -16,6 +16,7 @@ import (
 	"github.com/daboss2003/mooring/internal/cfgstore"
 	"github.com/daboss2003/mooring/internal/compose"
 	"github.com/daboss2003/mooring/internal/monitor"
+	"github.com/daboss2003/mooring/internal/safefs"
 )
 
 type configFileView struct {
@@ -90,7 +91,9 @@ func legacyBindingViews(bs []cfgfile.Binding) []bindingView {
 	return out
 }
 
-// configDrift compares the on-disk file's sha to the last rendered sha.
+// configDrift compares the on-disk file's sha to the last rendered sha. The file is in the run dir, where
+// a container may have put a link, a FIFO or a huge file in its place: it is read with a cap, never
+// through a link, and only when it is a regular file. Anything else there is not the file Mooring wrote.
 func (s *Server) configDrift(app *monitor.App, f cfgstore.ConfigFile) string {
 	if app == nil || app.WorkingDir == "" {
 		return ""
@@ -98,8 +101,11 @@ func (s *Server) configDrift(app *monitor.App, f cfgstore.ConfigFile) string {
 	if f.RenderedSHA256 == "" {
 		return "not-rendered"
 	}
-	b, err := os.ReadFile(filepath.Join(app.WorkingDir, f.RelPath))
-	if err != nil {
+	b, err := safefs.ReadFileLimit(app.WorkingDir, f.RelPath, maxManagedFile)
+	switch {
+	case errors.Is(err, safefs.ErrSymlink), errors.Is(err, safefs.ErrNotRegular), errors.Is(err, safefs.ErrTooLarge), errors.Is(err, safefs.ErrNotDir):
+		return "host-edited"
+	case err != nil:
 		return "missing"
 	}
 	if sha256Hex(b) == f.RenderedSHA256 {
@@ -183,7 +189,7 @@ func (s *Server) handleConfigFilePreview(w http.ResponseWriter, r *http.Request)
 	for _, b := range bindings {
 		byKey[b.Key] = b
 	}
-	out, _, err := cfgfile.Render(tmpl, func(key string) (string, bool, error) {
+	out, _, err := cfgfile.Render(tmpl, boundedResolver(func(key string) (string, bool, error) {
 		b, ok := byKey[key]
 		if !ok {
 			return "", false, cfgfile.ErrUnknownBinding
@@ -194,7 +200,7 @@ func (s *Server) handleConfigFilePreview(w http.ResponseWriter, r *http.Request)
 		}
 		// Masked placeholder for secrets; structural stand-in for others.
 		return fmt.Sprintf("‹%s:%s›", kind, arg), kind == "secret", nil
-	})
+	}))
 	if err != nil {
 		http.Error(w, "preview error: "+err.Error(), http.StatusUnprocessableEntity)
 		return
@@ -270,7 +276,7 @@ func parseBindingsForm(s string) []cfgfile.Binding {
 // --- deploy-time materialization (plan §7.4) ---
 
 // materializeConfigFiles resolves + renders every managed config file for an app
-// and writes it atomically under run_dir with forced 0640/0600, recording the
+// and writes it atomically under run_dir with forced 0644/0600, recording the
 // rendered sha. It also enforces the cert-wait ordering gate. Any missing binding
 // key, unsafe value, or missing required cert is a HARD failure before `up`.
 func (s *Server) materializeConfigFiles(app *monitor.App, env compose.Env) error {
@@ -305,12 +311,12 @@ func (s *Server) materializeConfigFiles(app *monitor.App, env compose.Env) error
 			continue
 		}
 		for _, fn := range gatedCertFiles(cb.BindingName, files) {
-			p := filepath.Join(runDir, cb.SyncDirRel, fn)
-			if !confinedUnder(p, runDir) {
+			rel, err := runDirRel(filepath.Join(runDir, cb.SyncDirRel, fn), runDir)
+			if err != nil {
 				return fmt.Errorf("cert binding %q sync dir escapes the app directory", cb.BindingName)
 			}
-			fi, err := os.Lstat(p) // no-follow: a symlink doesn't satisfy the gate
-			if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			fi, err := safefs.Lstat(runDir, rel) // no link on the way, and a link doesn't satisfy the gate
+			if err != nil || !fi.Mode().IsRegular() {
 				return fmt.Errorf("cert binding %q (%s): required cert %s not present yet; deploy blocked (the managed edge issues it in M11)", cb.BindingName, cb.Hostname, fn)
 			}
 		}
@@ -323,9 +329,9 @@ func (s *Server) materializeConfigFiles(app *monitor.App, env compose.Env) error
 			return fmt.Errorf("config file %q: %w", f.Name, rerr)
 		}
 		dest := filepath.Join(runDir, f.RelPath)
-		// Symlink-resolving confinement (review #1): a parent-symlink can't
-		// redirect the write outside run_dir.
-		if !confinedUnder(dest, runDir) {
+		// atomicWrite refuses a link anywhere on the path (review #1); this only names the file when
+		// the stored path itself leads out of the run dir.
+		if _, err := runDirRel(dest, runDir); err != nil {
 			return fmt.Errorf("config file %q path escapes the app directory", f.Name)
 		}
 		// 0644 (world-readable): a managed config file is bind-mounted read-only INTO the
@@ -370,13 +376,15 @@ func gatedCertFiles(binding string, files []cfgstore.ConfigFile) []string {
 	return out
 }
 
-// bindingResolver builds the typed resolver for one file's bindings.
+// bindingResolver builds the typed resolver for one file's bindings. What it fills into the file is
+// bounded (boundedResolver), and an env that couldn't be built (envError) fails every env or secret
+// binding with its reason.
 func (s *Server) bindingResolver(app *monitor.App, env compose.Env, bindings []cfgfile.Binding, certByName map[string]cfgstore.CertBinding, runDir string) cfgfile.Resolver {
 	byKey := map[string]cfgfile.Binding{}
 	for _, b := range bindings {
 		byKey[b.Key] = b
 	}
-	return func(key string) (string, bool, error) {
+	return boundedResolver(func(key string) (string, bool, error) {
 		b, ok := byKey[key]
 		if !ok {
 			return "", false, cfgfile.ErrUnknownBinding
@@ -384,6 +392,11 @@ func (s *Server) bindingResolver(app *monitor.App, env compose.Env, bindings []c
 		kind, arg, err := cfgfile.ParseSource(b.Source)
 		if err != nil {
 			return "", false, err
+		}
+		if kind == "env" || kind == "secret" {
+			if err := envError(env); err != nil {
+				return "", false, err
+			}
 		}
 		switch kind {
 		case "env":
@@ -417,44 +430,35 @@ func (s *Server) bindingResolver(app *monitor.App, env compose.Env, bindings []c
 			return filepath.Join(runDir, cb.SyncDirRel, fn), false, nil
 		}
 		return "", false, cfgfile.ErrUnknownBinding
-	}
+	})
 }
 
-// atomicWrite writes data to dest via a temp file + fchmod + rename, confined
-// under runDir. After creating the parent chain it re-verifies no component is a
-// symlink and the dir still resolves under runDir (TOCTOU guard, review #1).
+// atomicWrite replaces dest, a path inside runDir, with a new file holding data, mode exactly mode:
+// written to a temporary file in the same directory, synced, and renamed over dest. Missing parent
+// directories are created 0755 (traversable: a cert_binding's directory is bind-mounted into a
+// container whose non-root user must enter it; the 0700 run dir keeps other host users out). A
+// symbolic link anywhere on the path — outside runDir or inside it, a parent or dest itself — fails the
+// write naming the path; nothing is written through it (see internal/safefs).
 func atomicWrite(dest string, data []byte, mode os.FileMode, runDir string) error {
-	dir := filepath.Dir(dest)
-	// 0755 (traversable): a DIR bind-mounted into a container (e.g. a cert_binding's
-	// dir) must be enterable by the container's non-root user. These are subdirs of the
-	// 0700 run dir, so other host users still can't reach them.
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	if err := noSymlinkComponents(dest, runDir); err != nil {
-		return err
-	}
-	if !confinedUnder(dir, runDir) {
-		return fmt.Errorf("destination directory escapes the app directory")
-	}
-	tmp, err := os.CreateTemp(dir, ".hmcfg-*")
+	rel, err := runDirRel(dest, runDir)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath) // no-op if the rename succeeded
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
+	// runDir itself is Mooring's own path: created if missing, as this always did.
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		return err
 	}
-	if err := tmp.Chmod(mode); err != nil {
-		tmp.Close()
-		return err
+	return safefs.WriteFile(filepath.Clean(runDir), rel, data, safefs.WriteOptions{Perm: mode, DirPerm: 0o755})
+}
+
+// runDirRel is dest relative to runDir, refused when dest is not lexically inside it (safefs then
+// refuses any link on the way).
+func runDirRel(dest, runDir string) (string, error) {
+	rel, err := filepath.Rel(filepath.Clean(runDir), filepath.Clean(dest))
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("destination directory escapes the app directory")
 	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, dest)
+	return rel, nil
 }
 
 func sha256Hex(b []byte) string {

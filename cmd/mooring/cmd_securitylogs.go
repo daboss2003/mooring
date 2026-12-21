@@ -253,7 +253,7 @@ func secLogsFetchCmd(ctx context.Context, args []string, stdout io.Writer) error
 	if err != nil {
 		return err
 	}
-	return secLogsFetch(ctx, cl, sc.Prefix, from, to, *outDir, stdout)
+	return secLogsFetch(ctx, cl, cl.Target(), sc.Prefix, from, to, *outDir, stdout)
 }
 
 // secLogsBucket is the part of *s3.Client fetch uses.
@@ -263,14 +263,15 @@ type secLogsBucket interface {
 }
 
 // secLogsFetch downloads every object (both .enc and .seal.json) whose hour overlaps [from, to)
-// to dir/<key without the prefix>.
-func secLogsFetch(ctx context.Context, b secLogsBucket, prefix string, from, to time.Time, dir string, w io.Writer) error {
+// to dir/<key without the prefix>. A failed request to the bucket (target names it) is reported as
+// s3.Explain's sentence and hint, not the provider's answer.
+func secLogsFetch(ctx context.Context, b secLogsBucket, target s3.Target, prefix string, from, to time.Time, dir string, w io.Writer) error {
 	if prefix != "" && !strings.HasSuffix(prefix, "/") {
 		return fmt.Errorf("security_logs.archive.s3.prefix %q must end with '/'", prefix)
 	}
 	objs, err := b.List(ctx, prefix+"v1/"+secLogsHourPrefix(from, to))
 	if err != nil {
-		return err
+		return explainS3("listing s3://"+target.Bucket+"/"+prefix+"v1/", err, target)
 	}
 	type want struct {
 		key, path string
@@ -309,6 +310,10 @@ func secLogsFetch(ctx context.Context, b secLogsBucket, prefix string, from, to 
 	var total int64
 	for _, x := range wants {
 		n, err := secLogsDownload(ctx, b, x.key, x.path, x.max)
+		var req *secLogsRequestError
+		if errors.As(err, &req) {
+			return explainS3("downloading s3://"+target.Bucket+"/"+x.key, req.err, target)
+		}
 		if err != nil {
 			return fmt.Errorf("%s: %w", x.key, err)
 		}
@@ -318,6 +323,12 @@ func secLogsFetch(ctx context.Context, b secLogsBucket, prefix string, from, to 
 	return nil
 }
 
+// secLogsRequestError is a failed request to the bucket (as opposed to an error of the local file).
+type secLogsRequestError struct{ err error }
+
+func (e *secLogsRequestError) Error() string { return e.err.Error() }
+func (e *secLogsRequestError) Unwrap() error { return e.err }
+
 // secLogsDownload writes one object to path (which must not exist), at most max bytes.
 func secLogsDownload(ctx context.Context, b secLogsBucket, key, path string, max int64) (int64, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -325,7 +336,7 @@ func secLogsDownload(ctx context.Context, b secLogsBucket, key, path string, max
 	}
 	body, size, err := b.Get(ctx, key)
 	if err != nil {
-		return 0, err
+		return 0, &secLogsRequestError{err}
 	}
 	defer body.Close()
 	if size > max {

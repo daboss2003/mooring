@@ -168,7 +168,7 @@ func (s *Server) footprintTargets() []serverinfo.Target {
 	if s.cfg.DataDir != "" {
 		t = append(t,
 			serverinfo.Target{Label: "Mooring data (DB, git deploy history, secrets, state)", Path: s.cfg.DataDir},
-			serverinfo.Target{Label: "App working dirs (repo clones, generated compose/Dockerfile)", Path: s.appsRoot()},
+			serverinfo.Target{Label: "App working dirs (repo checkouts, generated Dockerfiles)", Path: s.appsRoot()},
 		)
 	}
 	return t

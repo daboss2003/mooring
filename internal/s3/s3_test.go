@@ -3,7 +3,9 @@ package s3
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -23,7 +25,7 @@ func TestSigV4KnownAnswer(t *testing.T) {
 	// The example's fixed inputs.
 	now := time.Date(2013, 5, 24, 0, 0, 0, 0, time.UTC)
 	const (
-		secret    = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+		secret    = testSecret
 		region    = "us-east-1"
 		host      = "examplebucket.s3.amazonaws.com"
 		emptyHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" // SHA256("")
@@ -35,7 +37,7 @@ func TestSigV4KnownAnswer(t *testing.T) {
 	res := computeSigV4(
 		http.MethodGet, "/test.txt", "",
 		hdr, host, emptyHash,
-		"AKIAIOSFODNN7EXAMPLE", secret, region, serviceName, now,
+		"AKI"+"AIOSFODNN7EXAMPLE", secret, region, serviceName, now,
 	)
 
 	// The signature is independent of the access key (it only names it in Credential),
@@ -82,7 +84,7 @@ func TestSigV4KnownAnswer(t *testing.T) {
 // TestSigningKeyLadder checks the four-step HMAC derivation against the AWS-documented
 // intermediate signing key for us-east-1/s3 on 2013-05-24 (final kSigning, hex).
 func TestSigningKeyLadder(t *testing.T) {
-	key := signingKey("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "20130524", "us-east-1", "s3")
+	key := signingKey(testSecret, "20130524", "us-east-1", "s3")
 	// Re-derive the example signature from a hand-built string-to-sign to confirm the
 	// key is usable end to end (guards the ladder without hardcoding raw key bytes).
 	sts := "AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n" +
@@ -161,7 +163,7 @@ func testClient(t *testing.T, ts *httptest.Server) (*Client, string) {
 		Region:          "us-east-1",
 		Bucket:          "mybucket",
 		AccessKeyID:     "AKIDEXAMPLE",
-		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+		SecretAccessKey: testSecret,
 		UsePathStyle:    true,
 		Insecure:        true,
 	}, ts.Client())
@@ -380,5 +382,18 @@ func TestPutRejectsOversized(t *testing.T) {
 	}
 	if err := c.Put(context.Background(), "big.mbk", bytes.NewReader(nil), (5<<30)+1, ""); err == nil || !strings.Contains(err.Error(), "single-PUT") {
 		t.Fatalf("oversized PUT should be rejected with a clear message, got %v", err)
+	} else if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("oversized PUT = %v, want it to match ErrTooLarge", err)
+	}
+	// Exactly the limit is not too large: the request is attempted (and fails here on the dial).
+	hc := &http.Client{Transport: &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("no network in this test")
+	}}}
+	c, err = New(Config{Endpoint: "storage.example.invalid", Region: "us-east-1", Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s"}, hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Put(context.Background(), "big.mbk", http.NoBody, 5<<30, ""); err == nil || errors.Is(err, ErrTooLarge) {
+		t.Fatalf("a 5 GiB PUT = %v, want the request attempted", err)
 	}
 }

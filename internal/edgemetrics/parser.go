@@ -19,6 +19,8 @@ type accessEntry struct {
 		RemoteIP string `json:"remote_ip"`   // Caddy ≥ 2.5
 		RemoteAt string `json:"remote_addr"` // older Caddy ("ip:port")
 		ClientIP string `json:"client_ip"`   // Caddy ≥ 2.7: the address derived through trusted proxies
+		// TLS is the connection's TLS state; Caddy logs the key only for a request that arrived with TLS.
+		TLS json.RawMessage `json:"tls"`
 	} `json:"request"`
 }
 
@@ -35,7 +37,14 @@ type AccessRecord struct {
 	ClientIP string
 	Status   int
 	DurMs    float64
+	// TLS reports a request that arrived with TLS (the line has request.tls); false is plain HTTP.
+	TLS bool
 }
+
+// EdgeRedirect reports whether rec is the edge's own http:// → https:// redirect: a 308 to a request
+// that arrived without TLS. The app never saw such a request. (An app's own 308 on a route that
+// keeps plain HTTP, redirect_http: false, reads the same.)
+func (r AccessRecord) EdgeRedirect() bool { return r.Status == 308 && !r.TLS }
 
 // ParseAccessFull parses one Caddy JSON access-log line into an AccessRecord. ok=false for any
 // non-access / malformed / host-less line (callers skip those). The TCP peer prefers request.
@@ -65,7 +74,8 @@ func ParseAccessFull(line []byte) (AccessRecord, bool) {
 	if client == "" {
 		client = ip
 	}
-	return AccessRecord{Host: host, Path: path, Method: e.Request.Method, RemoteIP: ip, ClientIP: client, Status: e.Status, DurMs: e.Duration * 1000.0}, true
+	tls := len(e.Request.TLS) > 0 && string(e.Request.TLS) != "null"
+	return AccessRecord{Host: host, Path: path, Method: e.Request.Method, RemoteIP: ip, ClientIP: client, Status: e.Status, DurMs: e.Duration * 1000.0, TLS: tls}, true
 }
 
 // ParseAccess extracts (host, path, latency-ms, status) from one Caddy JSON access-log line. The

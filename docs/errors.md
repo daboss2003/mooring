@@ -1,35 +1,44 @@
-# The Errors tab
+# The Errors page
 
-When an API starts throwing errors, you want to know *which route* and *how often* — without SSHing in to tail logs. The **Errors** tab shows every route that returned a **4xx or 5xx** at the edge in the last 24 hours, grouped by app, and alerts you when a route keeps failing.
+The **Errors** page lists every route that returned a `4xx` or `5xx` status at the edge in the last
+24 hours, grouped by app. A route that keeps returning `5xx` raises an alert.
 
-See also: [Domains, HTTPS & the edge](./edge-and-tls.md) · [Alerts](./alerting.md)
+See also: [Domains and HTTPS](./edge-and-tls.md) · [Alerts](./alerting.md) ·
+[Service trends and logs](./service-trends-and-logs.md)
 
 ---
 
 ## What it shows
 
-Mooring's managed edge (Caddy) sees every request. The Errors tab records the ones that failed and groups them by **route** (a hostname + path), under each app:
+One entry per route (a hostname and path prefix), under its app:
 
-- an accordion per route, showing its error counts (**24h**, **last hour**, and how many were server **5xx**);
-- expand a route to see the erroring requests — **time, method, path, status, client IP, and latency** — newest first;
-- a **filter box** on each route: type words to narrow the list (e.g. `POST 500`, or a path fragment), the same way you filter logs elsewhere;
-- click a request to open a dialog with its full details (time, method, full path, status, client IP, latency, route) and a link to the service's own logs around that time.
+| Item | Content |
+|---|---|
+| Counts | Errors **in 24h**, errors **in the last hour**, and how many were **server 5xx**. |
+| Requests | Open a route to list its failed requests, newest first: time, method, path, status, client IP and latency. |
+| Filter | Type words to narrow a route's list, for example `POST 500` or part of a path. |
+| Request details | Click a request for its full path and its route, with the link **View app logs around this time**. |
 
-This is the **edge's view** of each request. It shows *which* routes are erroring and *how* — not the app's internal stack trace, which lives in the app's own container logs (the edge never sees it). A request whose `Host` matches no route is dropped, so scanner noise and bogus-Host 404s never get attributed to your services.
+- The page refreshes every 10 seconds. Open routes and filter text are kept.
+- The entries come from the edge's access log. They show the request and the status, not the
+  app's own error text; that is in the service's logs.
+- A request whose `Host` matches no route is not recorded.
+- The **app logs** links need [log history](./service-trends-and-logs.md#log-history-and-search),
+  which is on by default.
+- Entries are kept for 24 hours, in a file of their own, not in Mooring's database.
+- The page needs `edge.mode: managed`. With an external edge it stays empty.
 
-When [log history](./service-trends-and-logs.md#log-history--search) is enabled (the default), each erroring request has an **app logs** link to the service's own logs around that request's time.
+## The alert
 
-The page refreshes on its own every 10 seconds, so new errors appear without reloading. Accordions you have open and any filter text you have typed are preserved across a refresh.
+A route that returns 10 server errors (`5xx`) within 5 minutes raises the `route_error_rate` alert
+(level `warning`), which names the route and the app. It is raised at most once per 15 minutes per
+route. `4xx` responses do not count.
 
-Entries are kept for **24 hours**, then pruned — this is a recent-errors view, not an archive. It lives in its own file, separate from Mooring's database, so it never slows the dashboard.
+The alert is sent to your [alert channels](./alerting.md) when alerting is on.
 
-## The "this route keeps erroring" alert
+## Turn it off
 
-If a route returns **10 or more server (5xx) errors within 5 minutes**, Mooring raises one alert (then stays quiet for 15 minutes so it doesn't spam) telling you which route and app to check. **Only 5xx counts toward the alert** — 4xx (a bot spraying 404s, normal 401s) are logged but never page you, so the alert means "the service is actually breaking." Alerts go through your configured [channels](./alerting.md) like any other; if alerting is off, nothing is sent.
-
-## Turning it on or off
-
-It's **on by default** (it needs the **managed edge** — with an external edge there's no access log to read). To turn it off — for example on a very high-traffic edge that doesn't want the per-request bookkeeping — set in `config.yaml`:
+It is on by default. To turn it off, set this in `config.yaml` and restart Mooring:
 
 ```yaml
 server:

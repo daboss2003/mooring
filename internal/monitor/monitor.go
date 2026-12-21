@@ -9,6 +9,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -64,16 +66,30 @@ func (s ServiceStatus) Running() bool { return s.State == "running" }
 
 // App is one Compose project and its services. Ops is the canonical App Ops
 // Interface record (nil when ops is not configured for this app — plan §4.3).
-// WorkingDir/ConfigFiles come from the compose labels and let the write plane
-// target `docker compose` for this project.
+//
+// WorkingDir/ConfigFiles are the project directory and compose file Mooring runs `docker compose` with for
+// this project, from the compose layout (SetComposeLayout) — never from container labels. They are empty
+// for a project the layout doesn't cover (a protected project, a name Mooring doesn't deploy) and before
+// the layout is set. LabelWorkingDir/LabelConfigFiles are what the project's first container's compose
+// labels claim: whoever created the container chose them, so they are for display only.
 type App struct {
-	Project     string
-	DisplayName string
-	Services    []ServiceStatus
-	Ops         *ops.Result
-	WorkingDir  string
-	ConfigFiles []string
+	Project          string
+	DisplayName      string
+	Services         []ServiceStatus
+	Ops              *ops.Result
+	WorkingDir       string
+	ConfigFiles      []string
+	LabelWorkingDir  string
+	LabelConfigFiles []string
 }
+
+// ComposeLayout returns the project directory and compose files Mooring runs project with, or ok=false
+// for a project Mooring doesn't run.
+type ComposeLayout func(project string) (workingDir string, configFiles []string, ok bool)
+
+// legacyComposeFile is the compose file name Mooring wrote into an app's run dir before the file moved
+// out of it: a container created then carries <run dir>/docker-compose.yml in its config_files label.
+const legacyComposeFile = "docker-compose.yml"
 
 // Rich reports whether the app has a RICH ops record.
 func (a App) Rich() bool { return a.Ops != nil && a.Ops.Mode == ops.RICH }
@@ -158,6 +174,11 @@ type Monitor struct {
 	inspected map[string]inspectRecord
 	// kick asks Run for a poll now (Kick).
 	kick chan struct{}
+	// layout is the compose layout (SetComposeLayout); nil until set.
+	layout atomic.Pointer[ComposeLayout]
+	// labelNoted records, per project and kind ("legacy", "foreign"), that a container whose compose labels
+	// disagree with the layout was logged — once per process. Poll goroutine only.
+	labelNoted map[string]bool
 }
 
 // cpuCounters holds a container's raw CPU usage counters from one stats sample and
@@ -219,6 +240,64 @@ func (m *Monitor) Kick() {
 
 // Snapshot returns the latest published snapshot (nil before the first poll).
 func (m *Monitor) Snapshot() *Snapshot { return m.snap.Load() }
+
+// SetComposeLayout sets where each project's compose file and project directory are; polls from then on
+// fill App.WorkingDir/ConfigFiles from it. Safe to call while Run polls.
+func (m *Monitor) SetComposeLayout(l ComposeLayout) {
+	if l != nil {
+		m.layout.Store(&l)
+	}
+}
+
+// composeLayout is the layout's answer for project (ok=false without a layout).
+func (m *Monitor) composeLayout(project string) (string, []string, bool) {
+	l := m.layout.Load()
+	if l == nil {
+		return "", nil, false
+	}
+	return (*l)(project)
+}
+
+// noteComposeLabels logs, once per project and process, a container of project whose compose labels name
+// another project directory or compose file than the layout's. Nothing uses those labels to run compose;
+// the line says the container came from an earlier Mooring version (the compose file was in the run dir
+// then) or from outside Mooring. Label values are cut short: whoever created the container chose them.
+func (m *Monitor) noteComposeLabels(project, dir string, files []string, cs []docker.Container) {
+	for _, c := range cs {
+		lw, lf := c.WorkingDir(), c.ConfigFiles()
+		if lw == dir && slices.Equal(lf, files) {
+			continue
+		}
+		kind := "foreign"
+		if lw == dir && len(lf) == 1 && lf[0] == filepath.Join(dir, legacyComposeFile) {
+			kind = "legacy"
+		}
+		key := project + "\x00" + kind
+		if m.labelNoted == nil {
+			m.labelNoted = map[string]bool{}
+		}
+		if m.labelNoted[key] {
+			continue
+		}
+		m.labelNoted[key] = true
+		if kind == "legacy" {
+			m.log.Info("app containers were created by an earlier Mooring version, with the compose file in the app directory; compose now runs with the file Mooring keeps outside it",
+				"app", project, "compose_file", strings.Join(files, ","))
+			continue
+		}
+		m.log.Warn("a container's compose labels name another project directory or compose file than Mooring's for this app (a container created outside Mooring); Mooring ignores them",
+			"app", project, "container", clip(c.ID, 12), "label_working_dir", clip(lw, 256), "label_config_files", clip(strings.Join(lf, ","), 256),
+			"compose_file", strings.Join(files, ","))
+	}
+}
+
+// clip cuts s to at most n bytes.
+func clip(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "…"
+	}
+	return s
+}
 
 // Run polls immediately, then every interval, until ctx is cancelled.
 func (m *Monitor) Run(ctx context.Context) {
@@ -322,12 +401,10 @@ func (m *Monitor) pollOnce(parent context.Context) *Snapshot {
 	}
 
 	byProject := map[string][]ServiceStatus{}
-	projMeta := map[string]docker.Container{} // first container per project (for labels)
+	projCtrs := map[string][]docker.Container{} // per project, in list order (the first one's labels are shown)
 	for i, c := range cs {
 		project := c.Project()
-		if _, ok := projMeta[project]; !ok {
-			projMeta[project] = c
-		}
+		projCtrs[project] = append(projCtrs[project], c)
 		byProject[project] = append(byProject[project], statuses[i])
 	}
 
@@ -335,11 +412,18 @@ func (m *Monitor) pollOnce(parent context.Context) *Snapshot {
 		// Stable over the list order, so the copies of a scaled service stay newest
 		// first (the service page shows the first copy as the newest).
 		sort.SliceStable(svcs, func(i, j int) bool { return svcs[i].Service < svcs[j].Service })
-		meta := projMeta[project]
-		snap.Apps = append(snap.Apps, App{
+		meta := projCtrs[project][0]
+		app := App{
 			Project: project, DisplayName: project, Services: svcs,
-			WorkingDir: meta.WorkingDir(), ConfigFiles: meta.ConfigFiles(),
-		})
+			LabelWorkingDir: meta.WorkingDir(), LabelConfigFiles: meta.ConfigFiles(),
+		}
+		// Intentional: the compose labels are never the write plane's target — anyone who can create a
+		// container chooses them, and they would steer which file and directory compose runs this app with.
+		if dir, files, ok := m.composeLayout(project); ok {
+			app.WorkingDir, app.ConfigFiles = dir, files
+			m.noteComposeLabels(project, dir, files, projCtrs[project])
+		}
+		snap.Apps = append(snap.Apps, app)
 	}
 	sort.Slice(snap.Apps, func(i, j int) bool { return snap.Apps[i].Project < snap.Apps[j].Project })
 

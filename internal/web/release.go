@@ -25,10 +25,10 @@ import (
 //     container start first: paced like a deploy, or with one `up` for an all-at-once deploy. Running ones are
 //     left as they are until the rollout. None starts while a running container of a service the definition
 //     no longer declares shares a volume or host port with it.
-//   - A non-zero exit or the timeout fails the deploy, and so does a build failure. The run dir's compose file
-//     is generated again from the previous release's definition and each build service's image ref goes back
-//     to the image it had before the build, so a self-heal recreate, an autoscaler scale-up or a scheduled task
-//     still runs the previous code.
+//   - A non-zero exit or the timeout fails the deploy, and so does a build failure. The app's compose file
+//     goes back to exactly what it was before the deploy (no file when there was none) and each build
+//     service's image ref goes back to the image it had before the build, so a self-heal recreate, an
+//     autoscaler scale-up or a scheduled task still runs the previous code.
 //   - A PR preview runs it only when the BASE app's deployed definition sets release.previews: true.
 // The job's container is a compose one-off (label com.docker.compose.oneoff=True): the monitor leaves it out
 // of the snapshot that self-heal, the autoscaler and the start gate read, and edge discovery skips it.
@@ -72,6 +72,13 @@ type releaseRun struct {
 	paced bool
 	prev  *releasePrev
 	vols  []reconciledVol // named volumes the deploy re-owned before the job
+	// compose is the app's compose file as it was before the deploy wrote its own (replaceComposeFile): what a
+	// failed build or job puts back.
+	compose *composeSnapshot
+	// mountStopped names the containers the deploy stopped before writing the new release (stopMountConflicts).
+	// The release runs before the new release's own services start, so a failed release starts them again (or
+	// removes those that can't start next to a dependency it started).
+	mountStopped []string
 }
 
 // releaseResult is what runRelease did before the job ran.
@@ -119,7 +126,7 @@ func (s *Server) deployedDefinition(slug string) (*definition.Definition, string
 		return nil, "", errors.New("the definition store is unavailable")
 	}
 	// Intentional: not defStore.Current — a dashboard edit saves a newer version without a commit, and only a
-	// git deploy writes the run dir's compose, so that version never ran.
+	// git deploy writes the app's compose file, so that version never ran.
 	var latest int64
 	for off := 0; ; off += 50 {
 		page, more, err := s.defStore.ListPage(slug, 50, off)
@@ -146,16 +153,11 @@ func (s *Server) deployedDefinition(slug string) (*definition.Definition, string
 	return def, "", err
 }
 
-// previousReleaseCompose returns the compose file of the release r replaces: generated again from its deployed
-// definition, then checked by the §5.6 validator as a deploy checks its own. why says what stopped it
-// otherwise: no previous release (a first deploy), a definition that can't be read or generated, or a
-// validator finding (in review mode a finding is only a warning, as for a deploy).
-func (s *Server) previousReleaseCompose(r releaseRun, onLine func(string)) (b []byte, why string) {
-	return s.deployedCompose(r.slug, r.dir, r.env, onLine)
-}
-
 // deployedCompose is the compose of the release deployed in dir: generated again from its definition and
-// commit, then checked by the §5.6 validator as a deploy checks its own (see previousReleaseCompose).
+// commit, then checked by the §5.6 validator as a deploy checks its own. why says what stopped it otherwise:
+// no previous release (a first deploy), a definition that can't be read or generated, or a validator finding
+// (in review mode a finding is only a warning, as for a deploy). Used by the start-up move only: a failed
+// deploy puts back the very file it replaced (putBackComposeHeld).
 func (s *Server) deployedCompose(slug, dir string, env compose.Env, onLine func(string)) (b []byte, why string) {
 	def, commit, err := s.deployedDefinition(slug)
 	switch {
@@ -166,15 +168,16 @@ func (s *Server) deployedCompose(slug, dir string, env compose.Env, onLine func(
 	}
 	cdef, _ := s.composeDef(def) // generated as the deploy generates it: no kernel publish while L4 is off
 	if b, err = definition.ComposeBytesAt(cdef, commit); err != nil {
-		return nil, "the previous release's compose can't be generated: " + err.Error()
+		return nil, "the deployed release's compose can't be generated: " + err.Error()
 	}
-	res := compose.ValidateBytes(b, env, dir, compose.Options{ProtectedPaths: s.protectedHostPaths()})
+	res := compose.ValidateBytes(b, env, dir, s.composeOptions())
 	if !res.OK() {
 		res.SortViolations()
-		if s.cfg.ComposeValidation.Mode != "review" {
-			return nil, fmt.Sprintf("the previous release's compose fails the §5.6 validator (%d finding(s), first: %s)", len(res.Violations), res.Violations[0].String())
+		if review := s.cfg.ComposeValidation.Mode == "review"; res.Refused(review) {
+			refusing := res.Refusing(review)
+			return nil, fmt.Sprintf("the deployed release's compose fails the compose validator (%d finding(s), first: %s)", len(refusing), refusing[0].String())
 		}
-		onLine(fmt.Sprintf("release: WARNING (review mode): the previous release's compose has %d validator finding(s); putting it back anyway", len(res.Violations)))
+		onLine(fmt.Sprintf("WARNING (review mode): the deployed release's compose has %d validator finding(s); writing it anyway", len(res.Violations)))
 	}
 	return b, ""
 }
@@ -611,24 +614,16 @@ func (s *Server) runReleaseJob(ctx context.Context, r releaseRun, onLine func(st
 	return fmt.Errorf("release job failed: %w", runErr)
 }
 
-// restoreRelease puts back the previous release's compose file (previousReleaseCompose; when there is none
-// the file stays as this deploy wrote it) and each build service's image ref as it was before the build. A
-// ref it can't point back is recorded in r.prev.keep. holdsSlot says the caller already holds the docker slot.
+// restoreRelease puts back the app's compose file exactly as it was before the deploy (r.compose; no file
+// when there was none) and each build service's image ref as it was before the build, both holding the docker
+// slot. A ref it can't point back is recorded in r.prev.keep. holdsSlot says the caller already holds the
+// docker slot (runReleaseJob); every other caller doesn't, and the slot is taken here.
 func (s *Server) restoreRelease(ctx context.Context, r releaseRun, holdsSlot bool, onLine func(string)) {
-	if b, why := s.previousReleaseCompose(r, onLine); why != "" {
-		onLine("release: warning: docker-compose.yml not put back: " + why)
-	} else if err := atomicWrite(filepath.Join(r.dir, "docker-compose.yml"), b, 0o644, r.dir); err != nil {
-		onLine("release: warning: could not put back the previous release's docker-compose.yml: " + err.Error())
-	} else {
-		onLine("release: put back the previous release's docker-compose.yml")
-	}
-	if len(r.prev.images) == 0 {
-		return
-	}
 	bg := context.WithoutCancel(ctx)
 	if !holdsSlot {
-		// Intentional: the previous images must go back even after the deploy's deadline has passed or while
-		// another app's self-healing holds the slot, so the wait has a bound of its own instead of a call timeout.
+		// Intentional: the compose file and the previous images must go back even after the deploy's deadline has
+		// passed or while another app's self-healing holds the slot, so the wait has a bound of its own instead of
+		// a call timeout.
 		wctx, cancel := context.WithTimeout(bg, releaseRestoreSlotWait)
 		err := s.runner.Semaphore().Acquire(wctx)
 		cancel()
@@ -640,10 +635,12 @@ func (s *Server) restoreRelease(ctx context.Context, r releaseRun, holdsSlot boo
 				r.prev.keep[svc] = true
 			}
 			onLine(fmt.Sprintf("release: warning: the docker slot stayed busy for %s; the previous images were not put back (their %s tags are kept)", releaseRestoreSlotWait, releaseBackupTag))
+			s.putBackComposeWithoutSlot(r.compose, "release: ", fmt.Sprintf("the docker slot stayed busy for %s", releaseRestoreSlotWait), onLine)
 			return
 		}
 		defer s.runner.Semaphore().Release()
 	}
+	s.putBackComposeHeld(r.compose, "release: ", onLine)
 	for _, svc := range sortedKeys(r.prev.images) {
 		id, ref := r.prev.images[svc], imageRef(r.slug, svc)
 		tctx, cancel := context.WithTimeout(bg, releaseImageCallTimeout)
@@ -664,32 +661,28 @@ func (s *Server) restoreRelease(ctx context.Context, r releaseRun, holdsSlot boo
 // noPreviousRelease is deployedCompose's reason on a first deploy.
 const noPreviousRelease = "there is no previous release (first deploy)"
 
-// putBackDeployedCompose writes the deployed release's compose back over the one a deploy wrote, when the deploy
-// stopped before starting any service. Restarts, scale-ups and scheduled tasks read the run dir's compose, so
-// they keep running the release that is actually deployed, with its MOORING_COMMIT. Nothing on a first deploy.
-func (s *Server) putBackDeployedCompose(slug, dir string, env compose.Env, onLine func(string)) {
-	b, why := s.deployedCompose(slug, dir, env, onLine)
-	switch {
-	case why == noPreviousRelease:
-		return
-	case why != "":
-		onLine("warning: docker-compose.yml not put back: " + why)
-		return
-	}
-	if err := atomicWrite(filepath.Join(dir, "docker-compose.yml"), b, 0o644, dir); err != nil {
-		onLine("warning: could not put back the deployed release's docker-compose.yml: " + err.Error())
-		return
-	}
-	onLine("put back the deployed release's docker-compose.yml")
-}
-
 // releaseFailed gives the volumes the deploy re-owned their previous owner — except one a dependency the job
-// started uses (that dependency runs the new version) — and says the deploy stopped.
+// started uses (that dependency runs the new version) — and says the deploy stopped, and which of the job's
+// dependencies it started run the new version. The containers the deploy stopped before writing the new release
+// are still stopped at this point: as it ends the deploy starts them again, or removes those that can't start
+// next to what runs (finishMountStops), and says for each what happened.
 func (s *Server) releaseFailed(r releaseRun, started []string, onLine func(string)) {
 	if len(r.vols) > 0 {
 		s.rollbackVolumeOwnership(context.Background(), volumesNotUsedBy(r.def, r.slug, r.vols, started), onLine)
 	}
-	onLine("release: the deploy stopped before replacing any service; the previous release keeps running")
+	line := "release: the deploy stopped before replacing any service"
+	switch len(started) {
+	case 0:
+	case 1:
+		line += "; " + started[0] + ", which it started for the job, runs the new version"
+	default:
+		line += "; " + strings.Join(started, ", ") + ", which it started for the job, run the new version"
+	}
+	line += "; the previous release keeps running"
+	if len(r.mountStopped) > 0 {
+		line += ", except the containers the deploy stopped before writing the new release (" + strings.Join(r.mountStopped, ", ") + "): the lines below say what happened to each"
+	}
+	onLine(line)
 }
 
 // volumesNotUsedBy returns the reconciled volumes no service in svcs mounts.

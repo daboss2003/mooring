@@ -2,6 +2,7 @@ package backupsched
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -68,31 +69,33 @@ func StateName(prefix string, o s3.Object) string {
 
 // StateRunner uploads the daily Mooring-state backup and keeps StateKeep of them.
 type StateRunner struct {
-	cat     *backupstore.Store
-	up      StateUploader
-	prefix  string
-	alert   func(level, title, detail string) // nil = log only
-	log     *slog.Logger
-	now     func() time.Time
-	loc     *time.Location // the server's time zone (StateHour is in it)
-	failing bool           // the last upload failed (alerted once per outage)
+	cat    *backupstore.Store
+	up     StateUploader
+	prefix string
+	alert  func(Alert) // nil = log only
+	log    *slog.Logger
+	now    func() time.Time
+	loc    *time.Location // the server's time zone (StateHour is in it)
+	hooks  S3Hooks
+
+	// Owned by Run's goroutine.
+	sent  outages        // one alert per outage, per key
+	fails map[string]int // StateAlertName -> failed uploads in a row
 
 	uploadTimeout func(size int64) time.Duration
 }
 
-// stateUploadTimeout bounds one upload so a connection that stops moving can't hold the hourly
-// check: an hour, plus a minute per 64 MiB (about 1 MiB/s at the slowest it lets finish).
-func stateUploadTimeout(size int64) time.Duration {
-	return time.Hour + time.Duration(size/(64<<20))*time.Minute
-}
-
 // NewState builds a StateRunner uploading to up under prefix ("" or ending in '/').
-func NewState(cat *backupstore.Store, up StateUploader, prefix string, alert func(level, title, detail string), log *slog.Logger) *StateRunner {
+func NewState(cat *backupstore.Store, up StateUploader, prefix string, alert func(Alert), log *slog.Logger) *StateRunner {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &StateRunner{cat: cat, up: up, prefix: prefix, alert: alert, log: log, now: time.Now, loc: time.Local, uploadTimeout: stateUploadTimeout}
+	return &StateRunner{cat: cat, up: up, prefix: prefix, alert: alert, log: log, now: time.Now, loc: time.Local, uploadTimeout: uploadTimeout, sent: outages{}, fails: map[string]int{}}
 }
+
+// SetS3Hooks sets how S3 failures are worded and where upload outcomes are reported. Call it before
+// Run.
+func (r *StateRunner) SetS3Hooks(h S3Hooks) { r.hooks = h }
 
 // StateKey is the object key of a state backup: <prefix>mooring-state/<UTC time>-<id>.mbk.
 func StateKey(prefix string, rec backupstore.Record) string {
@@ -120,7 +123,8 @@ func (r *StateRunner) Run(ctx context.Context) {
 // (judged from the backup catalog, so a restart doesn't add one), then keeps StateKeep on the server
 // and in S3. The day's backup is therefore taken at the first check after StateHour, a quiet hour,
 // or at the first check after Mooring starts when that day's was missed. A failed upload is retried
-// at the next check with the same snapshot rather than a new one, and alerts once per outage.
+// at the next check with the same snapshot rather than a new one. A failed S3 request is reported
+// to S3Hooks.Result; the alerts here are once per outage and for the rest (see failed).
 func (r *StateRunner) Check(ctx context.Context) error {
 	if !r.cat.Available() {
 		return nil
@@ -153,23 +157,28 @@ func (r *StateRunner) Check(ctx context.Context) error {
 	if pending != nil {
 		rec = *pending // a retry, or a recent "Back up now" snapshot: upload it rather than make another
 	} else if rec, err = r.cat.Create(ctx, now); err != nil {
-		r.failed(ctx, fmt.Errorf("making the backup: %w", err))
+		r.failed(ctx, fmt.Errorf("making the backup: %w", err), false)
 		return err
 	}
+	// Intentional: no "resolved" for the local alert yet. The file still has to open for the upload.
 	uctx, cancel := context.WithTimeout(ctx, r.uploadTimeout(rec.SizeBytes))
-	err = r.upload(uctx, rec)
+	fromS3, err := r.upload(uctx, rec)
 	cancel()
 	if err != nil {
-		r.failed(ctx, err)
+		r.failed(ctx, err, fromS3)
 		return err
 	}
+	r.hooks.result(nil)
 	if err := r.cat.SetLocation(ctx, rec.ID, "local+s3"); err != nil {
 		return err
 	}
-	if r.failing {
+	if r.fails[StateAlertName] > 0 {
 		r.log.Info("mooring-state backup: S3 uploads work again")
-		r.failing = false
 	}
+	delete(r.fails, StateAlertName)
+	r.settle(KeyLocal+StateAlertName, "Mooring state backup can be made and read again")
+	r.settle(KeyTooLarge+StateAlertName, "Mooring state backup fits in one S3 upload again")
+	r.settle(KeyStuck+StateAlertName, "Mooring state backup uploads work again")
 	r.log.Info("mooring-state backup uploaded", "key", StateKey(r.prefix, rec), "bytes", rec.SizeBytes)
 	r.pruneLocal(ctx)
 	r.pruneS3(ctx)
@@ -191,31 +200,70 @@ func fileExists(p string) bool {
 	return err == nil
 }
 
-func (r *StateRunner) upload(ctx context.Context, rec backupstore.Record) error {
+// upload puts the backup's file in the bucket. fromS3 says the error is the S3 request's, not the
+// local file's.
+func (r *StateRunner) upload(ctx context.Context, rec backupstore.Record) (fromS3 bool, err error) {
 	f, err := os.Open(r.cat.FilePath(rec))
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return err
+		return false, err
 	}
-	return r.up.Put(ctx, StateKey(r.prefix, rec), f, st.Size(), "application/octet-stream")
+	return true, r.up.Put(ctx, StateKey(r.prefix, rec), f, st.Size(), "application/octet-stream")
 }
 
-func (r *StateRunner) failed(ctx context.Context, err error) {
+// failed logs a failed attempt. A failed S3 request is reported to S3Hooks.Result. The alerts here,
+// once per outage (see Alert), are for the rest: the backup could not be made or its file read
+// (local:), it is over the single-upload limit (toolarge:), or its upload keeps failing while the
+// destination is not failing as a whole (upload-stuck:). fromS3: the file was opened and handed to
+// the uploader.
+func (r *StateRunner) failed(ctx context.Context, err error, fromS3 bool) {
 	if ctx.Err() != nil {
 		return // Mooring is stopping; the next start uploads it
 	}
-	r.log.Warn("mooring-state backup: upload to S3 failed; retrying hourly", "err", err)
-	if r.failing {
-		return
+	key, problem := KeyLocal+StateAlertName, err.Error()
+	if fromS3 {
+		r.settle(KeyLocal+StateAlertName, "Mooring state backup can be made and read again")
+		problem = r.hooks.explain(err)
+		key = KeyTooLarge + StateAlertName
 	}
-	r.failing = true
-	if r.alert != nil {
-		r.alert("warning", "Mooring state backup upload failed", err.Error()+" (kept on the server; retried every hour)")
+	r.log.Warn("mooring-state backup: upload to S3 failed; retrying hourly", "problem", problem, "err", err)
+	title, detail := "Mooring state backup upload failed", endSentence(problem)
+	// Intentional: a backup over the single-upload limit was never sent, so it is not an outcome of
+	// the bucket: it has its own alert.
+	if fromS3 && !errors.Is(err, s3.ErrTooLarge) {
+		r.settle(KeyTooLarge+StateAlertName, "Mooring state backup fits in one S3 upload again")
+		r.hooks.result(err)
+		if !r.hooks.stuck(r.fails, StateAlertName) {
+			return
+		}
+		key, title = KeyStuck+StateAlertName, "Mooring state backup upload keeps failing"
+		detail = fmt.Sprintf("Its last %d uploads failed while other uploads to the bucket work. Last reason: %s", r.fails[StateAlertName], detail)
 	}
+	if r.sent.raise(key) && r.alert != nil {
+		r.alert(Alert{Key: key, Level: "warning", Title: title,
+			Detail: detail + " The backup is kept on the server and the upload is retried every hour."})
+	}
+}
+
+// settle sends the end of the alert under key when what it names was failing, or works for the
+// first time since start.
+func (r *StateRunner) settle(key, title string) {
+	if r.sent.settle(key) && r.alert != nil {
+		r.alert(Alert{Key: key, Level: "warning", Title: title, Resolved: true})
+	}
+}
+
+// endSentence is s ending in a full stop (or its own closing punctuation).
+func endSentence(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.HasSuffix(s, ".") || strings.HasSuffix(s, "!") || strings.HasSuffix(s, "?") {
+		return s
+	}
+	return s + "."
 }
 
 // pruneLocal keeps the newest StateKeep state backups on the server (manual ones included) and

@@ -1,14 +1,40 @@
 # Checking and editing `config.yaml`
 
-`/etc/mooring/config.yaml` is read when the service starts. Two commands work on it:
+`/etc/mooring/config.yaml` is read when the service starts. Three commands work on it:
 
+- `mooring config init` writes the first file from a few questions.
 - `mooring config check` runs the checks `mooring serve` runs at start, without starting anything.
 - `mooring config edit` opens the file in an editor and installs the result only when it is valid.
 
 A file that fails the checks is **refused**: the service does not start with it and does not
 reload it. The error names the file, the line and the column, and shows the line.
 
-See also: [the `config.yaml` reference](./host-file.md#the-configyaml-reference) · [Command-line reference](./cli.md#mooring-config-check) · [Install Mooring](./installation.md) · [The `mooring.yaml` file](./definition-file.md)
+See also: [`config.yaml` reference](./host-file.md) · [Command-line reference](./cli.md#mooring-config-check) · [Install Mooring](./installation.md) · [`mooring.yaml` reference](./definition-file.md)
+
+---
+
+## Create the file
+
+```bash
+sudo mooring config init
+```
+
+`config init` asks for the owner's username and password, two-factor sign-in, the email address
+for the certificate authority, how the dashboard is opened and a base domain. It generates
+`encryption_key`, the password hash and the TOTP secret, and writes the file as `root:mooring`,
+mode `0640`. Every key it does not write uses its default.
+
+| Rule | Detail |
+|---|---|
+| Needs | Root and a terminal. Answers are not taken from arguments, the environment or a pipe. |
+| An existing file | Refused, exit status `2`: `<file> already exists: edit it with sudo mooring config edit`. Nothing is overwritten. |
+| Stopped before the last answer | Nothing is written, exit status `1`. |
+| Afterwards | Prints `sudo mooring doctor` and `sudo systemctl enable --now mooring`. |
+
+The questions, what the file holds and the exit statuses:
+[`mooring config init`](./cli.md#mooring-config-init). The install steps around it:
+[Install Mooring](./installation.md). To write the file by hand instead, see
+[when the file does not exist](#when-the-file-does-not-exist).
 
 ---
 
@@ -32,7 +58,7 @@ sudo mooring config check
 | `2` | The file is missing or cannot be read, the file cannot be judged as this user, or the command was called with wrong arguments (`--quiet` with `--errors-only` or `--json` included). |
 
 The command changes nothing. No value from the file is printed ([masked values](#masked-values)). The file's owner and mode are
-checked as at start (see [the files in `/etc/mooring`](#files-in-etcmooring)).
+checked as at start (see [the files in `/etc/mooring`](#files-in-the-config-directory)).
 
 Run as a user who is not root and whose primary group is not the file's group, the command does
 not judge a group-readable file and exits with status `2`:
@@ -235,6 +261,9 @@ warning: mooring serve will not start with /etc/mooring/config.yaml as it is now
 
 ### When the file does not exist
 
+`sudo mooring config init` writes a first file from a few questions ([Create the file](#create-the-file)).
+To start from the example instead, run `config edit`.
+
 `config edit` looks for the example at `/usr/share/mooring/config.example.yaml`, then at
 `/etc/mooring/config.example.yaml`, and asks `Start from <the first that exists>? (y)es / (n)o:`.
 With `y` the editor opens on a copy of the example. With `n` nothing is created and the exit status
@@ -337,16 +366,27 @@ shows the indentation, the `- ` markers and `…`, and the `path` has `…` in p
 the key of `config.yaml` it is close to (`did you mean ip_allowlist?`). A line on which the parser
 read no key, such as a line of a `|` or `>` block, is shown as its indentation and `…`.
 
-A problem in a block that is reached through an alias (`*name`) is placed on the line of the alias,
-and a key brought in by a merge (`<<: *name`) on the line of the merge: the message is
-`unknown key "<key>" merged into <block>`, or `unknown key merged into <block>` when the key is not
-a key of `config.yaml`. An unknown key in an aliased block that is not a key of `config.yaml` reads
+A problem in a block that is reached through an alias (`*name`) is placed on the line of the
+alias, and a problem with a key brought in by a merge of an anchor (`<<: *name`) on the line of
+the merge. This holds for unknown keys, wrong types and values the validation refuses. When the
+path to the value goes through several aliases or merges, the first one is used. A merge of a
+mapping written in place (`<<: {…}`) is not moved: the problem is placed on the value.
+
+For an unknown key the message is `unknown key "<key>" merged into <block>`, or
+`unknown key merged into <block>` when the key is not a key of `config.yaml`. An unknown key in an
+aliased block that is not a key of `config.yaml` reads
 `unknown key in <block>, in the block this line refers to`. The name of an anchor or an alias is
 never shown. A `<<` line keeps its `<<` in the excerpt. A merge that does not refer to a mapping
-reads `a merge (<<) takes a mapping or a list of mappings`.
+reads `a merge (<<) takes a mapping or a list of mappings`. So does a mapping with a merge key
+next to a key that is a list (`retention: {<<, [0]}`).
 
-Only the first YAML document of the file is read. When a later `---` line is followed by settings,
-the hint is `only the first document of the file is read; it ends at the "---" on line N`.
+Only the first YAML document of `config.yaml` is read; what follows a later `---` line is ignored.
+When a setting is missing from the first document and a later document has content, the problem's
+hint is `only the first document of the file is read; it ends at the "---" on line N`.
+
+A `mooring.yaml` with a second document is refused. The problem is placed on the `---` line that
+starts the second document: `a definition must contain exactly one document`, with the hint
+`remove this line and everything below it, or put the second definition in its own file`.
 
 The messages for a `config.yaml` value of the wrong type do not quote the value found.
 `mooring.yaml` messages do (`(found "3")`).
@@ -360,7 +400,7 @@ The messages for a `config.yaml` value of the wrong type do not quote the value 
 | `config.yaml` with a YAML syntax problem | The first syntax problem. The rest of the file cannot be read until it is fixed. |
 | `config.yaml` that is valid YAML | Every unknown key, duplicate key and wrong type. When there are none of those, every value the validation refuses. |
 | `mooring.yaml` with a YAML syntax problem | The first syntax problem. |
-| `mooring.yaml` with an anchor, an alias, a merge key or a duplicate key | That problem alone. |
+| `mooring.yaml` with an anchor, an alias, a merge key, a duplicate key or a second document | That problem alone. |
 | `mooring.yaml` that is valid YAML | Every unknown key and wrong type. When there are none of those, the **first** value the validation refuses. |
 
 ### Mistakes and their messages
@@ -387,6 +427,8 @@ The second part of the indentation message (`it does not match line N above …`
 line of the block the line is to the left of. It is absent when there is no such block.
 
 A line without a `:` is reported on its own line, also when it is the first entry of its block.
+When it is the only entry of its block, the message is the one for a wrong type
+(`retention must be a mapping (indented "key: value" lines), found text`).
 
 With `key:value` in `config.yaml`, when the key is not a key of `config.yaml`
 ([masked values](#masked-values)) the hint is `put a space after the ':'`.
@@ -567,6 +609,35 @@ An empty file:
    hint: it has no settings, only blank lines or comments
 ```
 
+A value the validation refuses, reached through an alias (`s3: *bucket` on line 25; the `prefix`
+is written in the anchored block above):
+
+```console
+/etc/mooring/config.yaml:25:9: security_logs.archive.s3.prefix: must end with '/'
+  24 |   archive:
+  25 |     s3: …
+     |         ^
+```
+
+The same value brought in by a merge (`<<: *bucket` on line 26):
+
+```console
+/etc/mooring/config.yaml:26:7: security_logs.archive.s3.prefix: must end with '/'
+  25 |     s3:
+  26 |       <<: …
+     |       ^
+```
+
+An unknown key brought in by a merge (`retention` merges the `alerting` block):
+
+```console
+/etc/mooring/config.yaml:18:3: unknown key "eval_interval" merged into retention
+  17 |   events_max_rows: …
+  18 |   <<: …
+     |   ^
+   hint: the merge copies every key of the block it refers to; write the keys this block needs instead
+```
+
 Quoted values and wrong types in a `mooring.yaml`:
 
 ```console
@@ -592,6 +663,17 @@ mooring.yaml:17:9: unknown key "servce" in spec.edge.routes[0]
   17 |         servce: web
      |         ^
    hint: did you mean service?
+```
+
+A second document in a `mooring.yaml`:
+
+```console
+$ mooring validate
+mooring.yaml:17:1: a definition must contain exactly one document
+  16 |   edge: {}
+  17 | ---
+     | ^
+   hint: remove this line and everything below it, or put the second definition in its own file
 ```
 
 ---
@@ -686,7 +768,7 @@ on a volume that attaches late is picked up without a restart.
 
 | Cause | Exit status | `msg` | `hint` |
 |---|---|---|---|
-| The file does not exist | `1` | `config.yaml not found; not starting` | `create it: sudo mooring config edit (or pass --config); the unit starts the service again every 2s, so a volume that attaches late is picked up without a restart` |
+| The file does not exist | `1` | `config.yaml not found; not starting` | `create it: sudo mooring config init (or pass --config); the unit starts the service again every 2s, so a volume that attaches late is picked up without a restart` |
 | The file cannot be reached for another reason than its permissions (an I/O error) | `1` | `config.yaml can't be read; not starting` | `the unit starts the service again every 2s, so a volume that attaches late is picked up without a restart` |
 | The service may not read the file (permission denied) | `78` | `config.yaml can't be read; not starting` | `the service user must be able to read it: sudo chown root:mooring /etc/mooring/config.yaml && sudo chmod 0640 /etc/mooring/config.yaml` |
 | The file is group-readable and its group is neither `root` nor the service's | `78` | `config.yaml belongs to another group than the service's; not starting` | `give it to the service's group: sudo chown root:mooring /etc/mooring/config.yaml && sudo chmod 0640 /etc/mooring/config.yaml` |
@@ -701,7 +783,7 @@ number of problems):
 
 ```text
 level=ERROR msg="config.yaml is not valid; not starting" file=/etc/mooring/config.yaml line=3 problems=1 detail="/etc/mooring/config.yaml:3:1: unknown key on this line (hint: did you mean ip_allowlist?)" hint="run: sudo mooring config check"
-level=ERROR msg="config.yaml not found; not starting" file=/etc/mooring/config.yaml detail="config: stat /etc/mooring/config.yaml: stat /etc/mooring/config.yaml: no such file or directory" hint="create it: sudo mooring config edit (or pass --config); the unit starts the service again every 2s, so a volume that attaches late is picked up without a restart"
+level=ERROR msg="config.yaml not found; not starting" file=/etc/mooring/config.yaml detail="config: stat /etc/mooring/config.yaml: stat /etc/mooring/config.yaml: no such file or directory" hint="create it: sudo mooring config init (or pass --config); the unit starts the service again every 2s, so a volume that attaches late is picked up without a restart"
 level=ERROR msg="config.yaml can't be read; not starting" file=/etc/mooring/config.yaml detail="config: read /etc/mooring/config.yaml: open /etc/mooring/config.yaml: permission denied" hint="the service user must be able to read it: sudo chown root:mooring /etc/mooring/config.yaml && sudo chmod 0640 /etc/mooring/config.yaml"
 ```
 
@@ -751,7 +833,7 @@ copy is replaced with the unit from the release and `sudo systemctl daemon-reloa
 
 ---
 
-## Files in `/etc/mooring`
+## Files in the config directory
 
 | File | Owner and mode | What it is |
 |---|---|---|
@@ -759,7 +841,7 @@ copy is replaced with the unit from the release and `sudo systemctl daemon-reloa
 | `config.yaml.last-good` | `root`, `0600` | The file `config edit` last replaced. To go back: `sudo cp /etc/mooring/config.yaml.last-good /etc/mooring/config.yaml` (the existing file keeps its owner and mode), then check and apply. |
 | `config.yaml.rejected-edit` | `root`, `0600` | An edit `config edit` did not install because the file changed while it was being edited. It stays until it is removed by hand; a later kept edit replaces it. |
 | `.config.lock` | `root`, `0600` | The lock of `config edit`. Empty. It stays in place between runs. |
-| `.config.yaml.edit-*.yaml`, `.config.yaml.new-*` | `root`, `0600` | Copies of a `config edit` in progress, and the editor's backup and swap files for them. Removed when it ends; a later run removes leftovers. |
+| `.config.yaml.edit-*.yaml`, `.config.yaml.new-*` | `root`, `0600` | Copies of a `config edit` or `config init` in progress, and the editor's backup and swap files for them. Removed when it ends; a later run removes leftovers. |
 
 `config.yaml.last-good`, `config.yaml.rejected-edit` and the editing copies contain the same
 secrets as `config.yaml`.

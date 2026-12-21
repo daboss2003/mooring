@@ -129,11 +129,11 @@
     </div>
     <div class="stat-card{{if .ArchiveErr}} is-down{{else if not .ArchiveOn}} is-wait{{end}}">
       <div class="stat-label">S3 archive</div>
-      <div class="stat-value sec-stat-value">{{if .ArchiveOn}}On{{else}}Off{{end}}</div>
+      <div class="stat-value sec-stat-value">{{if .ArchiveErr}}Failing{{else if .ArchiveOn}}On{{else}}Off{{end}}</div>
       <div class="stat-sub">{{if .ArchiveOn}}{{if .LastArchived}}Last upload {{.LastArchived}}{{else}}No upload yet{{end}}, {{.ArchiveBehind}} behind{{else}}Set <code>security_logs.archive.s3</code> to keep a copy off this host{{end}}</div>
     </div>
   </div>
-  {{if .ArchiveErr}}<div class="error" role="alert">The last archive upload failed: {{.ArchiveErr}}</div>{{end}}
+  {{if .ArchiveErr}}<div class="error" role="alert">The S3 archive is failing: {{.ArchiveErr}}</div>{{else if .ArchiveNote}}<div class="notice notice-warn" role="status">A segment is waiting: {{.ArchiveNote}}</div>{{end}}
   <div class="table-scroll"><table class="grid">
     <thead><tr><th>Source</th><th>State</th><th class="num">Events</th><th class="num">Dropped</th><th>Last event (UTC)</th></tr></thead>
     <tbody>

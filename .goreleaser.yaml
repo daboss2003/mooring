@@ -75,6 +75,14 @@ nfpms:
         dst: /usr/share/mooring/socket-proxy/docker-compose.yml
       - src: deploy/nfpm/config.example.yaml
         dst: /usr/share/mooring/config.example.yaml
+      # JSON Schemas of config.yaml, mooring.yaml and the Host file, for editors without
+      # network access (the same files `mooring config schema` prints and the site publishes).
+      - src: site/schema/config.schema.json
+        dst: /usr/share/mooring/schema/config.schema.json
+      - src: site/schema/mooring.schema.json
+        dst: /usr/share/mooring/schema/mooring.schema.json
+      - src: site/schema/host.schema.json
+        dst: /usr/share/mooring/schema/host.schema.json
       # needrestart (default on Ubuntu Server) restarts services that run a replaced binary
       # after every apt run. postinstall leaves mooring.service on the old version when the
       # new one refuses config.yaml; this keeps needrestart from restarting it anyway. A

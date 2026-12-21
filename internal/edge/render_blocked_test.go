@@ -129,6 +129,7 @@ func TestRenderBlockedRouteAfterAdmin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	out = serveOnly(t, out) // the http:// redirects are pinned in render_redirect_test.go
 	rs := blockRoutes(t, out)
 	if len(rs) < 3 || len(rs[0].Match) != 1 || !reflect.DeepEqual(rs[0].Match[0].Host, []string{"admin.example.com"}) {
 		t.Fatalf("the admin vhost must stay the first route:\n%s", out)
@@ -162,7 +163,7 @@ func TestRenderBlockedRouteAfterAdmin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := isDenyRoute(blockRoutes(t, out)[0]); !ok {
+	if _, ok := isDenyRoute(blockRoutes(t, serveOnly(t, out))[0]); !ok {
 		t.Errorf("without an admin vhost the deny route must be first:\n%s", out)
 	}
 }
@@ -177,6 +178,7 @@ func TestRenderBlockedClientIPWithTrustedProxies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	out = serveOnly(t, out)
 	rs := blockRoutes(t, out)
 	if rs[0].Match[0].RemoteIP == nil || rs[0].Match[0].ClientIP != nil {
 		t.Errorf("admin vhost must match remote_ip only:\n%s", out)
@@ -199,6 +201,7 @@ func TestRenderBlockedNeverDeniesAllowlistedPeer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	out = serveOnly(t, out)
 	rs := blockRoutes(t, out)
 	if rs[0].Match[0].RemoteIP == nil || !reflect.DeepEqual(rs[0].Match[0].RemoteIP.Ranges, []string{"203.0.113.0/24", "2001:db8:aaaa::/48", "192.0.2.5/32"}) {
 		t.Fatalf("the admin vhost must be first with the allowlist:\n%s", out)
@@ -482,6 +485,11 @@ func FuzzRenderBlocked(f *testing.F) {
 		if err != nil {
 			t.Fatalf("render failed: %v", err)
 		}
+		// Every redirect in the full document is guarded; the block-list invariants below are about
+		// the routes that serve (deny right after the dashboard route).
+		checkRedirectInvariants(t, out)
+		rdDashboardInvariants(t, out, "admin.example.com", "127.0.0.1:9001")
+		out = serveOnly(t, out)
 		rs := blockRoutes(t, out)
 		if len(rs) < 2 || len(rs[0].Match) != 1 || !reflect.DeepEqual(rs[0].Match[0].Host, []string{"admin.example.com"}) {
 			t.Fatalf("the admin vhost must be the first route:\n%s", out)

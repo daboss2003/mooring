@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -80,6 +81,19 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 		http.Error(w, "app not found", http.StatusNotFound)
 		return
 	}
+	// A deploy of the app replaces its files and its compose file, and holds the app's expected_down lease, from
+	// its stop step to its end: a start, restart or redeploy meanwhile would start containers from a compose file
+	// the deploy hasn't started (or is about to replace). An app delete removes its containers and volumes and
+	// then the records that track them: a start meanwhile would leave containers no record knows. Every action
+	// but a stop is refused until either ends, the per-copy ones too (lifecycleBlock). The action checks again
+	// once it holds the docker slot, before each docker call (lifecycleSlot, runLifecycleRollout).
+	// Intentional: a stop is never refused, a deploy or a delete running or not.
+	if action != "stop" {
+		if why := s.lifecycleBlock(project); why != "" {
+			http.Error(w, actionBlocked(action, why), http.StatusConflict)
+			return
+		}
+	}
 	def := s.currentDef(project) // nil for an app without a stored definition
 	// A scheduled-only service runs only as a one-shot `compose run` on its schedule. Naming it in a
 	// start/restart/redeploy would enable its compose profile and start it as a long-running container.
@@ -150,12 +164,22 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 				aCtx, aCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
 				defer aCancel()
 				defer s.leaseExpectedDown(aCtx, project)() // suppress self-heal during the intentional cycle
-				var e error
 				copyStart := time.Now()
-				if action == "restart" {
-					e = s.runner.RestartContainers(aCtx, []string{copyID}, onl)
-				} else {
-					e = s.runner.StartContainers(aCtx, []string{copyID}, onl)
+				release, why, e := s.lifecycleSlot(aCtx, project)
+				if why != "" {
+					fmt.Fprintf(w, "\n[failed: %s]\n", actionBlocked(action, why))
+					_ = s.audit.Log(context.WithoutCancel(ctx), audit.Event{Actor: actor, IP: peer, Action: "lifecycle_" + action + "_copy", Target: project + "/" + service, Outcome: audit.Deny, Level: audit.Info, Detail: why})
+					return
+				}
+				if e == nil {
+					copyStart = time.Now()
+					e = func() error {
+						defer release()
+						if action == "restart" {
+							return s.runner.RestartContainersHeld(aCtx, []string{copyID}, onl)
+						}
+						return s.runner.StartContainersHeld(aCtx, []string{copyID}, onl)
+					}()
 				}
 				s.recordStart(project, service, copyStart, e == nil)
 				outcome := audit.OK
@@ -184,34 +208,79 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 		}
 	}
 
-	// Build the env used for BOTH validation and the deploy --env-file, so what
-	// we validate is exactly what `docker compose` renders (validate == deploy).
-	env := s.composeEnv(app)
-	envFile, cleanup, ferr := s.renderEnvFile(app, env)
-	defer cleanup()
-	if ferr != nil {
-		http.Error(w, "could not render env file", http.StatusInternalServerError)
-		return
+	// The compose target comes from the app's name: its run dir and the compose file Mooring generated —
+	// never the snapshot's (container label) view of where they are.
+	var ct dockerexec.Job
+	var capp *monitor.App
+	var env compose.Env
+	envFile := ""
+	if action == "stop" {
+		if _, err := s.composeTarget(project); err != nil {
+			w.WriteHeader(http.StatusConflict)
+			writeln("%s blocked: %v", action, err)
+			return
+		}
+		// Intentional: a stop always runs by project name with the empty env file, compose file or not. A stop
+		// needs no variables, and `docker compose -p <app> stop` with no -f reads no compose file at all (not
+		// from the working directory, not from a parent): it finds the project's containers by their project
+		// label, as app delete's `down` does (downJob), and each container stops with the timeout it was
+		// created with (stop_grace_period). With the compose file, compose would fill in its variables first and
+		// refuse the stop for one it can't (`${X:?…}` in a command, without .env's value), and with .env's copy
+		// it would refuse for anything its .env parser refuses. So no app can be kept from stopping: not one
+		// whose compose file can't be generated, nor one Mooring didn't deploy, nor one with any .env.
+		if _, terr := s.existingComposeTarget(project); terr != nil {
+			writeln("this app has no compose file: stopping its containers by project name")
+		}
+		ct, envFile = byNameJob(project), emptyEnvFile
+	} else {
+		var terr error
+		if ct, terr = s.existingComposeTarget(project); terr != nil {
+			w.WriteHeader(http.StatusConflict)
+			writeln("%s blocked: %v", action, terr)
+			return
+		}
+		// Build the env used for BOTH validation and the deploy --env-file, so what
+		// we validate is exactly what `docker compose` renders (validate == deploy).
+		capp, _ = s.composeApp(project, app)
+		env = s.composeEnv(capp)
+		f, cleanup, ferr := s.renderEnvFile(capp, env)
+		defer cleanup()
+		if ferr != nil {
+			code := http.StatusInternalServerError
+			if errors.Is(ferr, errDotEnvUnsafe) {
+				code = http.StatusConflict
+			}
+			w.WriteHeader(code)
+			// The error names a file or a key, never a value (renderEnvFile).
+			writeln("%s blocked: %s", action, envFileProblem(ferr))
+			return
+		}
+		envFile = f
 	}
 
-	// §5.6 gate before any `up` (redeploy applies the compose). start/stop/restart
-	// only act on existing containers and change no config.
-	if action == "redeploy" {
-		if res := s.validateAppCompose(app, env); !res.OK() {
-			if s.cfg.ComposeValidation.Mode != "review" {
+	// §5.6 gate before every action that can create a container: redeploy applies the compose, and a
+	// start or restart brings up a service that has no container. Intentional: a stop is never refused —
+	// it creates nothing, and refusing it would keep an app the validator now rejects running. In review mode
+	// findings only warn, except the fill and work limits (Violation.Hard), which review mode doesn't waive.
+	if action != "stop" {
+		if res := s.validateAppCompose(project, env); !res.OK() {
+			if review := s.cfg.ComposeValidation.Mode == "review"; res.Refused(review) {
+				res.SortViolations()
 				w.WriteHeader(http.StatusUnprocessableEntity)
-				writeln("redeploy blocked by the §5.6 compose validator:")
-				for _, v := range res.Violations {
+				writeln("%s blocked by the compose validator:", action)
+				for _, v := range res.Refusing(review) {
 					writeln("  - %s", v.String())
 				}
-				_ = s.audit.Log(ctx, audit.Event{Actor: actor, IP: peer, Action: "redeploy", Target: project, Outcome: audit.Deny, Level: audit.Security, Detail: "compose validation failed"})
+				_ = s.audit.Log(ctx, audit.Event{Actor: actor, IP: peer, Action: action, Target: project, Outcome: audit.Deny, Level: audit.Security, Detail: "compose validation failed"})
 				return
 			}
 			writeln("WARNING (review mode): compose has %d validator finding(s); proceeding.", len(res.Violations))
 		}
+	}
+	if action == "redeploy" {
 		// Materialize managed config files + enforce the cert-wait gate (M5b),
 		// host-side, before `up`. Any missing binding/cert is a hard failure.
-		if err := s.materializeConfigFiles(app, env); err != nil {
+		if err := s.materializeConfigFiles(capp, env); err != nil {
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			writeln("redeploy blocked: %v", err)
 			_ = s.audit.Log(ctx, audit.Event{Actor: actor, IP: peer, Action: "redeploy", Target: project, Outcome: audit.Deny, Level: audit.Security, Detail: "config-file materialization failed"})
@@ -221,14 +290,15 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 
 	depID := s.recordDeployStart(ctx, project, service, action, actor)
 	lr := lifecycleReq{project: project, service: service, action: action, actor: actor, peer: peer}
+	ct.EnvFile = envFile
 	if paced {
-		s.pacedLifecycle(ctx, lr, app, def, envFile, depID, writeln)
+		s.pacedLifecycle(ctx, lr, app, def, ct, depID, writeln)
 		return
 	}
-	target := lr.target()
 	writeln("$ docker compose %s%s", strings.Join(args, " "), serviceSuffix(service))
 
-	job := dockerexec.Job{Project: project, Dir: app.WorkingDir, ConfigFiles: app.ConfigFiles, EnvFile: envFile, Action: args, Service: service}
+	job := ct
+	job.Action, job.Service = args, service
 
 	// Run the docker action on a DETACHED context, NOT the request context. Otherwise, if the operator
 	// navigates away (or a proxy/network blip ends the streamed response) mid-action, r.Context() is
@@ -256,17 +326,36 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 	onl := func(line string) { writeln("%s", line) }
 	var runErr error
 	actionStart := time.Now()
-	if len(args) > 0 && args[0] == "up" {
-		// A redeploy is an `up` — recover from a stranded name conflict (interrupted recreate).
-		declared := s.reapScope(actionCtx, project)
-		runErr = s.runUpWithConflictReap(actionCtx, project, declared,
-			func(c context.Context, ol func(string)) error { return s.runner.Run(c, job, ol) },
-			s.runner.RemoveContainers, onl)
+	if action == "stop" {
+		runErr = s.runner.Run(actionCtx, job, onl)
 	} else {
-		runErr = s.runner.Run(actionCtx, job, onl) // restart/stop/start: no name-allocation to conflict
-	}
-
-	if action != "stop" {
+		up := len(args) > 0 && args[0] == "up"
+		var declared map[string]bool
+		if up {
+			declared = s.reapScope(actionCtx, project)
+		}
+		release, why, err := s.lifecycleSlot(actionCtx, project)
+		if why != "" {
+			bg := context.WithoutCancel(ctx) // the wait for the slot may have outlasted the request
+			s.recordDeployFinish(bg, depID, -1, "error")
+			writeln("\n[failed: %s]", actionBlocked(action, why))
+			_ = s.audit.Log(bg, audit.Event{Actor: actor, IP: peer, Action: "lifecycle_" + action, Target: lr.target(), Outcome: audit.Deny, Level: audit.Security, Detail: why})
+			return
+		}
+		runErr = err
+		if err == nil {
+			actionStart = time.Now()
+			runErr = func() error {
+				defer release()
+				if up {
+					// A redeploy is an `up` — recover from a stranded name conflict (interrupted recreate).
+					return s.runUpWithConflictReap(actionCtx, project, declared,
+						func(c context.Context, ol func(string)) error { return s.runner.RunHeld(c, job, ol) },
+						s.runner.RemoveContainersHeld, onl)
+				}
+				return s.runner.RunHeld(actionCtx, job, onl) // restart/start: no name-allocation to conflict
+			}()
+		}
 		// The operator's action is never held back, but automatic starters wait for what it started.
 		s.recordStart(project, service, actionStart, false)
 	}
@@ -289,7 +378,81 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 	} else {
 		writeln("\n[done]")
 	}
-	_ = s.audit.Log(ctx, audit.Event{Actor: actor, IP: peer, Action: "lifecycle_" + action, Target: target, Outcome: auditOutcome, Level: level})
+	_ = s.audit.Log(ctx, audit.Event{Actor: actor, IP: peer, Action: "lifecycle_" + action, Target: lr.target(), Outcome: auditOutcome, Level: level})
+	if runErr == nil && action != "stop" {
+		s.noteAppRulesAfterStart(ctx, project)
+	}
+}
+
+// actionBlocked is the refusal of an operator action for why (lifecycleBlock).
+func actionBlocked(action, why string) string {
+	return action + " blocked: " + why
+}
+
+// deployRunningReason is why an operator action, or a step of a paced one, doesn't run while a deploy of the
+// app runs.
+const deployRunningReason = "a deploy of this app is running; try again when it ends"
+
+// appDeletingReason is why an operator action, or a step of a paced one, doesn't run while the app is being
+// deleted (deleteRunning).
+const appDeletingReason = "this app is being deleted"
+
+// lifecycleBlock is why an operator's start, restart or redeploy of project, or the next step of a paced one,
+// may not run now: the app is being deleted (deleteRunning), or a deploy of it runs (deployRunning); "" when
+// neither.
+func (s *Server) lifecycleBlock(project string) string {
+	switch {
+	case s.deleteRunning(project):
+		return appDeletingReason
+	case s.deployRunning(project):
+		return deployRunningReason
+	}
+	return ""
+}
+
+// lifecycleSlot takes the docker slot for an operator's start, restart or redeploy made as one docker call (not
+// paced), then asks lifecycleBlock again with the slot held: runLifecycle asked before the wait for the slot,
+// which has no bound of its own, and a deploy or an app delete may have begun meanwhile. A deploy sets its mark
+// before it takes the slot for its stop step, the first thing it changes, and an app delete before its `down`,
+// so the answer given while the slot is held stays true until it is released. It returns the slot's release; or
+// why the action may not run, the slot given up; or the error of the wait.
+func (s *Server) lifecycleSlot(ctx context.Context, project string) (release func(), why string, err error) {
+	sem := s.runner.Semaphore()
+	if err := sem.Acquire(ctx); err != nil {
+		return nil, "", err
+	}
+	if why := s.lifecycleBlock(project); why != "" {
+		sem.Release()
+		return nil, why, nil
+	}
+	return sem.Release, "", nil
+}
+
+// noteAppRulesAfterStart checks project's record again (noteAppRules) after an operator's start, restart or
+// redeploy worked, when the record says the app can't be started (blocked, no compose file): the action read
+// the app's compose file and handed its env to docker compose, so what the record says may be fixed (a .env
+// put right since), and its notice would stay until the next deploy or Mooring's next start. noteAppRules wants
+// the git-deploy gate held, as every writer of an app's compose file holds it: taken without waiting; while it
+// is busy the record is left as it is (a deploy checks it at its end). A next_deploy record is left alone: no
+// start changes what it says.
+func (s *Server) noteAppRulesAfterStart(ctx context.Context, project string) {
+	if rec, ok := s.readAppRules(project); !ok || rec.Kind == AppRulesNextDeploy {
+		return
+	}
+	if s.gitDeploy == nil || !s.gitDeploy.TryAcquire() {
+		s.log.Info("app rules: the record of what keeps the app from running was not checked again after the start: the git-deploy gate is busy; a deploy checks it when it ends, and so does Mooring's next start", "app", project)
+		return
+	}
+	defer s.gitDeploy.Release()
+	// The action is done and reported; a panic here is logged, never the handler's.
+	defer func() {
+		if rec := recover(); rec != nil {
+			s.logDeployPanic("app rules record after a start", project, rec)
+		}
+	}()
+	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	s.noteAppRules(nctx, project)
 }
 
 func serviceSuffix(service string) string {
@@ -297,6 +460,15 @@ func serviceSuffix(service string) string {
 		return ""
 	}
 	return " -- " + service
+}
+
+// envFileProblem is renderEnvFile's error for an operator: a refused .env says what to do itself; anything
+// else is a failure to write the env file. renderEnvFile's errors name a file or a key, never a value.
+func envFileProblem(err error) string {
+	if errors.Is(err, errDotEnvUnsafe) {
+		return err.Error()
+	}
+	return "could not write the env file: " + err.Error()
 }
 
 // lifecycleReq is one operator lifecycle action, as runLifecycle validated it.
@@ -321,13 +493,13 @@ func (s *Server) pacedStartsEnabled() bool {
 var lifecycleVerb = map[string]string{"start": "starting", "restart": "restarting", "redeploy": "redeploying"}
 
 // pacedLifecycle starts, restarts or redeploys the service — or every non-scheduled service of the app,
-// dependencies first — one at a time, each waited for (runRollout). A service that fails to start or
+// dependencies first — one at a time, each waited for (runRollout). base is the app's compose target with
+// its env file. A service that fails to start or
 // doesn't settle is reported and the rest still run: a lifecycle action is often the recovery action.
 // Only when nothing started does the action fail, as the single compose call would have.
-func (s *Server) pacedLifecycle(ctx context.Context, lr lifecycleReq, app *monitor.App, def *definition.Definition, envFile string, depID int64, writeln func(string, ...any)) {
+func (s *Server) pacedLifecycle(ctx context.Context, lr lifecycleReq, app *monitor.App, def *definition.Definition, base dockerexec.Job, depID int64, writeln func(string, ...any)) {
 	defer s.beginForeground()()      // scheduled tasks and backups don't take the docker slot between its steps
 	bg := context.WithoutCancel(ctx) // records and audit outlive a closed browser tab
-	base := dockerexec.Job{Project: lr.project, Dir: app.WorkingDir, ConfigFiles: app.ConfigFiles, EnvFile: envFile}
 	steps, order, running := lifecycleSteps(app, def, lr.service, lr.action, base, s.cfg.Server.StartGateSettings())
 	if lr.service == "" {
 		writeln("%s %s one service at a time: %s", lifecycleVerb[lr.action], lr.project, strings.Join(order, ", "))
@@ -379,6 +551,7 @@ func (s *Server) pacedLifecycle(ctx context.Context, lr lifecycleReq, app *monit
 	}
 	s.recordDeployFinish(bg, depID, 0, outcome)
 	_ = s.audit.Log(bg, audit.Event{Actor: lr.actor, IP: lr.peer, Action: "lifecycle_" + lr.action, Target: lr.target(), Outcome: audit.OK, Level: audit.Info, Detail: detail})
+	s.noteAppRulesAfterStart(bg, lr.project)
 }
 
 // pacedCopyAction restarts or starts one copy of a scaled service through a one-step rollout: it waits
@@ -413,11 +586,23 @@ func (s *Server) pacedCopyAction(ctx context.Context, lr lifecycleReq, def *defi
 }
 
 // runLifecycleRollout runs steps (runRollout) and also reports which services' steps never started:
-// their docker call failed, or the rollout ended before them — those get a problem too.
+// their docker call failed, or the rollout ended before them — those get a problem too. Before each step it
+// checks that no deploy or delete of the app has begun since the action did (lifecycleBlock, as runLifecycle
+// checks it first), before the wait for the docker slot and again with the slot held (as lifecycleSlot): one
+// that has stops the rollout there, and the steps left are not started.
 func (s *Server) runLifecycleRollout(ctx context.Context, steps []rolloutStep, o rolloutOpts) ([]rolloutProblem, map[string]bool) {
 	notStarted := map[string]bool{}
 	if len(steps) == 0 {
 		return nil, notStarted
+	}
+	ownLock := o.Lock == nil
+	blocked := "" // what the check that stopped the rollout said
+	if ownLock {
+		check := func() bool {
+			blocked = s.lifecycleBlock(o.App)
+			return blocked == ""
+		}
+		o.Lock, o.SlotCheck = check, check
 	}
 	started := map[string]bool{}
 	then := o.Started
@@ -436,13 +621,20 @@ func (s *Server) runLifecycleRollout(ctx context.Context, steps []rolloutStep, o
 		}
 		return false
 	}
+	why := ""
+	switch {
+	case ownLock && errors.Is(err, errRolloutLocked):
+		why = blocked
+	case err != nil:
+		why = err.Error()
+	}
 	for _, st := range steps {
 		if started[st.Service] {
 			continue
 		}
 		notStarted[st.Service] = true
 		if err != nil && !reported(st.Service) {
-			problems = append(problems, rolloutProblem{Service: st.Service, Reason: "not started: " + err.Error()})
+			problems = append(problems, rolloutProblem{Service: st.Service, Reason: "not started: " + why})
 		}
 	}
 	if last := steps[len(steps)-1].Service; err != nil && started[last] && !reported(last) {
@@ -699,50 +891,6 @@ func distinctServiceNames(app *monitor.App) []string {
 	return out
 }
 
-// validateAppCompose reads the app's compose config file(s) and runs each through
-// the §5.6 validator with the app's .env for ${VAR} resolution. Each file is
-// checked individually, so a dangerous key in any override is caught.
-// validateAppCompose reads the app's compose config file(s) and runs each through
-// the §5.6 validator. NOTE (review #8/#11/#12/#14): the run_dir and config_files
-// come from compose container labels (operator-deployed, not in-container-app
-// controllable) and each file is validated individually rather than merged; the
-// durable fix (Mooring-owned run_dir + cat-file of the pinned commit) lands with
-// repo-path provisioning (M6/M8, plan §5.6(e)). Here we add the cheap guards that
-// reduce blast radius now.
-func (s *Server) validateAppCompose(app *monitor.App, env compose.Env) compose.Result {
-	var res compose.Result
-	reject := func(msg string) compose.Result {
-		res.Violations = append(res.Violations, compose.Violation{Message: msg})
-		return res
-	}
-
-	// run_dir sanity: must be an absolute, non-sensitive directory we can confine
-	// binds under. Refuse to validate (and therefore to deploy) otherwise.
-	rd := filepath.Clean(app.WorkingDir)
-	if app.WorkingDir == "" || !filepath.IsAbs(rd) {
-		return reject("app working directory is missing or not absolute; refusing to deploy")
-	}
-	if rd == "/" || isSensitiveDir(rd) {
-		return reject("app working directory " + rd + " is a sensitive/forbidden path; refusing to deploy")
-	}
-
-	files := app.ConfigFiles
-	if len(files) == 0 {
-		return reject("no compose config files found for this project")
-	}
-	opts := compose.Options{ProtectedPaths: s.protectedHostPaths()}
-	for _, f := range files {
-		data, err := os.ReadFile(f)
-		if err != nil {
-			res.Violations = append(res.Violations, compose.Violation{Message: "cannot read compose file " + f})
-			continue
-		}
-		r := compose.ValidateBytes(data, env, rd, opts)
-		res.Violations = append(res.Violations, r.Violations...)
-	}
-	return res
-}
-
 // protectedHostPaths are Mooring-owned host paths a bind mount must never reach
 // (the DB lives in DataDir; the master key lives in the config dir) — review #17.
 func (s *Server) protectedHostPaths() []string {
@@ -754,6 +902,30 @@ func (s *Server) protectedHostPaths() []string {
 		p = append(p, filepath.Dir(s.configPath))
 	}
 	return p
+}
+
+// composeOptions are the compose validator's options for this server: the protected host paths and
+// the host ports of Mooring's own configured listeners (the validator already refuses the defaults).
+func (s *Server) composeOptions() compose.Options {
+	opts := compose.Options{ProtectedPaths: s.protectedHostPaths(), ReservedPortKeys: map[int]string{}}
+	for _, l := range []struct{ key, addr string }{
+		{"bind_addr", s.cfg.BindAddr},
+		{"admin.edge_listen", s.cfg.AdminEdgeListen()},
+		{"docker.proxy_addr", s.cfg.Docker.ProxyAddr},
+		{"admin.listen", s.cfg.Admin.Listen},
+	} {
+		_, port, err := net.SplitHostPort(strings.TrimSpace(l.addr))
+		if err != nil {
+			continue // empty, or a unix socket ("unix//run/…")
+		}
+		if n, err := strconv.Atoi(port); err == nil && n > 0 && n <= 65535 {
+			opts.ReservedPorts = append(opts.ReservedPorts, n)
+			if _, seen := opts.ReservedPortKeys[n]; !seen {
+				opts.ReservedPortKeys[n] = l.key
+			}
+		}
+	}
+	return opts
 }
 
 // isSensitiveDir reports whether dir is (or is inside) a clearly sensitive host

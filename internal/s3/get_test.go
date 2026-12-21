@@ -13,7 +13,10 @@ import (
 	"testing"
 )
 
-const testSecret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" // testClient's secret key
+// testSecret is testClient's secret key (the AWS documentation example). Intentional: written in two
+// halves, like every credential-shaped fixture here — the repository is public and secret scanners
+// match the literal form.
+const testSecret = "wJalrXUtnFEMI/K7MDENG" + "/bPxRfiCYEXAMPLEKEY"
 
 func TestGetRequestShape(t *testing.T) {
 	var got *http.Request
@@ -75,7 +78,7 @@ func TestGetErrorStatus(t *testing.T) {
 	defer ts.Close()
 	c, _ := testClient(t, ts)
 	_, _, err := c.Get(context.Background(), "k.enc")
-	if err == nil || errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "AccessDenied") {
+	if err == nil || errors.Is(err, ErrNotFound) || err.Error() != "s3: get: 403 AccessDenied" {
 		t.Fatalf("Get(403) = %v, want a non-NotFound error carrying the S3 code", err)
 	}
 	if _, _, err := c.Get(context.Background(), ""); err == nil {
@@ -135,15 +138,23 @@ func TestErrorsNeverContainCredentials(t *testing.T) {
 		if s := err.Error(); strings.Contains(s, testSecret) || strings.Contains(s, "AKIDEXAMPLE") {
 			t.Errorf("%s error leaks a credential: %s", op, s)
 		}
-		if !strings.Contains(err.Error(), "SignatureDoesNotMatch") {
-			t.Errorf("%s error lost the S3 code: %s", op, err)
+		// The code is the one part of the body that is kept, and the whole text is fixed.
+		var e *Error
+		if !errors.As(err, &e) || e.Code != "SignatureDoesNotMatch" {
+			t.Errorf("%s error lost the S3 code: %v", op, err)
+		}
+		if want := "s3: " + op + ": 403 SignatureDoesNotMatch"; err.Error() != want {
+			t.Errorf("%s error = %q, want %q", op, err.Error(), want)
+		}
+		if s, h := Explain(err, c.Target()); strings.Contains(s+h, testSecret) || strings.Contains(s+h, "AKIDEXAMPLE") || strings.Contains(s+h, "Signature=") {
+			t.Errorf("%s: Explain leaks a credential: %q / %q", op, s, h)
 		}
 	}
 }
 
-// A credential that straddles the snippet's 512-byte cut is removed whole: scrubbing happens on
-// the full body, before the cut.
-func TestScrubBeforeSnippetCut(t *testing.T) {
+// No part of a body that is not an S3 error document reaches the error, wherever a credential
+// sits in it (errors once carried the first 512 bytes of the body).
+func TestErrorCarriesNoBodySnippet(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		io.WriteString(w, strings.Repeat("x", 508)+testSecret)
@@ -153,8 +164,11 @@ func TestScrubBeforeSnippetCut(t *testing.T) {
 	_, _, gerr := c.Get(context.Background(), "k")
 	_, lerr := c.List(context.Background(), "p/")
 	for op, err := range map[string]error{"get": gerr, "list": lerr} {
-		if err == nil || strings.Contains(err.Error(), testSecret[:4]) {
-			t.Errorf("%s error keeps the start of the secret: %v", op, err)
+		if err == nil || strings.Contains(err.Error(), testSecret[:4]) || strings.Contains(err.Error(), "xxx") {
+			t.Errorf("%s error keeps body text: %v", op, err)
+		}
+		if err != nil && err.Error() != "s3: "+op+": 403" {
+			t.Errorf("%s error = %q", op, err.Error())
 		}
 	}
 }

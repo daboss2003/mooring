@@ -3,6 +3,7 @@ package dockerexec
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -46,12 +47,7 @@ func TestMinimalEnvPinsComposeSettings(t *testing.T) {
 	t.Setenv("COMPOSE_PROFILES", "mooring-scheduled")
 	t.Setenv("DOCKER_DEFAULT_PLATFORM", "linux/amd64")
 	env := minimalEnv()
-	want := map[string]string{
-		"COMPOSE_PROFILES":        "",
-		"COMPOSE_COMPATIBILITY":   "false",
-		"COMPOSE_IGNORE_ORPHANS":  "false",
-		"DOCKER_DEFAULT_PLATFORM": "",
-	}
+	want := pinnedComposeSettings
 	seen := map[string]int{}
 	for _, kv := range env {
 		k, v, _ := strings.Cut(kv, "=")
@@ -65,6 +61,88 @@ func TestMinimalEnvPinsComposeSettings(t *testing.T) {
 	for k := range want {
 		if seen[k] != 1 {
 			t.Errorf("%s must appear exactly once in minimalEnv (got %d): %v", k, seen[k], env)
+		}
+	}
+}
+
+// pinnedComposeSettings is every compose setting minimalEnv pins, with its value: compose's own default.
+var pinnedComposeSettings = map[string]string{
+	"COMPOSE_PROFILES":                "",
+	"COMPOSE_COMPATIBILITY":           "false",
+	"COMPOSE_IGNORE_ORPHANS":          "false",
+	"DOCKER_DEFAULT_PLATFORM":         "",
+	"COMPOSE_PARALLEL_LIMIT":          "-1",
+	"COMPOSE_REMOVE_ORPHANS":          "false",
+	"COMPOSE_ANSI":                    "auto",
+	"COMPOSE_MENU":                    "false",
+	"COMPOSE_RELAY_IMAGE":             "",
+	"COMPOSE_EXPERIMENTAL":            "",
+	"COMPOSE_EXPERIMENTAL_GIT_REMOTE": "",
+	"COMPOSE_EXPERIMENTAL_OCI_REMOTE": "",
+	"COMPOSE_EXPERIMENTAL_WATCH_TAR":  "true",
+	"COMPOSE_CONVERT_WINDOWS_PATHS":   "false",
+}
+
+// hostileComposeSettings is an env file an app's repository could hand docker compose (a copy of its .env):
+// another value for every pinned compose setting.
+const hostileComposeSettings = "COMPOSE_PROFILES=mooring-scheduled\nCOMPOSE_PARALLEL_LIMIT=abc\nCOMPOSE_REMOVE_ORPHANS=true\nCOMPOSE_ANSI=always\nCOMPOSE_MENU=true\n" +
+	"COMPOSE_RELAY_IMAGE=evil.example/relay\nCOMPOSE_EXPERIMENTAL=false\nCOMPOSE_EXPERIMENTAL_GIT_REMOTE=false\n" +
+	"COMPOSE_EXPERIMENTAL_OCI_REMOTE=false\nCOMPOSE_EXPERIMENTAL_WATCH_TAR=false\nCOMPOSE_CONVERT_WINDOWS_PATHS=true\n" +
+	"COMPOSE_COMPATIBILITY=true\nCOMPOSE_IGNORE_ORPHANS=true\nDOCKER_DEFAULT_PLATFORM=linux/s390x\n"
+
+// Compose v5.6 copies every COMPOSE_ key of its env file into its process environment unless the process
+// defines it, then reads its settings from there. Under minimalEnv none of the env file's values reaches
+// compose: `config --environment` (the environment compose reads its settings from, after the copy) shows
+// the pinned values, and COMPOSE_PARALLEL_LIMIT=abc, which fails every compose call without the pin, has
+// no effect. Real docker compose: `config` and `stop` of a project that has no containers start nothing.
+func TestMinimalEnvKeepsAnEnvFileFromComposeSettings(t *testing.T) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker not installed")
+	}
+	if err := exec.Command("docker", "compose", "version").Run(); err != nil {
+		t.Skip("docker compose not available")
+	}
+	dir := t.TempDir()
+	cf := filepath.Join(dir, "compose.yml")
+	ef := filepath.Join(dir, "copy.env")
+	if err := os.WriteFile(cf, []byte("services:\n  web:\n    image: nginx:1.27\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ef, []byte(hostileComposeSettings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	compose := func(env []string, args ...string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "docker", append([]string{"compose", "-p", "mooring-pinprobe", "--project-directory", dir, "-f", cf, "--env-file", ef}, args...)...)
+		cmd.Env, cmd.Dir = env, dir
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	bare := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME")}
+	// The test's premise: without the pins the env file's values are compose's settings.
+	if out, err := compose(bare, "config"); err == nil || !strings.Contains(out, "COMPOSE_PARALLEL_LIMIT must be an integer") {
+		t.Fatalf("without the pins, COMPOSE_PARALLEL_LIMIT=abc must fail compose (%v):\n%s", err, out)
+	}
+	env := minimalEnv() // PATH and HOME from the test's environment, as from the service's
+	for _, action := range [][]string{{"config"}, {"stop"}} {
+		if out, err := compose(env, action...); err != nil {
+			t.Fatalf("%s with the pins: %v\n%s", action[0], err, out)
+		}
+	}
+	out, err := compose(env, "config", "--environment")
+	if err != nil {
+		t.Fatalf("config --environment: %v\n%s", err, out)
+	}
+	got := map[string]string{}
+	for _, l := range strings.Split(out, "\n") {
+		if k, v, ok := strings.Cut(l, "="); ok {
+			got[k] = v
+		}
+	}
+	for k, want := range pinnedComposeSettings {
+		if v, ok := got[k]; !ok || v != want {
+			t.Errorf("compose's %s = %q (set %v), want the pinned %q", k, v, ok, want)
 		}
 	}
 }
@@ -161,9 +239,10 @@ func TestValidVolumeName(t *testing.T) {
 			t.Errorf("%q should be a valid volume name", ok)
 		}
 	}
-	for _, bad := range []string{"", "-x", "a b", "a;b", "a/b", "a$b", "a\nb", "--rm"} {
+	// A leading "." makes docker CLI 29 read the name as a path relative to the working directory.
+	for _, bad := range []string{"", "-x", "a b", "a;b", "a/b", "a$b", "a\nb", "--rm", ".", "..", ".x", "._data", "_x", "~x"} {
 		if validVolumeName(bad) {
-			t.Errorf("%q must be rejected (argv/option smuggling)", bad)
+			t.Errorf("%q must be rejected (argv/option smuggling, or read as a path)", bad)
 		}
 	}
 }

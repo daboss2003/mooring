@@ -249,12 +249,13 @@ func (s *Server) githubConnectRepo(w http.ResponseWriter, r *http.Request, owner
 
 	// Discover mooring files using the OAuth token over HTTPS.
 	repoURL := "https://github.com/" + owner + "/" + name + ".git"
-	if !s.gitDeploy.TryAcquire() {
+	files, ok, derr := s.discoverUnderGate(func() ([]discoveredFile, error) {
+		return s.discoverMooringFiles(r.Context(), repoURL, "refs/heads/"+branch, git.Creds{Token: conn.Token})
+	})
+	if !ok {
 		http.Error(w, "a git operation is already in progress; try again shortly", http.StatusConflict)
 		return
 	}
-	files, derr := s.discoverMooringFiles(r.Context(), repoURL, "refs/heads/"+branch, git.Creds{Token: conn.Token})
-	s.gitDeploy.Release()
 	if derr != nil {
 		http.Error(w, "could not read the repository from github: "+derr.Error(), http.StatusBadGateway)
 		return

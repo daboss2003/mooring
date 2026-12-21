@@ -39,6 +39,12 @@ func ParseNamed(raw []byte, file string) (*Definition, error) {
 	if err := d.validateEnvelope(); err != nil {
 		return nil, explainRefusal(raw, file, reflect.TypeOf(d), err)
 	}
+	// Intentional: ParseStored does not run these. They are rules for new input (validateNewInput),
+	// and a canonical stored before one existed must stay readable; the compose validator refuses
+	// such an app at its next deploy or compose action instead.
+	if err := d.Spec.validateNewInput(); err != nil {
+		return nil, explainRefusal(raw, file, reflect.TypeOf(d), err)
+	}
 	return &d, nil
 }
 
@@ -62,7 +68,7 @@ func Kind(raw []byte) (string, error) {
 	var env struct {
 		Kind string `yaml:"kind"`
 	}
-	if err := yaml.Unmarshal(raw, &env); err != nil {
+	if err := yamldiag.Safe(func() error { return yaml.Unmarshal(raw, &env) }); err != nil {
 		// Intentional: no target type — this read looks at one key only, so the file's other keys
 		// are not this refusal's to judge.
 		return "", explainRefusal(raw, "", nil, &decodeError{prefix: "invalid YAML: ", err: err})
@@ -81,7 +87,9 @@ func PeekMetadata(raw []byte) (slug, name string) {
 			Name string `yaml:"name"`
 		} `yaml:"metadata"`
 	}
-	_ = yaml.Unmarshal(raw, &m)
+	if err := yamldiag.Safe(func() error { return yaml.Unmarshal(raw, &m) }); errors.Is(err, yamldiag.ErrDecoderPanic) {
+		return "", "" // nothing read from a document the decoder could not finish
+	}
 	return strings.TrimSpace(m.Metadata.Slug), strings.TrimSpace(m.Metadata.Name)
 }
 
@@ -107,12 +115,14 @@ func hardenAndDecode(raw []byte, target any) error {
 	// Pass 2: typed decode with unknown-field rejection.
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
-	if err := dec.Decode(target); err != nil {
+	if err := yamldiag.Safe(func() error { return dec.Decode(target) }); err != nil {
 		return &decodeError{prefix: "definition rejected (unknown or mistyped field): ", err: err}
 	}
 	// A second document is not allowed (a parser-differential / smuggle vector).
-	if err := dec.Decode(new(yaml.Node)); err != io.EOF {
-		return errors.New("a definition must contain exactly one document")
+	var extra yaml.Node
+	if err := dec.Decode(&extra); err != io.EOF {
+		// A second document that parses carries the position of its "---"; one that does not has none.
+		return &extraDocumentError{line: extra.Line, col: extra.Column}
 	}
 	return nil
 }

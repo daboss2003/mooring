@@ -25,7 +25,7 @@ type composeService struct {
 	Ports           []string        `yaml:"ports,omitempty"`
 	Volumes         []string        `yaml:"volumes,omitempty"`
 	Environment     []string        `yaml:"environment,omitempty"`
-	Command         []string        `yaml:"command,omitempty"`
+	Command         []composeArg    `yaml:"command,omitempty"`
 	Healthcheck     *composeHealth  `yaml:"healthcheck,omitempty"`
 	DependsOn       []string        `yaml:"depends_on,omitempty"`
 	MemLimit        string          `yaml:"mem_limit,omitempty"`
@@ -63,11 +63,33 @@ type composeBuild struct {
 // test-only healthcheck renders byte-identically to before they existed (no recreate on
 // upgrade). start_interval is not expressible: it needs Docker Engine API 1.44+.
 type composeHealth struct {
-	Test        []string `yaml:"test"`
-	Interval    string   `yaml:"interval,omitempty"`
-	Timeout     string   `yaml:"timeout,omitempty"`
-	Retries     int      `yaml:"retries,omitempty"`
-	StartPeriod string   `yaml:"start_period,omitempty"`
+	Test        []composeArg `yaml:"test"`
+	Interval    string       `yaml:"interval,omitempty"`
+	Timeout     string       `yaml:"timeout,omitempty"`
+	Retries     int          `yaml:"retries,omitempty"`
+	StartPeriod string       `yaml:"start_period,omitempty"`
+}
+
+// composeArg is one command or healthcheck argument, the list items mooring.yaml controls as free
+// text. Intentional: an argument that is exactly "<<" is written double-quoted. yaml.v3 writes it
+// plain, and docker compose reads a plain << list item as a YAML merge key and drops it (command
+// [sh, <<, -c] ran as [sh, -c]; checked with `docker compose config`, compose v5.6.0). Every other
+// argument is marshalled as the plain string it is, so the bytes are what they were before.
+type composeArg string
+
+func (a composeArg) MarshalYAML() (any, error) {
+	if a == "<<" {
+		return &yaml.Node{Kind: yaml.ScalarNode, Style: yaml.DoubleQuotedStyle, Value: string(a)}, nil
+	}
+	return string(a), nil
+}
+
+func composeArgs(argv []string) []composeArg {
+	out := make([]composeArg, len(argv))
+	for i, a := range argv {
+		out[i] = composeArg(a)
+	}
+	return out
 }
 
 // scheduledProfile is the compose profile Mooring puts on scheduled-only (cron) services so
@@ -179,11 +201,11 @@ func Generate(spec Spec) ([]byte, error) {
 			cs.Environment = append(cs.Environment, CommitEnvKey+"="+spec.Commit)
 		}
 		if len(svc.Command) > 0 {
-			cs.Command = svc.Command
+			cs.Command = composeArgs(svc.Command)
 		}
 		if hc := svc.Healthcheck; hc != nil && len(hc.Test) > 0 {
 			cs.Healthcheck = &composeHealth{
-				Test:     append([]string{"CMD"}, hc.Test...),
+				Test:     composeArgs(append([]string{"CMD"}, hc.Test...)),
 				Interval: hc.Interval, Timeout: hc.Timeout, Retries: hc.Retries, StartPeriod: hc.StartPeriod,
 			}
 		}

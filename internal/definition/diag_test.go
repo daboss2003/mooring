@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -83,11 +84,23 @@ func loadCorpus(t *testing.T) []corpusRecord {
 func TestParseVerdictsUnchanged(t *testing.T) {
 	corpus := loadCorpus(t)
 	accepted, refused := 0, 0
+	changed := map[string]int{}
 	for i, r := range corpus {
 		var err error
 		switch r.Kind {
 		case "app":
 			_, err = Parse(r.Raw)
+			if rule := newInputRuleOf(err); r.OK && rule != "" {
+				// Refused on purpose by a rule for new input added since: a stored canonical still reads.
+				changed[rule]++
+				if _, serr := ParseStored(r.Raw); serr != nil {
+					t.Errorf("#%d ParseStored must still read it: %v", i, serr)
+				}
+				if _, nerr := ParseNamed(r.Raw, "mooring.prod.yaml"); newInputRuleOf(nerr) != rule {
+					t.Errorf("#%d ParseNamed: %v, want the refusal %q", i, nerr, rule)
+				}
+				continue
+			}
 			// The named and the stored entry points share the verdict.
 			if _, nerr := ParseNamed(r.Raw, "mooring.prod.yaml"); (nerr == nil) != r.OK {
 				t.Errorf("#%d ParseNamed: accepted=%v, before=%v\n%s", i, nerr == nil, r.OK, r.Raw)
@@ -147,7 +160,32 @@ func TestParseVerdictsUnchanged(t *testing.T) {
 	if accepted < 100 || refused < 500 {
 		t.Fatalf("corpus too small: %d accepted, %d refused", accepted, refused)
 	}
-	t.Logf("corpus: %d inputs, %d accepted, %d refused — verdicts unchanged", len(corpus), accepted, refused)
+	for rule, n := range newInputRules {
+		if changed[rule] != n {
+			t.Errorf("%d accepted inputs refused for %q, want %d", changed[rule], rule, n)
+		}
+	}
+	t.Logf("corpus: %d inputs, %d accepted, %d refused — verdicts unchanged but for %v", len(corpus), accepted, refused, changed)
+}
+
+// newInputRules are the rules for new input (validateNewInput) added after the corpus was captured that refuse an
+// input the corpus has as accepted, each with how many it refuses: Parse and ParseNamed refuse it now, ParseStored
+// still reads it.
+var newInputRules = map[string]int{
+	"is declared twice; remove one of them": 1, // v0.35.0: a secret declared twice (#396 lists DATABASE_URL twice)
+}
+
+// newInputRuleOf is the newInputRules entry err is a refusal for, or "".
+func newInputRuleOf(err error) string {
+	if err == nil {
+		return ""
+	}
+	for rule := range newInputRules {
+		if strings.Contains(err.Error(), rule) {
+			return rule
+		}
+	}
+	return ""
 }
 
 func TestParseOversizeStillRefused(t *testing.T) {
@@ -455,5 +493,118 @@ func TestPositionsAroundDocumentMarkers(t *testing.T) {
 	if p := d.Problems[0]; len(d.Problems) != 1 || p.Pos != (yamldiag.Pos{Line: 22, Col: 9}) || p.Excerpt != "        <<: {hsts: true, nope: 1}" ||
 		!strings.Contains(p.Msg, "merge keys (<<) are not allowed") {
 		t.Errorf("a merge key: %+v", d.Problems)
+	}
+}
+
+// A file with a second YAML document is refused as before, and the refusal says where the second
+// document starts: the "---" line.
+func TestSecondDocumentIsLocated(t *testing.T) {
+	const (
+		msg  = "a definition must contain exactly one document"
+		hint = "remove this line and everything below it, or put the second definition in its own file"
+	)
+	crlf := strings.ReplaceAll(goodDef, "\n", "\r\n")
+	scalar := strings.Replace(goodDef, "          DATABASE_URL:", "          NOTE: |\n            a\n            ---\n            b\n          DATABASE_URL:", 1)
+	for _, tc := range []struct {
+		name, src       string
+		line, col       int // 0: no position
+		excerpt, before string
+	}{
+		{"a valid second document", goodDef + "---\nsecond: doc\n", 23, 1, "---", "        hsts: true"},
+		{"a second definition", goodDef + "---\n" + goodDef, 23, 1, "---", "        hsts: true"},
+		{"an empty second document", goodDef + "---\n", 23, 1, "---", "        hsts: true"},
+		{"an empty second document, no line break", goodDef + "---", 23, 1, "---", "        hsts: true"},
+		{"a comment only", goodDef + "\n# more\n--- # the next app\n# nothing\n", 25, 1, "--- # the next app", "# more"},
+		{"content on the marker's line", goodDef + "--- second\n", 23, 1, "--- second", "        hsts: true"},
+		{"a second document that does not parse", goodDef + "---\nsecond: [\n", 23, 1, "---", "        hsts: true"},
+		{"three documents", goodDef + "---\nsecond: doc\n---\nthird: doc\n", 23, 1, "---", "        hsts: true"},
+		{"after an end marker", goodDef + "...\n---\nsecond: doc\n", 24, 1, "---", "..."},
+		{"after an end marker and a comment", goodDef + "...\n# c\n\n---\n", 26, 1, "---", ""},
+		{"content after an end marker", goodDef + "...\nsecond: doc\n", 24, 1, "second: doc", "..."},
+		{"a leading marker", "---\n" + goodDef + "---\nsecond: doc\n", 24, 1, "---", "        hsts: true"},
+		{"CRLF line endings", crlf + "---\r\nsecond: doc\r\n", 23, 1, "---", "        hsts: true"},
+		{"CRLF, a second document that does not parse", crlf + "---\r\nsecond: [\r\n", 23, 1, "---", "        hsts: true"},
+		{"a marker in a block scalar first", scalar + "---\nsecond: doc\n", 27, 1, "---", "        hsts: true"},
+	} {
+		{
+			err := second(Parse([]byte(tc.src)))
+			d := diagOf(t, err)
+			if len(d.Problems) != 1 {
+				t.Fatalf("%s: one problem expected: %+v", tc.name, d.Problems)
+			}
+			p := d.Problems[0]
+			if p.Pos != (yamldiag.Pos{Line: tc.line, Col: tc.col}) || p.Msg != msg || p.Hint != hint || p.Excerpt != tc.excerpt ||
+				p.Kind != yamldiag.KindSemantic || p.Path != "" {
+				t.Errorf("%s: got %+v, want %d:%d %q", tc.name, p, tc.line, tc.col, tc.excerpt)
+			}
+			if want := "mooring.yaml:23:1: " + msg + " (hint: " + hint + ")"; tc.line == 23 && oneLine(t, err) != want {
+				t.Errorf("%s: Error():\n got %s\nwant %s", tc.name, err.Error(), want)
+			}
+			want := "mooring.yaml:" + strconv.Itoa(tc.line) + ":1: " + msg + "\n  " + strconv.Itoa(tc.line-1) + " | " + tc.before + "\n  " +
+				strconv.Itoa(tc.line) + " | " + tc.excerpt + "\n     | ^\n   hint: " + hint + "\n"
+			if got := d.Terminal(); got != want {
+				t.Errorf("%s: Terminal():\n got %s\nwant %s", tc.name, got, want)
+			}
+			if d.Cause == nil || d.Cause.Error() != msg {
+				t.Errorf("%s: the refusal's own text is not kept: %v", tc.name, d.Cause)
+			}
+		}
+	}
+
+	// A host definition is told the same.
+	err := second(ParseHost([]byte(goodHost + "---\nsecond: doc\n")))
+	d := diagOf(t, err)
+	hostLine := strings.Count(goodHost, "\n") + 1
+	if p := d.Problems[0]; len(d.Problems) != 1 || p.Pos != (yamldiag.Pos{Line: hostLine, Col: 1}) || p.Msg != msg || p.Hint != hint || p.Excerpt != "---" {
+		t.Errorf("a host definition: %+v", d.Problems)
+	}
+	// A stored canonical is refused with the text alone.
+	if err := second(ParseStored([]byte(goodDef + "---\nsecond: doc\n"))); err == nil || err.Error() != "stored definition: "+msg {
+		t.Errorf("a stored definition: %v", err)
+	}
+
+	// One document, whatever markers it has: accepted as before.
+	for name, src := range map[string]string{
+		"a leading marker":          "---\n" + goodDef,
+		"a leading marker, comment": "# app\n--- # shop\n" + goodDef,
+		"an end marker":             goodDef + "...\n",
+		"an end marker, a comment":  goodDef + "...\n# done\n",
+		"two end markers":           goodDef + "...\n...\n",
+		"CRLF":                      crlf,
+	} {
+		if _, err := Parse([]byte(src)); err != nil {
+			t.Errorf("%s: refused: %v", name, err)
+		}
+	}
+
+	// An indented "---" in a block scalar is text: the file has one document (and is refused for the
+	// line break in the value, which is another rule).
+	if err := second(Parse([]byte(scalar))); err == nil || strings.Contains(err.Error(), "document") || !strings.Contains(err.Error(), "control character") {
+		t.Errorf("a marker in a block scalar: %v", err)
+	}
+
+	// What the parser itself refuses about the second document stays the parser's refusal.
+	err = second(Parse([]byte(goodDef + "---\n@second\n")))
+	if d := diagOf(t, err); !strings.HasPrefix(oneLine(t, err), legacySyntaxPrefix+"mooring.yaml:24:1: ") || len(d.Problems) != 1 || d.Problems[0].Kind != yamldiag.KindSyntax {
+		t.Errorf("a second document the scanner refuses: %v", err)
+	}
+
+	// The decoder's own verdict and position, as hardenAndDecode reports them.
+	var target map[string]any
+	var xe *extraDocumentError
+	for src, want := range map[string][2]int{
+		"a: 1\n---\nb: 2\n":      {2, 1},
+		"a: 1\n---\n":            {2, 1},
+		"a: 1\n...\n---\nb: 2\n": {3, 1},
+		"a: 1\n---\nb: [\n":      {0, 0},
+		"a: 1\n...\nb: 2\n":      {0, 0},
+	} {
+		if err := hardenAndDecode([]byte(src), &target); !errors.As(err, &xe) || [2]int{xe.line, xe.col} != want || err.Error() != msg {
+			t.Errorf("%q: %#v (%v), want %v", src, xe, err, want)
+		}
+	}
+	// With no position (nothing to scan from: the lines hold no marker) the message is as it was.
+	if got := explainRefusal([]byte("a: 1\n"), "mooring.yaml", nil, &extraDocumentError{}).Error(); got != "mooring.yaml: "+msg {
+		t.Errorf("unpositioned: %q", got)
 	}
 }

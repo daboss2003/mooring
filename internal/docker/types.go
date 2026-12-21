@@ -131,10 +131,20 @@ type ContainerInspect struct {
 		Image  string            `json:"Image"`
 		Labels map[string]string `json:"Labels"`
 	} `json:"Config"`
+	HostConfig struct {
+		// RestartPolicy is what Docker does by itself when the container stops or the daemon starts: Name is
+		// "no" (or ""), "always", "unless-stopped" or "on-failure".
+		RestartPolicy struct {
+			Name              string `json:"Name"`
+			MaximumRetryCount int    `json:"MaximumRetryCount"`
+		} `json:"RestartPolicy"`
+	} `json:"HostConfig"`
 	Mounts []struct {
-		Type string `json:"Type"` // bind | volume | tmpfs
-		Name string `json:"Name"` // volume name ("" for binds; a 64-hex hash for anonymous volumes)
-		RW   bool   `json:"RW"`
+		Type        string `json:"Type"`        // bind | volume | tmpfs
+		Name        string `json:"Name"`        // volume name ("" for binds; a 64-hex hash for anonymous volumes)
+		Source      string `json:"Source"`      // host path of a bind (a volume's data dir for a volume)
+		Destination string `json:"Destination"` // path in the container
+		RW          bool   `json:"RW"`
 	} `json:"Mounts"`
 }
 

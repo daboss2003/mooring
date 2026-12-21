@@ -71,9 +71,10 @@ type HistoryRow struct {
 	Task       string
 	Service    string
 	StartedAt  int64
-	FinishedAt int64 // 0 while running
+	FinishedAt int64 // 0 while running; for a skip, the last attempt it covers
 	Finished   bool
 	OK         bool
+	Skipped    bool // the task was due but not started, and stays due (RecordSkip); OK is false
 	ExitCode   int
 	Detail     string
 	Log        string
@@ -82,10 +83,85 @@ type HistoryRow struct {
 // Running reports whether the run is still in flight.
 func (r HistoryRow) Running() bool { return !r.Finished }
 
+// SkippedUntil is the last attempt a skip covers when it covers more than one, else 0.
+func (r HistoryRow) SkippedUntil() int64 {
+	if r.Skipped && r.FinishedAt > r.StartedAt {
+		return r.FinishedAt
+	}
+	return 0
+}
+
+// SkippedExitCode is the exit_code of a skipped run (stored with ok=0). Exit codes below 0 are Mooring's own:
+// a container's is 0-255 and a killed CLI's -1, which Mooring also stores for a run it refused or that a
+// restart interrupted.
+//
+// Intentional: a skip is a convention on the existing columns, not a status column: no migration, and a
+// binary from before it shows the row as failed (as it did), never as ok.
+const SkippedExitCode = -2
+
 const (
 	maxCronLogBytes = 64 << 10
 	maxCronDetail   = 500
 )
+
+// boundDetail cuts detail to the stored maximum.
+func boundDetail(detail string) string {
+	if len(detail) > maxCronDetail {
+		return detail[:maxCronDetail]
+	}
+	return detail
+}
+
+// SkipSpan is the skip row RecordSkip recorded an attempt in.
+type SkipSpan struct {
+	First int64 // the row's first attempt
+	Prev  int64 // the row's last attempt before this one; 0 when this attempt started the row
+}
+
+// RecordSkip records an attempt at a due task that was not started and stays due. id, when not 0, is the
+// running row StartRun opened for the attempt; it is removed. When the newest row of (slug, task) is a skip
+// with the same detail, it is extended to at instead of a new row being added, so a skip repeated at every
+// tick (a deploy, an outage of the container view) leaves one row from its first attempt to its last.
+// Last-run bookkeeping (Record) is not touched. It returns the row's span.
+func (s *Store) RecordSkip(ctx context.Context, id int64, slug, task, service string, at int64, detail string) (SkipSpan, error) {
+	detail = boundDetail(detail)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return SkipSpan{}, err
+	}
+	defer tx.Rollback()
+	if id != 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM scheduled_task_history WHERE id=? AND finished_at IS NULL`, id); err != nil {
+			return SkipSpan{}, err
+		}
+	}
+	var rowID int64
+	var span SkipSpan
+	err = tx.QueryRowContext(ctx,
+		`SELECT id, started_at, finished_at FROM scheduled_task_history
+		 WHERE id=(SELECT id FROM scheduled_task_history WHERE slug=? AND task=? ORDER BY started_at DESC, id DESC LIMIT 1)
+		   AND finished_at IS NOT NULL AND ok=0 AND exit_code=? AND detail=?`,
+		slug, task, SkippedExitCode, detail).Scan(&rowID, &span.First, &span.Prev)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		span = SkipSpan{First: at}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO scheduled_task_history(slug, task, service, started_at, finished_at, ok, exit_code, detail) VALUES(?,?,?,?,?,0,?,?)`,
+			slug, task, service, at, at, SkippedExitCode, detail); err != nil {
+			return SkipSpan{}, err
+		}
+	case err != nil:
+		return SkipSpan{}, err
+	default:
+		if _, err := tx.ExecContext(ctx, `UPDATE scheduled_task_history SET finished_at=MAX(finished_at, ?) WHERE id=?`, at, rowID); err != nil {
+			return SkipSpan{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return SkipSpan{}, err
+	}
+	return span, nil
+}
 
 // StartRun records the start of a task run (a "running" row) and returns its id.
 func (s *Store) StartRun(ctx context.Context, slug, task, service string, at int64) (int64, error) {
@@ -107,9 +183,7 @@ func (s *Store) FinishRun(ctx context.Context, id, at int64, ok bool, exitCode i
 	if len(log) > maxCronLogBytes {
 		log = log[len(log)-maxCronLogBytes:]
 	}
-	if len(detail) > maxCronDetail {
-		detail = detail[:maxCronDetail]
-	}
+	detail = boundDetail(detail)
 	okI := 0
 	if ok {
 		okI = 1
@@ -120,8 +194,16 @@ func (s *Store) FinishRun(ctx context.Context, id, at int64, ok bool, exitCode i
 	return err
 }
 
-// History returns one page of run history (newest first), for one app (slug != "") or all apps
-// (slug == ""). It fetches limit+1 in a single query so the caller can page without a COUNT (no
+// historyOrder lists rows newest first by their latest attempt: a skip's last attempt (finished_at), any
+// other row's start. Its one parameter is SkippedExitCode.
+//
+// Intentional: an expression, so the listing sorts instead of walking idx_sth_started. Ordering a collapsed
+// skip by its first attempt left an ongoing skip below every newer row; an index on the expression would
+// need a migration, and the rows sorted are bounded by the 7-day retention.
+const historyOrder = `ORDER BY CASE WHEN finished_at IS NOT NULL AND ok=0 AND exit_code=? THEN finished_at ELSE started_at END DESC, id DESC`
+
+// History returns one page of run history (newest first, historyOrder), for one app (slug != "") or all
+// apps (slug == ""). It fetches limit+1 in a single query so the caller can page without a COUNT (no
 // nested query — the single-conn DB forbids that). The (large) log column is NOT fetched here.
 func (s *Store) History(ctx context.Context, slug string, limit, offset int) (out []HistoryRow, hasMore bool, err error) {
 	if limit <= 0 {
@@ -133,9 +215,11 @@ func (s *Store) History(ctx context.Context, slug string, limit, offset int) (ou
 	const cols = `id, slug, task, service, started_at, finished_at, ok, exit_code, detail`
 	var rows *sql.Rows
 	if slug == "" {
-		rows, err = s.db.QueryContext(ctx, `SELECT `+cols+` FROM scheduled_task_history ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?`, limit+1, offset)
+		rows, err = s.db.QueryContext(ctx, `SELECT `+cols+` FROM scheduled_task_history `+historyOrder+` LIMIT ? OFFSET ?`,
+			SkippedExitCode, limit+1, offset)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `SELECT `+cols+` FROM scheduled_task_history WHERE slug=? ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?`, slug, limit+1, offset)
+		rows, err = s.db.QueryContext(ctx, `SELECT `+cols+` FROM scheduled_task_history WHERE slug=? `+historyOrder+` LIMIT ? OFFSET ?`,
+			slug, SkippedExitCode, limit+1, offset)
 	}
 	if err != nil {
 		return nil, false, err
@@ -196,6 +280,7 @@ func (s *Store) GetRun(ctx context.Context, id int64) (HistoryRow, bool, error) 
 	if ok.Valid {
 		r.OK = ok.Int64 != 0
 	}
+	r.Skipped = r.Finished && !r.OK && r.ExitCode == SkippedExitCode
 	return r, true, nil
 }
 
@@ -212,14 +297,17 @@ func scanHistory(rows *sql.Rows) (HistoryRow, error) {
 	if ok.Valid {
 		r.OK = ok.Int64 != 0
 	}
+	r.Skipped = r.Finished && !r.OK && r.ExitCode == SkippedExitCode
 	return r, nil
 }
 
-// PruneHistory deletes FINISHED runs whose start is older than olderThan (unix seconds). In-flight
-// runs are never pruned. The TTL is the operator-facing retention (default 7 days).
+// PruneHistory deletes FINISHED runs that ended before olderThan (unix seconds): for a skip, its last
+// attempt, so a skip still going on keeps its row and its first attempt. In-flight runs are never pruned.
+// The TTL is the operator-facing retention (default 7 days). A row ends after it starts, so the started_at
+// bound only lets the delete use idx_sth_started.
 func (s *Store) PruneHistory(ctx context.Context, olderThan int64) error {
 	_, err := s.db.ExecContext(ctx,
-		`DELETE FROM scheduled_task_history WHERE finished_at IS NOT NULL AND started_at < ?`, olderThan)
+		`DELETE FROM scheduled_task_history WHERE finished_at IS NOT NULL AND started_at < ? AND finished_at < ?`, olderThan, olderThan)
 	return err
 }
 

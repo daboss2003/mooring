@@ -138,6 +138,18 @@ func mooringVariantLabel(path string) string {
 // root-level mooring*.yaml files at its tip, each with its peeked slug/name. The temp
 // store is removed before returning — the real per-app fetch happens later, keyed by
 // the chosen slug. Read-plane only (no checkout, nothing runs).
+// discoverUnderGate runs discover holding the git-deploy gate, taken without waiting (ok=false: the gate is
+// busy and discover didn't run). The gate is given back even when discover panics: a gate left held would
+// refuse every deploy, fetch and connect until a restart.
+func (s *Server) discoverUnderGate(discover func() ([]discoveredFile, error)) (files []discoveredFile, ok bool, err error) {
+	if !s.gitDeploy.TryAcquire() {
+		return nil, false, nil
+	}
+	defer s.gitDeploy.Release()
+	files, err = discover()
+	return files, true, err
+}
+
 func (s *Server) discoverMooringFiles(ctx context.Context, repoURL, ref string, creds git.Creds) ([]discoveredFile, error) {
 	dir := filepath.Join(s.cfg.DataDir, "git-discovery", crypto.RandomToken(12))
 	// Create + schedule cleanup BEFORE git.Open so the scratch dir is removed even if
@@ -264,12 +276,13 @@ func (s *Server) handleGitConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Serialize the discovery fetch with any in-flight deploy/fetch (shared git lock).
-	if !s.gitDeploy.TryAcquire() {
+	files, ok, derr := s.discoverUnderGate(func() ([]discoveredFile, error) {
+		return s.discoverMooringFiles(r.Context(), repoURL, ref, gc)
+	})
+	if !ok {
 		http.Error(w, "a git operation is already in progress; try again shortly", http.StatusConflict)
 		return
 	}
-	files, derr := s.discoverMooringFiles(r.Context(), repoURL, ref, gc)
-	s.gitDeploy.Release()
 	if derr != nil {
 		// The classified message is intentionally coarse; log the real (redacted, credential-free)
 		// git stderr so the operator can see the actual cause (e.g. "Permission denied (publickey)").

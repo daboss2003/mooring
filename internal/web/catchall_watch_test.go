@@ -443,7 +443,7 @@ func TestDeployRepoAppCatchAllPluginGate(t *testing.T) {
 	if got, _, _ := e.srv.gitStore.Get(slug); got.UpdateState != "update_blocked" {
 		t.Errorf("state = %q, want update_blocked", got.UpdateState)
 	}
-	if _, serr := os.Stat(filepath.Join(e.srv.appRunDir(slug), "docker-compose.yml")); serr == nil {
+	if _, serr := os.Stat(appComposeFile(e.srv, slug)); serr == nil {
 		t.Error("the refusal must come before the compose is generated")
 	}
 

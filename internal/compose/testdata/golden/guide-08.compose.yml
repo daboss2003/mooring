@@ -1,0 +1,9 @@
+name: shop-api
+services:
+    api:
+        build:
+            context: .
+            dockerfile: .mooring/Dockerfile.api
+        environment:
+            - DATABASE_URL=${DATABASE_URL}
+            - MOORING_COMMIT=0123456789abcdef0123456789abcdef01234567

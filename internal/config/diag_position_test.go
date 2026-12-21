@@ -197,6 +197,12 @@ func TestMergeAndAliasRefusalsNeverShowSecrets(t *testing.T) {
 		"alias, anchored secret":       "encryption_key_previous: &ZQXa ZQXvalue\ntrust_proxy: *ZQXa\nretention:\n  interval: *ZQXa\n  events_max_rows: *ZQXa\n",
 		"alias, a duration in a block": "github: &ZQXa\n  interval: ZQXvalue\n  ZQXkey: ZQXvalue\nretention: *ZQXa\n",
 		"alias in a list":              "github: &ZQXa\n  client_secret: ZQXvalue\nusers:\n  - *ZQXa\n",
+		// Accepted by the strict decode and refused by validation: the problem is about a key the
+		// file reaches through the alias or the merge, and is shown on that line.
+		"validation, alias":           "  base_domains:\n    - &ZQXa\n      name: ZQXvalue\n      domain: ZQXvalue2\n    - *ZQXa\n",
+		"validation, merge":           "  base_domains:\n    - &ZQXa {name: ZQXvalue, domain: ZQXvalue2}\n    - <<: *ZQXa\n      domain: b.example.com\n",
+		"validation, alias in alias":  "  base_domains:\n    - name: one\n      domain: a.example.com\n      dns01: &ZQXb {provider: ZQXvalue!, api_token: ZQXvalue2}\n    - &ZQXa\n      name: two\n      domain: b.example.com\n      dns01: *ZQXb\n    - <<: *ZQXa\n      name: three\n      domain: c.example.com\n",
+		"validation, anchored scalar": "session:\n  idle_timeout: &ZQXa 10s\nretention:\n  interval: *ZQXa\n",
 	} {
 		d := mustNotShow(t, name, base+ov)
 		if d == nil {
@@ -210,5 +216,91 @@ func TestMergeAndAliasRefusalsNeverShowSecrets(t *testing.T) {
 				t.Errorf("%s: %+v", name, p)
 			}
 		}
+	}
+}
+
+// A validation problem about a key the file reaches through an alias or a merge of an anchor is
+// placed at the alias or the "<<" (the first one on the way), like the problems of the type walk:
+// the anchor's lines are another key's.
+func TestValidationThroughAliasAndMergeIsPlacedThere(t *testing.T) {
+	if !yamldiagReady() {
+		t.Skip("internal/yamldiag is not implemented yet")
+	}
+	base := validYAML(t, "") // 12 lines, the last three are the edge block
+	at := func(d *yamldiag.Diagnostics, path string) (out []yamldiag.Problem) {
+		for _, p := range d.Problems {
+			if p.Path == path {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	const badName = "edge.base_domains[1].name: must match [a-z][a-z0-9-]{0,30}"
+
+	// Through an alias.
+	y := base + "  base_domains:\n    - &ZQXd\n      name: ZQX_BAD\n      domain: a.example.com\n    - *ZQXd\n"
+	_, _, term, d := refusalAt(t, y)
+	own, aliased := at(d, "edge.base_domains[0].name"), at(d, "edge.base_domains[1].name")
+	if len(own) != 1 || own[0].Pos != (yamldiag.Pos{Line: 15, Col: 13}) || own[0].Excerpt != "      name: …" {
+		t.Errorf("the anchor's own problem moved: %+v", own)
+	}
+	if len(aliased) != 2 || aliased[0].Pos != (yamldiag.Pos{Line: 17, Col: 7}) || aliased[0].Msg != badName || aliased[0].Excerpt != "    - …" ||
+		aliased[1].Pos != aliased[0].Pos || aliased[1].Msg != "edge.base_domains[1].name: duplicate name" {
+		t.Errorf("through an alias: %+v", aliased)
+	}
+	if dom := at(d, "edge.base_domains[1].domain"); len(dom) != 1 || dom[0].Pos != (yamldiag.Pos{Line: 17, Col: 7}) || dom[0].Excerpt != "    - …" {
+		t.Errorf("through an alias, the domain: %+v", dom)
+	}
+	if want := "config.yaml:17:7: " + badName + "\n  16 |       domain: …\n  17 |     - …\n     |       ^\n"; !strings.Contains(term, want) {
+		t.Errorf("Terminal():\n%s\nwant in it:\n%s", term, want)
+	}
+	if strings.Contains(d.Error()+term+string(d.JSON()), "ZQX") {
+		t.Errorf("the file is shown:\n%s", term)
+	}
+
+	// Through a merge: the "<<". A key the block writes itself stays on its own line.
+	y = base + "  base_domains:\n    - &ZQXd\n      name: ZQX_BAD\n      domain: a.example.com\n    - <<: *ZQXd\n      domain: a.example.com\n"
+	_, _, term, d = refusalAt(t, y)
+	merged := at(d, "edge.base_domains[1].name")
+	if len(merged) != 2 || merged[0].Pos != (yamldiag.Pos{Line: 17, Col: 7}) || merged[0].Msg != badName || merged[0].Excerpt != "    - <<: …" {
+		t.Errorf("through a merge: %+v", merged)
+	}
+	if dom := at(d, "edge.base_domains[1].domain"); len(dom) != 1 || dom[0].Pos != (yamldiag.Pos{Line: 18, Col: 15}) || dom[0].Excerpt != "      domain: …" {
+		t.Errorf("a key written beside the merge: %+v", dom)
+	}
+	if want := "config.yaml:17:7: " + badName + "\n  16 |       domain: …\n  17 |     - <<: …\n     |       ^\n"; !strings.Contains(term, want) {
+		t.Errorf("Terminal():\n%s\nwant in it:\n%s", term, want)
+	}
+	if strings.Contains(d.Error()+term+string(d.JSON()), "ZQX") {
+		t.Errorf("the file is shown:\n%s", term)
+	}
+
+	// An alias inside a merged block: the first one on the way, the "<<".
+	const badProvider = "dns01.provider must be a caddy DNS module name [a-z0-9._-] (e.g. cloudflare)"
+	y = base + "  base_domains:\n" +
+		"    - name: one\n      domain: a.example.com\n      dns01: &ZQXp {provider: ZQX!, api_token: ZQXtoken}\n" + // 14-16
+		"    - &ZQXo\n      name: two\n      domain: b.example.com\n      dns01: *ZQXp\n" + // 17-20
+		"    - <<: *ZQXo\n      name: three\n      domain: c.example.com\n" // 21-23
+	_, _, term, d = refusalAt(t, y)
+	for path, want := range map[string]struct {
+		pos     yamldiag.Pos
+		excerpt string
+	}{
+		"edge.base_domains[0].dns01.provider": {yamldiag.Pos{Line: 16, Col: 31}, "      dns01: …"},
+		"edge.base_domains[1].dns01.provider": {yamldiag.Pos{Line: 20, Col: 14}, "      dns01: …"},
+		"edge.base_domains[2].dns01.provider": {yamldiag.Pos{Line: 21, Col: 7}, "    - <<: …"},
+	} {
+		if ps := at(d, path); len(ps) != 1 || ps[0].Pos != want.pos || ps[0].Excerpt != want.excerpt || !strings.HasSuffix(ps[0].Msg, badProvider) {
+			t.Errorf("%s: %+v, want %+v", path, ps, want)
+		}
+	}
+	if len(d.Problems) != 3 || strings.Contains(d.Error()+term+string(d.JSON()), "ZQX") {
+		t.Errorf("an alias in a merged block:\n%s", term)
+	}
+
+	// An alias that IS the value (the path ends at it) was already placed there.
+	p, line, _, d := refusalAt(t, base+"session:\n  idle_timeout: &ZQXa 10s\nretention:\n  interval: *ZQXa\n")
+	if len(d.Problems) != 1 || p.Pos != (yamldiag.Pos{Line: 16, Col: 13}) || p.Excerpt != "  interval: …" || line != "config.yaml:16:13: retention.interval: must be >= 1m" {
+		t.Errorf("an aliased scalar: %+v", d.Problems)
 	}
 }

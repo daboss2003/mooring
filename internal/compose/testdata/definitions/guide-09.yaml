@@ -1,0 +1,19 @@
+apiVersion: mooring/v1
+kind: App
+metadata:
+  slug: shop
+spec:
+  compose:
+    services:
+      web:
+        image: ghcr.io/example/shop-web:1.4.0
+        ports:
+          - internal: 8080
+      cleanup:
+        image: ghcr.io/example/shop-web:1.4.0
+        command: [python, manage.py, cleanup]
+  scheduled_tasks:
+    - name: nightly-cleanup
+      service: cleanup
+      every: 24h
+      timeout: 1h

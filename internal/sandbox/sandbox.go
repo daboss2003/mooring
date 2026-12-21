@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -57,9 +58,21 @@ type ScriptSet struct {
 	PinnedSHA string   // the repo/spec sha this is bound to ("" if none)
 }
 
-// Validate enforces the structural rules on a script set (plan §7). autoDeploy is
-// the app's git.auto_deploy flag — auto-setup + auto-deploy is a hard reject.
+// Validate enforces every rule on a script set being accepted: ValidateShape, then
+// ValidateCaptureTargets. autoDeploy is the app's git.auto_deploy flag — auto-setup +
+// auto-deploy is a hard reject.
 func (ss ScriptSet) Validate(autoDeploy bool) error {
+	if err := ss.ValidateShape(autoDeploy); err != nil {
+		return err
+	}
+	return ss.ValidateCaptureTargets()
+}
+
+// ValidateShape enforces the structural rules on a script set (plan §7): the rules a stored
+// mooring.yaml was accepted under, which definition.ParseStored runs on every read. A rule added
+// later goes in ValidateCaptureTargets or beside it, never here, so a stored definition stays
+// readable.
+func (ss ScriptSet) ValidateShape(autoDeploy bool) error {
 	if strings.TrimSpace(ss.Script) == "" {
 		return errors.New("setup script is empty")
 	}
@@ -100,6 +113,55 @@ func validateProduces(p string) error {
 		return fmt.Errorf("produces %q: must start with env: or file:", p)
 	}
 	return nil
+}
+
+// ValidateCaptureTargets refuses a file: capture over a file Mooring writes in the app directory
+// (see ValidateCaptureTarget).
+func (ss ScriptSet) ValidateCaptureTargets() error {
+	for _, p := range ss.Produces {
+		if err := ValidateCaptureTarget(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateCaptureTarget refuses one declared output when it is a file: capture that would be written
+// over one of Mooring's own files in the app directory; anything else passes (ValidateShape judges
+// the form).
+func ValidateCaptureTarget(p string) error {
+	rel, ok := strings.CutPrefix(p, "file:")
+	if !ok {
+		return nil
+	}
+	if why := reservedCapture(rel); why != "" {
+		return fmt.Errorf("produces %q: %s: %s", p, why, captureElsewhere)
+	}
+	return nil
+}
+
+const captureElsewhere = "capture the file to another path"
+
+// reservedCapture says why a capture may not be written at rel (relative to the app directory), or
+// returns "". Mooring writes these files itself: .mooring/ holds the generated Dockerfiles and their
+// .dockerignore files, the image digests and the rendered config, secret and certificate files;
+// .dockerignore at the top keeps .mooring out of builds; docker-compose.yml is where earlier versions
+// wrote the compose file. A capture over one would change what the next deploy builds or mounts. Each
+// name covers every path under it too: a capture at .dockerignore/x would make .dockerignore a
+// directory, and Mooring's own file could not be written there again.
+// The checkout's list is mooringOwnedPath in internal/web (a test there holds the two together).
+func reservedCapture(rel string) string {
+	clean := path.Clean(rel)
+	under := func(name string) bool { return clean == name || strings.HasPrefix(clean, name+"/") }
+	switch {
+	case under(".mooring"):
+		return "the path is inside .mooring, where Mooring keeps this app's generated Dockerfiles, config, secret and certificate files"
+	case under(".dockerignore"):
+		return ".dockerignore at the top of the app directory is written by Mooring at each deploy"
+	case under("docker-compose.yml"):
+		return "docker-compose.yml at the top of the app directory is kept for Mooring"
+	}
+	return ""
 }
 
 // Checksum binds the FULL identity of a setup run (plan §7): script bytes + limits
@@ -170,12 +232,16 @@ func ValidateCapturedEnvValue(v string) error {
 }
 
 // ConfineCapturePath resolves a script-declared captured file name to an absolute
-// destination under runDir, rejecting traversal/absolute/escaping paths. The
+// destination under runDir, rejecting traversal/absolute/escaping paths and Mooring's
+// own files there (a script set stored before that rule existed reaches this). The
 // caller still writes it O_NOFOLLOW + regular-file-only + size-capped + 0600.
 func ConfineCapturePath(runDir, name string) (string, error) {
 	clean := filepath.Clean(name)
 	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("captured file %q is not a safe relative path", name)
+	}
+	if why := reservedCapture(filepath.ToSlash(clean)); why != "" {
+		return "", fmt.Errorf("captured file %q: %s: %s", name, why, captureElsewhere)
 	}
 	dest := filepath.Join(runDir, clean)
 	rel, err := filepath.Rel(runDir, dest)

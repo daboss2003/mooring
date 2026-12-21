@@ -8,10 +8,12 @@
     <div class="table-scroll"><table class="grid"><tbody>
       <tr><td>App</td><td class="mono">{{.Slug}}</td></tr>
       <tr><td>Service</td><td class="mono">{{.Service}}</td></tr>
-      <tr><td>Started</td><td>{{template "ts" .StartedAt}}</td></tr>
+      <tr><td>{{if .Skipped}}First attempt{{else}}Started{{end}}</td><td>{{template "ts" .StartedAt}}</td></tr>
+      {{if .SkippedUntil}}<tr><td>Last attempt</td><td>{{template "ts" .SkippedUntil}}</td></tr>{{end}}
       <tr><td>Result</td><td>
         {{if not .Finished}}<span class="badge">running…</span>
         {{else if .OK}}<span class="badge health-healthy">ok</span>
+        {{else if .Skipped}}<span class="badge badge-muted">skipped</span>
         {{else}}<span class="badge health-unhealthy">failed{{if .ExitCode}} (exit {{.ExitCode}}){{end}}</span>{{end}}
       </td></tr>
       {{if .Detail}}<tr><td>Detail</td><td class="muted wrap-cell">{{.Detail}}</td></tr>{{end}}
@@ -19,7 +21,7 @@
   </section>
   <section class="panel">
     <h2>Output <span class="muted small">(last 64 KB captured, kept 7 days)</span></h2>
-    {{if .Log}}<pre class="stream mono">{{.Log}}</pre>{{else}}<p class="muted">No output was captured for this run.</p>{{end}}
+    {{if .Log}}<pre class="stream mono">{{.Log}}</pre>{{else if .Skipped}}<p class="muted">The task was skipped, so there is no output.</p>{{else}}<p class="muted">No output was captured for this run.</p>{{end}}
   </section>
   {{end}}
 </main>

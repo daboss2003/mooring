@@ -12,117 +12,155 @@
   <a href="https://daboss2003.github.io/mooring/docs/#/installation"><strong>Install</strong></a>
 </p>
 
-**Run your apps on your own server — automatic HTTPS, live monitoring, and one clean dashboard — without the DevOps grind.**
-
-Mooring is a single small binary you install on a Linux server that has Docker. It owns the public edge (Caddy + automatic HTTPS), watches your apps' health, and gives you a dashboard and CLI to deploy and manage everything — so a plain server becomes a place you can ship to in minutes. Each app is defined by a `mooring.yaml` in its Git repo: you describe the services, domains, and config there, connect the repo, and Mooring runs it — generating and owning the Compose file and Dockerfile for you. You never hand-write either, hand-edit a proxy config, or run `certbot`.
-
-Think of it as your own small Heroku or Netlify, running on a server you own. It's **secure by default**, and built around one rule: *hosting Mooring should never be the thing that gets your server hacked.*
-
-**What it is:** Mooring is a lightweight, **self-hosted PaaS / application control plane for Docker** — a self-hosted alternative to Heroku/Railway and to CapRover, Coolify, and Dokploy, **without Docker Swarm or Kubernetes**. You describe a multi-service app in one typed `mooring.yaml`; Mooring generates and owns the Compose file and Dockerfile, provisions HTTPS at the edge, and deploys, monitors, scales, and self-heals it.
-
-Most tools either put a UI on top of Docker (Portainer) or layer a PaaS on Swarm/Kubernetes (CapRover, Coolify). Mooring is a **control plane**, not another Docker dashboard:
+Mooring is a self-hosted platform (PaaS) for running Docker apps on one Linux server. You install
+one binary, connect a Git repository that holds a `mooring.yaml`, and Mooring builds and runs the
+app, serves it over HTTPS with certificates it obtains and renews, and shows its state in a
+dashboard. It is for a developer or a small team with one server and no infrastructure
+specialist. It does not use Docker Swarm or Kubernetes.
 
 ```
-typed YAML  →  Mooring control plane  →  Docker Engine
+mooring.yaml in your repo  →  Mooring  →  Docker on your server
 ```
 
-The Compose and Dockerfile underneath are generated implementation details you never hand-edit.
+Mooring generates the Docker Compose file and the Dockerfiles from `mooring.yaml`. You do not
+write them, a proxy configuration or a certificate job.
 
-## Why Mooring
+## What it needs
 
-| | Mooring | CapRover | Coolify | Dokploy |
-|---|:--:|:--:|:--:|:--:|
-| No Docker Swarm required | ✅ | ❌ | ✅ | ✅ |
-| No Kubernetes | ✅ | ✅ | ✅ | ✅ |
-| Multi-service apps from one file | ✅ | ⚠️ limited | ✅ | ✅ |
-| Generates & **owns** Compose + Dockerfile | ✅ | ❌ | ❌ | ❌ |
-| Automatic HTTPS at the edge | ✅ | ✅ | ✅ | ✅ |
-| Built-in alerting + dead-man's switch | ✅ | ⚠️ basic | ⚠️ partial | ⚠️ partial |
-| Documented security / threat model | ✅ | ⚠️ partial | ⚠️ partial | ⚠️ partial |
-| Single static binary (no extra DB/services) | ✅ | ❌ | ❌ | ❌ |
-
-*Comparisons are best-effort as of 2026, based on each project's public docs — corrections via PR are welcome.*
-
-## Features
-
-- **Automatic HTTPS** — give an app a domain and Mooring issues and renews the certificate and routes traffic to it. No proxy to run, no certbot.
-- **A real dashboard** — health for every app and the host (with live CPU/memory/disk charts), logs, and start / stop / restart / redeploy per app or service.
-- **Safe deploys** — straight from a Git repo's `mooring.yaml`. Every change is checked before it goes live, with automatic rollback on failure.
-- **Deploy from Git, one click** — connect a repo (including one-click **Connect with GitHub**, which installs a read-only deploy key for you). Mooring watches for new commits and shows you what changed; you click Deploy. Access is fetch-only — Mooring never pushes to your repo.
-- **Several apps from one repo** — keep `mooring.yaml` plus variants like `mooring.staging.yaml` and `mooring.prod.yaml` in the same repo, and Mooring deploys **each as its own app** (you pick which on connect). One `mooring.yaml`? Nothing changes.
-- **Secrets, done right** — passwords and API keys are stored encrypted and referenced by name, never sitting in plain text in your files, repo, or logs.
-- **Incidents in one place** — open alerts, unhealthy apps, and recent failures roll up onto a single screen.
-- **Alerting** — optional email / webhook / Slack / Discord / Telegram, with quiet hours and an external dead-man's switch. Off until you turn it on.
-- **Scaling & self-healing** — optional, conservative automation that keeps stateless services responsive and recovers crashed ones (and pages you when it can't).
-- **Backups** — encrypted snapshots of your whole Mooring setup, with a safe restore onto a fresh server.
-- **Single static binary** — no external services, no asset pipeline, no build step. Runs as its own systemd unit.
+| | |
+|---|---|
+| Server | One Linux server with `systemd`, `amd64` or `arm64`. The install guide is written for Ubuntu and Debian. |
+| Docker | Docker Engine with the Compose v2 and Buildx plugins. |
+| Memory | 900 MiB of RAM and swap together to deploy and build. Below that, monitoring, the dashboard and HTTPS run, and deploys are disabled. |
+| Network | Ports 80/tcp and 443/tcp open to the internet (443/udp for HTTP/3), and a domain whose DNS records you can edit. |
 
 ## Install
 
-Mooring is third-party, so (like Docker or Tailscale) `apt` needs to know where to find it. Two ways:
-
-**Quickest** — grab the `.deb` from the [latest release](https://github.com/daboss2003/mooring/releases/latest) and install it directly:
-
-```bash
-sudo apt install ./mooring_<version>_linux_amd64.deb    # or _linux_arm64.deb
-```
-
-**For automatic `apt upgrade` updates** — add the signed APT repo once, then install:
+On the server, with Docker installed:
 
 ```bash
 curl -fsSL https://daboss2003.github.io/mooring/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/mooring.gpg
 echo "deb [signed-by=/usr/share/keyrings/mooring.gpg] https://daboss2003.github.io/mooring stable main" | sudo tee /etc/apt/sources.list.d/mooring.list
-sudo apt update && sudo apt install mooring
+sudo apt update && sudo apt install -y mooring
+
+sudo mooring setup --yes               # installs Caddy, prepares the server
+sudo mooring config init               # asks a few questions, writes /etc/mooring/config.yaml
+sudo mooring doctor                    # checks the server
+sudo systemctl enable --now mooring
 ```
 
-A matching `.rpm` and standalone binaries are on every [release](https://github.com/daboss2003/mooring/releases). Full setup — generating your login + key, the config file, and starting the service — is in the [installation guide](./docs/installation.md).
+Then open the dashboard through an SSH tunnel. On your own computer:
 
-## Quickstart
+```bash
+ssh -L 9000:127.0.0.1:9000 <you>@<server>     # then open http://127.0.0.1:9000
+```
 
-1. **[Install it](./docs/installation.md)** and generate your login + master key over SSH.
-2. Open the dashboard at your `admin.hostname`.
-3. **[Deploy your first app](./docs/first-steps.md)** — connect its Git repo (its `mooring.yaml` defines the app), set its secrets, and give it a domain.
+Each step, with what success looks like and what to do when it fails, is in the
+[install guide](./docs/installation.md). `.deb` and `.rpm` packages and a tarball with the binary
+are on every [release](https://github.com/daboss2003/mooring/releases).
 
-After install, you work entirely in the dashboard. To change an app's structure, edit its `mooring.yaml` and deploy — see [The `mooring.yaml` file](./docs/definition-file.md).
+## Deploy an app
 
-## What you can do in the dashboard
+1. Put a `mooring.yaml` at the root of the app's repository:
 
-- **Overview & Apps** — every app's status at a glance; open one to see services, logs, and lifecycle controls.
-- **Repository & updates** — for repo-backed apps: what changed, and Deploy / Redeploy.
-- **Edge & TLS** — see the routes declared in an app's `mooring.yaml`; Mooring handles the certificate and routing.
-- **Env & secrets** — set your apps' secret values and non-secret env (the `mooring.yaml` declares secret *names*; the values live encrypted, never in the file). Config files and cert bindings are editable here too (and can be seeded from the file).
-- **Incidents & Alerts** — see what needs you, and configure how you're notified.
-- **Audit log, API tokens, Backups** — review privileged actions, manage machine tokens, and snapshot your setup.
+   ```yaml
+   apiVersion: mooring/v1
+   kind: App
+   metadata:
+     slug: hello
+   spec:
+     compose:
+       services:
+         web:
+           image: nginx:1.27
+           ports:
+             - internal: 80
+     edge:
+       routes:
+         - hostname: hello.example.com
+           service: web
+           port: 80
+   ```
+
+2. Point the DNS record of the hostname at the server.
+3. In the dashboard, connect the repository, press **Fetch now**, then **Deploy**.
+
+The full walk-through is [Deploy your first app](./docs/first-steps.md).
+
+## What it does
+
+- Builds and runs multi-service apps from one `mooring.yaml` per app, from a Git repository.
+- Serves each route over HTTPS and obtains and renews its certificate, including wildcard
+  certificates through DNS-01.
+- Shows every app, service and the server in a dashboard: state, CPU, memory, disk, logs,
+  start, stop, restart, deploy and deploy history.
+- Stores secrets encrypted and passes them to the app at deploy.
+- Optional: auto-scaling and self-healing, scheduled tasks, pull-request previews, alerts,
+  encrypted backups to disk or S3, vulnerability scans, security logs.
+
+The list with a link for each feature is in the [introduction](./docs/introduction.md).
+
+## Comparison
+
+| | Mooring | CapRover | Coolify | Dokploy |
+|---|:--:|:--:|:--:|:--:|
+| Runs without Docker Swarm | ✅ | ❌ | ✅ | ✅ |
+| Runs without Kubernetes | ✅ | ✅ | ✅ | ✅ |
+| Multi-service app from one file | ✅ | ⚠️ limited | ✅ | ✅ |
+| Generates the Compose file and Dockerfiles from its own file | ✅ | ❌ | ❌ | ❌ |
+| Obtains and renews HTTPS certificates | ✅ | ✅ | ✅ | ✅ |
+| Alerts with an outbound heartbeat (dead-man's switch) | ✅ | ⚠️ basic | ⚠️ partial | ⚠️ partial |
+| Published threat model ([docs/security.md](./docs/security.md)) | ✅ | ⚠️ partial | ⚠️ partial | ⚠️ partial |
+| One binary with an embedded database (SQLite) | ✅ | ❌ | ❌ | ❌ |
+
+The Mooring column is checked against the code. The other columns are from each project's public
+documentation as of 2026; corrections by pull request are welcome.
 
 ## Command line
 
-The dashboard is the day-to-day surface. The CLI is for installation and the occasional power-user task:
+Day-to-day work is in the dashboard. The commands, as `mooring help` lists them:
 
 | Command | What it does |
 |---|---|
-| `mooring serve` | Run the dashboard + managed edge. |
-| `mooring gen-key` · `hash-password` · `gen-totp` · `verify-key` | Generate the master key, password hash, and 2FA secret over SSH (the root of trust). |
-| `mooring validate` · `init` | Check a `mooring.yaml`, or scaffold a starter one (read-only, CI-safe). |
-| `mooring secret import` | Import an existing `.env` into an app's encrypted store. |
-| `mooring token mint` · `list` · `revoke` | Manage scoped API tokens. |
-| `mooring restore` | Restore Mooring's database from an encrypted backup. |
+| `mooring serve` | Runs the dashboard and the edge. The systemd service runs this. |
+| `mooring doctor` | Checks the server and prints the fix for anything missing. `--l4` adds the L4 load balancer checks. |
+| `mooring setup` | Prints a plan to prepare the server; `--yes` applies it (root, `apt`). |
+| `mooring config init` | Writes a first `config.yaml` by asking a few questions. Refuses when the file exists. |
+| `mooring config check` | Checks `config.yaml` as the service does at start. Exit status `0` valid, `78` refused. |
+| `mooring config edit` | Opens `config.yaml` in your editor and installs it only when it is valid. |
+| `mooring config schema` | Prints the JSON Schema of `config.yaml`, `mooring.yaml` or the Host file. |
+| `mooring validate` | Checks a `mooring.yaml`. Needs no server. |
+| `mooring init` | Writes a starter `mooring.yaml`. |
+| `mooring secret import` | Imports a `.env` file into an app's encrypted store. |
+| `mooring restore` | Restores Mooring's database from an encrypted backup. |
+| `mooring restore-volume` | Restores one app volume from its encrypted backup. |
+| `mooring security-logs` | Fetches, decrypts and verifies archived security-log segments. |
+| `mooring token mint` · `list` · `revoke` | Manages API tokens. |
+| `mooring gen-key` · `hash-password` · `gen-totp` · `verify-key` | Generates the master key, a password hash and a two-factor secret; checks the key against the database. |
+| `mooring version` · `help` | Prints the version, or the command list. |
 
-Full reference: [docs/cli.md](./docs/cli.md).
+Reference: [docs/cli.md](./docs/cli.md).
 
 ## Security
 
-Mooring is secure out of the box, with no tuning required: the dashboard is private (loopback + IP allowlist), traffic is HTTPS, secrets are encrypted at rest, a push can't deploy itself, and an unsafe configuration makes it refuse to start rather than run insecure. If you're evaluating it, the [security model](./docs/security.md) covers the threat model and design in full.
+- The dashboard listens on a loopback address. It is reached through an SSH tunnel, or at its own
+  hostname from the addresses in `ip_allowlist`.
+- Secrets are stored encrypted with the master key in `config.yaml`.
+- The service runs as an unprivileged user and does not start with a config file it refuses.
+- A deploy is started by an operator, unless auto-deploy is turned on for the app.
 
-> Mooring runs the write plane (`docker compose up/pull/build`) on servers with **≥ 1 GB RAM**; monitoring and HTTPS run fine on a smaller box.
+The threat model and its limits are in [docs/security.md](./docs/security.md). Report a
+vulnerability privately, as described in [CONTRIBUTING.md](./CONTRIBUTING.md), not in a public
+issue.
 
 ## Documentation
 
-📖 **[Read the docs →](./docs/README.md)** — start with the three-page on-ramp: **[Introduction](./docs/introduction.md) → [Install](./docs/installation.md) → [First steps](./docs/first-steps.md)**.
+Start with [Introduction](./docs/introduction.md), [Install Mooring](./docs/installation.md) and
+[Deploy your first app](./docs/first-steps.md). When something fails:
+[Troubleshooting](./docs/troubleshooting.md). Every page is listed in the
+[docs index](./docs/README.md).
 
-Guides: [Deploy from Git](./docs/gitops.md) · [Edge & TLS](./docs/edge-and-tls.md) · [Secrets & config files](./docs/config-files-and-secrets.md) · [Import a `.env`](./docs/env-import.md) · [Scaling & self-healing](./docs/scaling-and-self-healing.md) · [Alerts](./docs/alerting.md) · [Security logs](./docs/security-logs.md) · [Backups](./docs/backup-and-recovery.md) · [Many apps on one server](./docs/host-file.md) · [The `mooring.yaml` file](./docs/definition-file.md). For internals: [Architecture](./docs/architecture.md) · [Security](./docs/security.md).
+## License and contributing
 
-## License & contributing
-
-- **License** — [Apache License 2.0](./LICENSE) (see also [NOTICE](./NOTICE)).
-- **Contributing** — see [CONTRIBUTING.md](./CONTRIBUTING.md). Because safety is the paramount requirement, changes to security-sensitive areas re-trigger the project's security checks before merge.
-- **Security reports** — please report vulnerabilities privately (see [docs/security.md](./docs/security.md)) rather than opening a public issue.
+- License: [Apache License 2.0](./LICENSE) (see also [NOTICE](./NOTICE)).
+- Contributing: [CONTRIBUTING.md](./CONTRIBUTING.md).

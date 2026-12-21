@@ -1,0 +1,1103 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://daboss2003.github.io/mooring/schema/config.schema.json",
+  "title": "Mooring config.yaml",
+  "description": "The host configuration file of Mooring. `mooring config check` is the authority on what is accepted.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "bind_addr": {
+      "type": ["string", "number", "boolean", "null"]
+    },
+    "encryption_key": {
+      "type": ["string", "number", "boolean", "null"]
+    },
+    "encryption_key_previous": {
+      "type": ["string", "number", "boolean", "null"]
+    },
+    "ip_allowlist": {
+      "type": ["array", "null"],
+      "items": {
+        "type": ["string", "number", "boolean", "null"]
+      }
+    },
+    "trust_proxy": {
+      "type": ["boolean", "string", "null"],
+      "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+    },
+    "trusted_proxies": {
+      "type": ["array", "null"],
+      "items": {
+        "type": ["string", "number", "boolean", "null"]
+      }
+    },
+    "auth": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "username": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "password_hash": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "totp_secret": {
+          "type": ["string", "number", "boolean", "null"]
+        }
+      }
+    },
+    "users": {
+      "type": ["array", "null"],
+      "items": {
+        "type": ["object", "null"],
+        "additionalProperties": false,
+        "properties": {
+          "username": {
+            "type": ["string", "number", "boolean", "null"]
+          },
+          "password_hash": {
+            "type": ["string", "number", "boolean", "null"]
+          },
+          "totp_secret": {
+            "type": ["string", "number", "boolean", "null"]
+          },
+          "role": {
+            "type": ["string", "null"],
+            "enum": ["owner", "deployer", "viewer", null]
+          }
+        }
+      }
+    },
+    "edge": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": ["string", "null"],
+          "anyOf": [
+            {
+              "enum": ["managed", "external", null]
+            },
+            {
+              "maxLength": 0
+            }
+          ]
+        },
+        "acme_email": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "acme_ca": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "cas": {
+          "type": ["array", "null"],
+          "items": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": ["string", "number", "boolean", "null"]
+              },
+              "directory_url": {
+                "type": ["string", "number", "boolean", "null"]
+              },
+              "email": {
+                "type": ["string", "number", "boolean", "null"]
+              },
+              "trusted_root": {
+                "type": ["string", "number", "boolean", "null"]
+              }
+            }
+          }
+        },
+        "base_domain": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "dns01": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "provider": {
+              "type": ["string", "number", "boolean", "null"]
+            },
+            "api_token": {
+              "type": ["string", "number", "boolean", "null"]
+            }
+          }
+        },
+        "catch_all": {
+          "type": ["boolean", "string", "null"],
+          "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+        },
+        "base_domains": {
+          "type": ["array", "null"],
+          "items": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": ["string", "number", "boolean", "null"]
+              },
+              "domain": {
+                "type": ["string", "number", "boolean", "null"]
+              },
+              "dns01": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "properties": {
+                  "provider": {
+                    "type": ["string", "number", "boolean", "null"]
+                  },
+                  "api_token": {
+                    "type": ["string", "number", "boolean", "null"]
+                  }
+                }
+              },
+              "catch_all": {
+                "type": ["boolean", "string", "null"],
+                "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+              }
+            }
+          }
+        },
+        "apply_probe_window": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "l4_enabled": {
+          "type": ["boolean", "string", "null"],
+          "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+        },
+        "l4_nginx_digest": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "trusted_proxies": {
+          "type": ["array", "null"],
+          "items": {
+            "type": ["string", "number", "boolean", "null"]
+          }
+        },
+        "client_ip_header": {
+          "type": ["string", "number", "boolean", "null"]
+        }
+      }
+    },
+    "admin": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "hostname": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "listen": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "subdomain": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "edge_listen": {
+          "type": ["string", "number", "boolean", "null"]
+        }
+      }
+    },
+    "session": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "idle_timeout": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "absolute_timeout": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "cookie": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "prefix": {
+          "type": ["string", "null"],
+          "anyOf": [
+            {
+              "enum": ["__Host-", "__Secure-", null]
+            },
+            {
+              "maxLength": 0
+            }
+          ]
+        },
+        "base_path": {
+          "type": ["string", "number", "boolean", "null"]
+        }
+      }
+    },
+    "docker": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "proxy_addr": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "external_proxy": {
+          "type": ["boolean", "string", "null"],
+          "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+        },
+        "write_plane_min_mb": {
+          "type": ["integer", "null"]
+        }
+      }
+    },
+    "monitor": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "poll_interval": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "metrics_retention": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "git": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "poll_interval": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "github": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "client_id": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "client_secret": {
+          "type": ["string", "number", "boolean", "null"]
+        }
+      }
+    },
+    "caddy_editor": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": ["string", "null"],
+          "anyOf": [
+            {
+              "enum": ["strict", "review", null]
+            },
+            {
+              "maxLength": 0
+            }
+          ]
+        }
+      }
+    },
+    "compose_validation": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": ["string", "null"],
+          "anyOf": [
+            {
+              "enum": ["strict", "review", null]
+            },
+            {
+              "maxLength": 0
+            }
+          ]
+        }
+      }
+    },
+    "setup": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": ["boolean", "string", "null"],
+          "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+        },
+        "image": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "wall_clock": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cpus": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "memory_mb": {
+          "type": ["integer", "null"]
+        },
+        "pids_limit": {
+          "type": ["integer", "null"]
+        },
+        "scratch_mb": {
+          "type": ["integer", "null"]
+        },
+        "output_cap_kb": {
+          "type": ["integer", "null"]
+        }
+      }
+    },
+    "retention": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "interval": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "events_max_age": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "events_max_rows": {
+          "type": ["integer", "null"]
+        },
+        "archive_max_mb": {
+          "type": ["integer", "null"]
+        }
+      }
+    },
+    "alerting": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": ["boolean", "string", "null"],
+          "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+        },
+        "eval_interval": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "notify_min_interval": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "quiet_start_hour": {
+          "type": ["integer", "null"]
+        },
+        "quiet_end_hour": {
+          "type": ["integer", "null"]
+        },
+        "dead_mans_url": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "dead_mans_interval": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "server": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "file_roots": {
+          "type": ["array", "null"],
+          "items": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": ["string", "number", "boolean", "null"]
+              },
+              "path": {
+                "type": ["string", "number", "boolean", "null"]
+              }
+            }
+          }
+        },
+        "deb_cache_dir": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "version_check_enabled": {
+          "type": ["boolean", "string", "null"],
+          "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+        },
+        "version_check_interval": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "image_scan_enabled": {
+          "type": ["boolean", "string", "null"],
+          "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+        },
+        "image_scan_interval": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "host_scan_enabled": {
+          "type": ["boolean", "string", "null"],
+          "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+        },
+        "image_update_check_enabled": {
+          "type": ["boolean", "string", "null"],
+          "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+        },
+        "image_update_interval": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "disk_gc_enabled": {
+          "type": ["boolean", "string", "null"],
+          "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+        },
+        "disk_gc_threshold": {
+          "type": ["integer", "null"]
+        },
+        "route_error_log_enabled": {
+          "type": ["boolean", "string", "null"],
+          "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+        },
+        "service_log_enabled": {
+          "type": ["boolean", "string", "null"],
+          "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+        },
+        "service_log_max_retain": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "service_log_max_lines": {
+          "type": ["integer", "null"]
+        },
+        "service_log_max_disk_mb": {
+          "type": ["integer", "null"]
+        },
+        "build_cache_keep_enabled": {
+          "type": ["boolean", "string", "null"],
+          "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+        },
+        "build_cache_keep": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "build_concurrency": {
+          "type": ["string", "null"],
+          "anyOf": [
+            {
+              "enum": ["auto", "serial", "parallel", null]
+            },
+            {
+              "maxLength": 0
+            }
+          ]
+        },
+        "start_gate": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": ["boolean", "string", "null"],
+              "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+            },
+            "cpu_busy_pct": {
+              "type": ["integer", "null"]
+            },
+            "settle_grace": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+                },
+                {
+                  "type": "integer",
+                  "enum": [0]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "cpu_settle_pct": {
+              "type": ["integer", "null"]
+            },
+            "max_settle": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+                },
+                {
+                  "type": "integer",
+                  "enum": [0]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max_wait": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+                },
+                {
+                  "type": "integer",
+                  "enum": [0]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "deploy_wait": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+                },
+                {
+                  "type": "integer",
+                  "enum": [0]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "service_settle": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+                },
+                {
+                  "type": "integer",
+                  "enum": [0]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "rollout_budget": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+                },
+                {
+                  "type": "integer",
+                  "enum": [0]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "backups": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": ["boolean", "string", "null"],
+          "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+        },
+        "schedule": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retention": {
+          "type": ["integer", "null"]
+        },
+        "helper_image": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "s3": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "bucket": {
+              "type": ["string", "number", "boolean", "null"]
+            },
+            "endpoint": {
+              "type": ["string", "number", "boolean", "null"]
+            },
+            "region": {
+              "type": ["string", "number", "boolean", "null"]
+            },
+            "access_key_id": {
+              "type": ["string", "number", "boolean", "null"]
+            },
+            "secret_access_key": {
+              "type": ["string", "number", "boolean", "null"]
+            },
+            "prefix": {
+              "type": ["string", "number", "boolean", "null"]
+            },
+            "path_style": {
+              "type": ["boolean", "string", "null"],
+              "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+            },
+            "insecure": {
+              "type": ["boolean", "string", "null"],
+              "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+            }
+          }
+        }
+      }
+    },
+    "security_logs": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": ["boolean", "string", "null"],
+          "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+        },
+        "hot_retention": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+            },
+            {
+              "type": "integer",
+              "enum": [0]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hot_max_disk_mb": {
+          "type": ["integer", "null"]
+        },
+        "archive": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "retention": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+                },
+                {
+                  "type": "integer",
+                  "enum": [0]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "s3": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "properties": {
+                "bucket": {
+                  "type": ["string", "number", "boolean", "null"]
+                },
+                "endpoint": {
+                  "type": ["string", "number", "boolean", "null"]
+                },
+                "region": {
+                  "type": ["string", "number", "boolean", "null"]
+                },
+                "access_key_id": {
+                  "type": ["string", "number", "boolean", "null"]
+                },
+                "secret_access_key": {
+                  "type": ["string", "number", "boolean", "null"]
+                },
+                "prefix": {
+                  "type": ["string", "number", "boolean", "null"]
+                },
+                "path_style": {
+                  "type": ["boolean", "string", "null"],
+                  "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+                },
+                "insecure": {
+                  "type": ["boolean", "string", "null"],
+                  "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+                }
+              }
+            }
+          }
+        },
+        "pii": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "hash_fields": {
+              "type": ["array", "null"],
+              "items": {
+                "type": ["string", "number", "boolean", "null"]
+              }
+            },
+            "drop_fields": {
+              "type": ["array", "null"],
+              "items": {
+                "type": ["string", "number", "boolean", "null"]
+              }
+            },
+            "keep_fields": {
+              "type": ["array", "null"],
+              "items": {
+                "type": ["string", "number", "boolean", "null"]
+              }
+            }
+          }
+        },
+        "host_logs": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": ["boolean", "string", "null"],
+              "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+            },
+            "auth_log": {
+              "type": ["string", "number", "boolean", "null"]
+            },
+            "fail2ban_log": {
+              "type": ["string", "number", "boolean", "null"]
+            },
+            "journal": {
+              "type": ["boolean", "string", "null"],
+              "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+            }
+          }
+        },
+        "feeds": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "geoip": {
+              "type": ["boolean", "string", "null"],
+              "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+            },
+            "spamhaus": {
+              "type": ["boolean", "string", "null"],
+              "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+            },
+            "tor": {
+              "type": ["boolean", "string", "null"],
+              "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+            },
+            "dshield_contact": {
+              "type": ["string", "number", "boolean", "null"]
+            }
+          }
+        },
+        "detection": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": ["boolean", "string", "null"],
+              "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+            },
+            "patterns": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": ["boolean", "string", "null"],
+                  "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+                },
+                "max_cpu_percent": {
+                  "type": ["integer", "null"]
+                },
+                "exclude_apps": {
+                  "type": ["array", "null"],
+                  "items": {
+                    "type": ["string", "number", "boolean", "null"]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "response": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "type": ["string", "null"],
+              "anyOf": [
+                {
+                  "enum": ["off", "recommend", "enforce", null]
+                },
+                {
+                  "maxLength": 0
+                }
+              ]
+            },
+            "max_blocks_per_hour": {
+              "type": ["integer", "null"]
+            },
+            "max_revokes_per_hour": {
+              "type": ["integer", "null"]
+            },
+            "max_block_duration": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+                },
+                {
+                  "type": "integer",
+                  "enum": [0]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "blocking": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "max_entries": {
+              "type": ["integer", "null"]
+            },
+            "manual_max_duration": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^([0-9]+d|[+-]?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))$"
+                },
+                {
+                  "type": "integer",
+                  "enum": [0]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "l4": {
+              "type": ["boolean", "string", "null"],
+              "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+            },
+            "never_block": {
+              "type": ["array", "null"],
+              "items": {
+                "type": ["string", "number", "boolean", "null"]
+              }
+            }
+          }
+        }
+      }
+    },
+    "data_dir": {
+      "type": ["string", "number", "boolean", "null"]
+    },
+    "protected_projects": {
+      "type": ["array", "null"],
+      "items": {
+        "type": ["string", "number", "boolean", "null"]
+      }
+    }
+  }
+}

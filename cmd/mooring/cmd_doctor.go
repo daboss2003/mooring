@@ -101,7 +101,7 @@ func doctorConfigResult(path string, err error) (result, bool) {
 	case errors.Is(err, config.ErrOtherGroup):
 		return result{"config", "warn", otherGroupAdvice(path) + "; runtime checks use the defaults", "run: " + checkCommand + " (and doctor with sudo)"}, true
 	case errors.Is(err, fs.ErrNotExist):
-		return result{"config", "warn", "there is no " + path + " yet (runtime checks use the defaults)", "write it (template: /usr/share/mooring/config.example.yaml), or pass --config"}, true
+		return result{"config", "warn", "there is no " + path + " yet (runtime checks use the defaults)", "run: sudo mooring config init (it asks a few questions and writes the file); or write it by hand: sudo mooring config edit (template: /usr/share/mooring/config.example.yaml); or pass --config"}, true
 	case configUnreadable(err):
 		return result{"config", "warn", "could not read " + path + " (" + err.Error() + "); runtime checks use the defaults", "run doctor with sudo, or pass --config"}, true
 	}
@@ -231,11 +231,11 @@ func serviceRunningEdge(active bool, cfg *config.Config) runningEdge {
 	if !active || (cfg != nil && cfg.Edge.Mode == config.EdgeExternal) {
 		return edgeNotRunning
 	}
-	dataDir := doctorDataDir(cfg)
-	switch edge.ResolveCaddy(dataDir) {
+	owned := edge.OwnedCaddyPath(doctorDataDir(cfg))
+	switch doctorCaddyBin(cfg) {
 	case "":
 		return edgeNoCaddy
-	case edge.OwnedCaddyPath(dataDir):
+	case owned, owned + ".bak": // .bak: the previous build, run while the file at owned is refused
 		return edgeOnOwned
 	}
 	return edgeOnSystem
@@ -398,7 +398,7 @@ func plan(apply, l4, restart bool, cfg *config.Config, mode setupEdgeMode) []ste
 // that would squat the managed edge's ports.
 func managedEdgeSteps(apply, l4 bool, cfg *config.Config) []step {
 	steps, caddyChange := systemCaddySteps(apply)
-	if s, ok := ownedCaddyStep(apply, cfg, edge.ResolveCaddy(doctorDataDir(cfg)), caddyChange); ok {
+	if s, ok := ownedCaddyStep(apply, cfg, doctorCaddyBin(cfg), caddyChange); ok {
 		steps = append(steps, s)
 	}
 	// Disable the packaged caddy.service whenever it exists, and whenever this plan installs or
@@ -548,8 +548,9 @@ func disableDistroUnitStep(apply bool, name string) step {
 
 // ownedCaddyStep plans the Mooring-owned Caddy build (<data_dir>/bin/caddy) when config.yaml needs
 // one: a dns01 provider's module is missing from caddyBin, the Caddy the edge will run
-// (edge.ResolveCaddy), or caddyBin is older than edge.MinCaddyVersion while a setting that needs it is
-// configured. systemCaddy is what this plan does to the system caddy: installed or upgraded, the edge
+// (doctorCaddyBin), or caddyBin is older than edge.MinCaddyVersion while a setting that needs it is
+// configured, or the file at that path is one Mooring refuses to run (not a build in the record of
+// builds it installed, caddyBuildStatus): a fresh build replaces it. systemCaddy is what this plan does to the system caddy: installed or upgraded, the edge
 // will run Caddy's official release (no plugins) rather than caddyBin unless an owned build is in
 // front. A fresh install brings a current release; whether an upgrade reached the minimum is known only
 // after it ran, so that case gets a step that decides when it runs. ok=false: not needed.
@@ -575,6 +576,10 @@ func ownedCaddyStep(apply bool, cfg *config.Config, caddyBin string, systemCaddy
 			need = need || !mods[m]
 		}
 	}
+	refused := false
+	if st, known := caddyBuildStatus(cfg); known && st.State == edge.BinRefused && cfg.Edge.Mode == config.EdgeManaged {
+		need, refused = true, true
+	}
 	if !need && len(caddyMinNeeds(cfg)) > 0 {
 		switch {
 		case systemCaddy == caddyPkgUpgrade && caddyBin != owned:
@@ -595,6 +600,9 @@ func ownedCaddyStep(apply bool, cfg *config.Config, caddyBin string, systemCaddy
 		mods = strings.Join(want, ", ")
 	}
 	desc := ownedCaddyStepPrefix + mods + " as " + owned + " (from caddyserver.com; checked before use, the previous build kept as .bak)"
+	if refused {
+		desc += " — it replaces the file there now, which Mooring refuses to run (`mooring doctor` shows why)"
+	}
 	return step{desc, func() error { return installOwnedCaddy(apply, cfg, pkgs, want) }}, true
 }
 
@@ -660,7 +668,14 @@ var installOwnedCaddy = func(apply bool, cfg *config.Config, dnsPkgs, want []str
 		}
 		fmt.Printf("       check it accepts the edge's startup config and %s (caddy validate, without app routes or DNS-01 wildcards)\n", settings)
 	}
+	// With config.yaml's encryption_key the build is recorded, so the service runs it. Without a config
+	// (setup before `mooring config init`) nothing can be recorded: the service records the build it
+	// finds on its first start, once (edge.BinPin.Init).
+	pin := doctorCaddyPin(cfg)
 	fmt.Printf("       install it as %s, owned by the mooring user\n", owned)
+	if pin != nil {
+		fmt.Printf("       record its SHA-256 in %s (Mooring runs only recorded builds)\n", edge.CaddySumsPath(dataDir))
+	}
 	if !apply {
 		return nil
 	}
@@ -671,7 +686,7 @@ var installOwnedCaddy = func(apply bool, cfg *config.Config, dnsPkgs, want []str
 	if err != nil {
 		return err
 	}
-	path, err := installPluginBuild(ctx, edge.InstallOptions{DataDir: dataDir, Packages: pkgs, WantModules: want, Owner: owner, Check: configCheck})
+	path, err := installPluginBuild(ctx, edge.InstallOptions{DataDir: dataDir, Packages: pkgs, WantModules: want, Owner: owner, Check: configCheck, Pin: pin})
 	if err != nil {
 		// Intentional: not fatal: failing here would abort the setup steps after this one (disabling the
 		// distro caddy.service, enabling mooring). Only a build for a dns01 provider's plugin is retried
@@ -861,6 +876,9 @@ func preflight(l4 bool, cfg *config.Config, runtimeChecks bool) report {
 	managed := cfg == nil || cfg.Edge.Mode == config.EdgeManaged // default mode is managed
 	var r report
 	r.add(checkCaddy(cfg))
+	if x, ok := checkCaddyBuild(cfg); ok {
+		r.add(x)
+	}
 	if x, ok := checkSystemCaddyFallback(cfg); ok {
 		r.add(x)
 	}
@@ -885,6 +903,9 @@ func preflight(l4 bool, cfg *config.Config, runtimeChecks bool) report {
 			r.add(x)
 		}
 	}
+	if runtimeChecks { // doctor only: setup runs before the service starts
+		r.results = append(r.results, readinessChecks(cfg)...)
+	}
 	for _, x := range securityLogChecks(cfg, runtimeChecks) {
 		r.add(x)
 	}
@@ -902,6 +923,7 @@ func preflight(l4 bool, cfg *config.Config, runtimeChecks bool) report {
 		r.add(checkDeployEnv())
 		r.add(checkSocketProxy(cfg))
 		r.add(checkDaemonMatch(cfg))
+		r.results = append(r.results, checkAppRules(cfg)...)
 	}
 	return r
 }
@@ -994,12 +1016,12 @@ func caddyMinNeeds(cfg *config.Config) []string {
 	return why
 }
 
-// checkCaddy reports the Caddy the edge runs (edge.ResolveCaddy: the Mooring-owned build when
-// present, else the system caddy) and its version. Below edge.MinCaddyVersion it fails only when a
+// checkCaddy reports the Caddy the edge runs (doctorCaddyBin: the Mooring-owned build when it is a
+// recorded build, else the system caddy) and its version. Below edge.MinCaddyVersion it fails only when a
 // setting that needs it is configured.
 func checkCaddy(cfg *config.Config) result {
 	dataDir := doctorDataDir(cfg)
-	bin := edge.ResolveCaddy(dataDir)
+	bin := doctorCaddyBin(cfg)
 	if bin == "" {
 		if cfg != nil && cfg.Edge.Mode == config.EdgeExternal {
 			return result{"caddy", "skip", "not installed — not needed: edge.mode is external, so Mooring runs no Caddy", ""}
@@ -1062,7 +1084,7 @@ const systemCaddyUpgradeFix = "sudo mooring setup --yes (upgrades it to Caddy's 
 func checkSystemCaddyFallback(cfg *config.Config) (result, bool) {
 	dataDir := doctorDataDir(cfg)
 	sys := systemCaddy()
-	if sys == "" || edge.ResolveCaddy(dataDir) != edge.OwnedCaddyPath(dataDir) || (cfg != nil && cfg.Edge.Mode == config.EdgeExternal) {
+	if sys == "" || doctorCaddyBin(cfg) != edge.OwnedCaddyPath(dataDir) || (cfg != nil && cfg.Edge.Mode == config.EdgeExternal) {
 		return result{}, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -1103,7 +1125,7 @@ func checkDNSPlugins(cfg *config.Config) []result {
 	}
 	dataDir := doctorDataDir(cfg)
 	owned := edge.OwnedCaddyPath(dataDir)
-	bin := edge.ResolveCaddy(dataDir)
+	bin := doctorCaddyBin(cfg)
 	var mods map[string]bool
 	var modErr error
 	if bin != "" {
@@ -1295,6 +1317,12 @@ func checkRunDir(cfg *config.Config) result {
 	}
 	dir := filepath.Dir(strings.TrimPrefix(listen, "unix/")) // "unix//run/mooring/x" → "/run/mooring"
 	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		// Intentional: a missing directory the unit creates is no failure. systemd makes
+		// /run/<RuntimeDirectory> when the service starts and removes it when it stops, and doctor
+		// is run before the first start.
+		if rd, ok := systemctlShow("RuntimeDirectory"); ok && slices.Contains(strings.Fields(rd), strings.TrimPrefix(dir, "/run/")) && strings.HasPrefix(dir, "/run/") {
+			return result{"run dir", "ok", dir + " is created by systemd when the service starts (RuntimeDirectory=)", ""}
+		}
 		return result{"run dir", "fail", dir + " is missing — the edge can't bind its admin socket (crash-loop)",
 			"add RuntimeDirectory=mooring to the unit, then daemon-reload + restart"}
 	}

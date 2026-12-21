@@ -9,11 +9,11 @@ import (
 	"time"
 
 	"github.com/daboss2003/mooring/internal/audit"
+	"github.com/daboss2003/mooring/internal/compose"
 	"github.com/daboss2003/mooring/internal/definition"
 	"github.com/daboss2003/mooring/internal/dockerexec"
 	"github.com/daboss2003/mooring/internal/git"
 	"github.com/daboss2003/mooring/internal/gitstore"
-	"github.com/daboss2003/mooring/internal/monitor"
 	"github.com/daboss2003/mooring/internal/selfheal"
 )
 
@@ -143,17 +143,14 @@ func (s *Server) refreshCertsForApp(ctx context.Context, cfg gitstore.Config, de
 		return
 	}
 	env := s.repoComposeEnv(ctx, repo, cfg.DeployedCommit, cfg)
-	app := &monitor.App{Project: slug, WorkingDir: rd, ConfigFiles: []string{filepath.Join(rd, "docker-compose.yml")}}
-	envFile, cleanup, ferr := s.renderEnvFile(app, env)
+	job, envFile, cleanup, ok := s.certRenewTarget(slug, env)
 	defer cleanup()
-	if ferr != nil {
-		s.log.Warn("cert-renew: render env failed", "app", slug, "err", ferr)
+	if !ok {
 		return
 	}
 	// Suppress the supervisor for this app while we intentionally recreate it.
 	defer s.leaseExpectedDown(ctx, slug)()
-	recreate := append([]string{"up", "-d", "--no-build", "--force-recreate", "--"}, changed...)
-	job := dockerexec.Job{Project: slug, Dir: rd, ConfigFiles: app.ConfigFiles, EnvFile: envFile, Action: recreate}
+	job.EnvFile, job.Action = envFile, append([]string{"up", "-d", "--no-build", "--force-recreate", "--"}, changed...)
 	recreateStart := time.Now()
 	rerr := s.runner.Run(ctx, job, func(l string) { s.log.Debug("cert-renew", "out", l) })
 	s.recordStart(slug, "", recreateStart, false)
@@ -184,15 +181,39 @@ func (s *Server) renewCertsPaced(ctx context.Context, cfg gitstore.Config, def *
 		return
 	}
 	env := s.repoComposeEnv(ctx, repo, cfg.DeployedCommit, cfg)
-	app := &monitor.App{Project: slug, WorkingDir: rd, ConfigFiles: []string{filepath.Join(rd, "docker-compose.yml")}}
-	envFile, cleanup, ferr := s.renderEnvFile(app, env)
+	base, envFile, cleanup, ok := s.certRenewTarget(slug, env)
 	defer cleanup()
-	if ferr != nil {
-		s.log.Warn("cert-renew: render env failed", "app", slug, "err", ferr)
+	if !ok {
 		return
 	}
-	base := dockerexec.Job{Project: slug, Dir: rd, ConfigFiles: app.ConfigFiles, EnvFile: envFile}
+	base.EnvFile = envFile
 	s.recreateRenewed(ctx, slug, rd, def, base, changed, oldDigests, newDigests)
+}
+
+// certRenewTarget is the app's compose target for a renewal's recreate, with its env file rendered from
+// env: only when the compose file is there and passes the §5.6 validator, as a deploy's would (the
+// recreate creates containers from it). ok=false (logged) skips the renewal; the next tick retries it.
+func (s *Server) certRenewTarget(slug string, env compose.Env) (job dockerexec.Job, envFile string, cleanup func(), ok bool) {
+	cleanup = func() {}
+	job, err := s.existingComposeTarget(slug)
+	if err != nil {
+		s.log.Warn("cert-renew: no compose file to recreate from", "app", slug, "err", err)
+		return job, "", cleanup, false
+	}
+	if why := s.composeRefusal(slug, env, func(l string) { s.log.Warn("cert-renew: "+l, "app", slug) }); why != "" {
+		s.log.Warn("cert-renew: recreate refused by the compose validator", "app", slug, "reason", why)
+		return job, "", cleanup, false
+	}
+	app, err := s.composeApp(slug, nil)
+	if err != nil {
+		return job, "", cleanup, false
+	}
+	envFile, cleanup, err = s.renderEnvFile(app, env)
+	if err != nil {
+		s.log.Warn("cert-renew: render env failed", "app", slug, "err", err)
+		return job, "", cleanup, false
+	}
+	return job, envFile, cleanup, true
 }
 
 // recreateRenewed force-recreates changed one service at a time (runRollout) and records the

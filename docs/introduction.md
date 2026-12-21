@@ -2,67 +2,79 @@
 
 # Introduction
 
-> **Getting started, 1 of 3** · Next: [Install it →](./installation.md)
+Mooring is a self-hosted platform for running Docker apps on one Linux server. You install it on
+the server, connect a Git repository for each app, and manage the apps from a dashboard in your
+browser. Mooring builds and runs each app and serves it over HTTPS with certificates it obtains and
+renews. It is for a developer or a small team with one server and no infrastructure specialist.
 
-Mooring is a self-hosting platform for Docker apps. You install it on a Linux server, open its dashboard in your browser, and from there you connect your apps' repos, give them domains, manage their secrets, and watch their health. Each app is defined by a `mooring.yaml` in its own Git repo — you describe what to run, Mooring runs it. It manages the web server and HTTPS certificates for you, so a plain server becomes a place you can ship to in minutes.
+Next: [Install Mooring](./installation.md)
 
-Think of it as your own small Heroku or Netlify, running on a server you own.
+---
 
-## Philosophy
+## How it fits together
 
-Running apps on your own server usually means stitching together a reverse proxy, TLS certificates, a process manager, log access, and a deploy script — and maintaining all of it. Mooring replaces that with a single program, a dashboard, and one file in your repo. You describe *what* you want to run in a `mooring.yaml`; it handles *how* to run it — including generating and owning the Docker Compose file and Dockerfile so you never write either.
+| Part | What it is |
+|---|---|
+| The server | One Linux server with Docker. Mooring runs on it as the systemd service `mooring`. |
+| `config.yaml` | Mooring's own settings, in `/etc/mooring/config.yaml`: the master key, your sign-in, who may open the dashboard, the edge's settings. You create it once at install. |
+| The dashboard | The web page you manage apps from: connect a repository, set secrets, deploy, read logs. It is reached through an SSH tunnel or at its own hostname. |
+| An app | A Git repository with a `mooring.yaml` (the definition file) at its root. The file names the app's services (containers), their ports and environment, and its routes. |
+| The edge | The web server Mooring runs on ports 80 and 443 (Caddy). It serves each route's hostname over HTTPS and sends the requests to the app's containers. |
 
-It's designed for a specific person: a developer or small team who wants the control of their own server without the operational overhead. It's not an orchestrator for large clusters — if you need Kubernetes, use Kubernetes. For one server, or a handful, Mooring is meant to be all you need.
+A deploy reads `mooring.yaml` from the repository at one commit, generates the Docker Compose file
+and the Dockerfiles from it, builds the images, starts the services and updates the edge. You do
+not write a Compose file, a Dockerfile or a proxy configuration. To change an app, edit
+`mooring.yaml`, push and deploy again.
 
-## A quick look
-
-You define an app in a `mooring.yaml` at the root of its Git repo, then connect that repo in the dashboard. Here's the whole file for a small web app:
+The smallest app with a public address:
 
 ```yaml
 apiVersion: mooring/v1
 kind: App
 metadata:
-  slug: my-app
+  slug: hello
 spec:
   compose:
-    source: generated
     services:
       web:
-        image: ghcr.io/example/web:1.4.2
-        ports: [{ internal: 8080 }]
+        image: nginx:1.27
+        ports:
+          - internal: 80
   edge:
     routes:
-      - hostname: app.example.com
+      - hostname: hello.example.com
         service: web
-        port: 8080
+        port: 80
 ```
 
-That's a running app with a public HTTPS address. Mooring reads the file, pulls the image, starts it, points `app.example.com` at it, and issues the certificate. The `mooring.yaml` is the single source of truth — to change the app, edit the file and deploy again. See [The `mooring.yaml` file](./definition-file.md) for the full reference.
+Mooring runs on one server. It does not use Docker Swarm or Kubernetes and does not manage a
+cluster.
 
-## What's included
+## Features
 
-- **A dashboard** to deploy your connected repos, view logs, start / stop / restart / redeploy per app or service, and roll back to a previous deploy.
-- **Automatic HTTPS** — declare a domain in `mooring.yaml` and Mooring issues and renews the certificate and routes traffic to it, including wildcard certificates via DNS-01.
-- **Git deploys** — connect a repository (including one-click **Connect with GitHub**, which installs a read-only deploy key). Mooring watches for new commits and shows what changed; you click Deploy. Fetch-only — it never pushes.
-- **Several apps from one repo** — keep `mooring.yaml` plus variants like `mooring.staging.yaml`, and deploy each as its own app.
-- **Secrets & config files** — store credentials encrypted and reference them by name; render config files at deploy without secrets ever touching your repo.
-- **Scaling & self-healing** — optional, conservative automation that keeps stateless services responsive under load and recovers crashed ones (and pages you when it can't).
-- **Alerting** — optional email / webhook / Slack / Discord / Telegram (or a Mooring-hosted ntfy), with quiet hours and an external dead-man's switch. Off until you turn it on.
-- **Backups** — scheduled, encrypted snapshots of your apps' data and Mooring's own state, to local disk or S3, with a safe restore onto a fresh server.
-- **Scheduled tasks** — run a service's command on an interval as a fresh one-shot container (cron, without leaving anything running).
-- **Preview environments** — spin up a throwaway copy of an app per pull request on its own subdomain, torn down automatically.
-- **Team access** — add operators with owner / deployer / viewer roles, plus scoped API tokens for automation.
-- **Health & upkeep** — live CPU / memory / disk for the host and every app, an Activity tab of recent events, and an optional Server tab with image vulnerability scanning, disk reclamation, and a self-update / security-advisory check.
+| Feature | Page |
+|---|---|
+| Apps of several services from one `mooring.yaml`; images pulled or built from the repository | [App guide](./app-guide.md), [`mooring.yaml` reference](./definition-file.md) |
+| Deploys from Git: fetch, review the commits, deploy, deploy history and rollback, optional auto-deploy and pull-request previews | [Deploy from Git](./gitops.md) |
+| HTTPS for every route, with certificates obtained and renewed by the edge; wildcard certificates through DNS-01 | [Domains and HTTPS](./edge-and-tls.md), [Edge certificates](./edge-certificates.md) |
+| Load balancing over copies of a service; TCP and UDP services through the L4 load balancer | [Proxies and load balancing](./edge-proxies-and-load-balancing.md) |
+| Secrets stored encrypted and referenced by name; config files rendered at deploy | [Config files and secrets](./config-files-and-secrets.md), [Import a `.env` file](./env-import.md) |
+| Auto-scaling of stateless services and restarts of failed ones | [Scaling and self-healing](./scaling-and-self-healing.md) |
+| Scheduled tasks | [Scheduled tasks](./scheduled-tasks.md) |
+| Alerts by email, webhook, Slack, Discord, Telegram and ntfy, with quiet hours and an outbound heartbeat. Off by default | [Alerts](./alerting.md) |
+| Encrypted backups of app data and of Mooring's state, on the server and in S3 | [Backup and recovery](./backup-and-recovery.md) |
+| CPU, memory and disk of the server and of each service, logs, failed requests, recent events | [The Server tab](./server-tab.md), [Service trends and logs](./service-trends-and-logs.md), [Errors](./errors.md), [Activity](./activity.md) |
+| Vulnerability scans of app images and of the server's packages | [The Server tab](./server-tab.md) |
+| Security logs, detections, incidents and automated responses | [Security monitoring](./security-overview.md) |
+| Sign-ins with the roles owner, deployer and viewer; API tokens | [Install Mooring](./installation.md#team-members-and-roles), [API](./api.md) |
 
-## How you'll work
+## Where to go next
 
-1. Install Mooring on your server (a one-time setup over SSH).
-2. Open the dashboard.
-3. Add an app by connecting its Git repo — the `mooring.yaml` in the repo defines it (Mooring scaffolds a starter for the first deploy if the repo has none).
-4. Give it a domain (an edge route in the file) and deploy.
-
----
-
-Ready to set it up?
-
-> **Next: [Install it →](./installation.md)**
+| To | Read |
+|---|---|
+| Install Mooring on a server | [Install Mooring](./installation.md) |
+| Put a first app online | [Deploy your first app](./first-steps.md) |
+| Write a `mooring.yaml` | [App guide](./app-guide.md) |
+| Fix something that fails | [Troubleshooting](./troubleshooting.md) |
+| Look up a term | [Glossary](./glossary.md) |
+| See how Mooring is built and what it protects against | [Architecture](./architecture.md), [Security](./security.md) |

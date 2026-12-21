@@ -55,7 +55,6 @@ import (
 	"github.com/daboss2003/mooring/internal/provision"
 	"github.com/daboss2003/mooring/internal/provstore"
 	"github.com/daboss2003/mooring/internal/retention"
-	"github.com/daboss2003/mooring/internal/s3"
 	"github.com/daboss2003/mooring/internal/sandbox"
 	"github.com/daboss2003/mooring/internal/scale"
 	"github.com/daboss2003/mooring/internal/selfheal"
@@ -243,6 +242,17 @@ func cmdServe(args []string) error {
 	var foregroundBusy atomic.Pointer[func() bool]
 	upkeepSem := yieldingSem{sem: dockerSem, busy: &foregroundBusy}
 	runner := dockerexec.NewRunner(dockerSem, writeAllowed, writeReason)
+	// The start guard is installed here, before anything below can run docker (the socket-proxy, the
+	// background loops, the dashboard): every call that creates or starts a container of an app is checked
+	// against the app's other live containers, inside the runner while it holds the docker slot. Until the web
+	// server exists (guardSrv is set right after web.New), only Mooring's own projects get through.
+	var guardSrv atomic.Pointer[web.Server]
+	runner.SetStartGuard(func(c context.Context, req dockerexec.StartRequest) error {
+		if s := guardSrv.Load(); s != nil {
+			return s.StartGuard(c, req)
+		}
+		return web.StartGuardUntilReady(cfg, req)
+	})
 
 	// Mooring MANAGES its own read-only socket-proxy (plan §3) so the operator never
 	// runs a docker command — they only ever write mooring.yaml. Bring it up in the
@@ -318,7 +328,11 @@ func cmdServe(args []string) error {
 	// last-in first-out), so the engine's last requests are still taken at shutdown. What they need
 	// from things created later (the pipeline, the dashboard, the edge's 0-RTT refusal) is late-bound.
 	late := &lateBound{}
-	blocker := openBlocker(ctx, cfg, db, alertStore, late, log)
+	// The guard of the Mooring-owned Caddy build (the record of builds Mooring installed): every Caddy
+	// the edge resolves, checks, installs or relaunches goes through it. Built before the block list,
+	// which asks whether there is a Caddy to run.
+	caddyPin := serveCaddyPin(ctx, cfg, edge.NewSettingsAdoptionMarker(db), infraAlertsOf(alertStore), log)
+	blocker := openBlocker(ctx, cfg, db, alertStore, late, caddyPin, log)
 	if blocker != nil {
 		defer blocker.Close()
 	}
@@ -554,8 +568,30 @@ func cmdServe(args []string) error {
 	// Encrypted Mooring-state backups (master key reused as the AES-256 key; restore
 	// needs the same key, which the operator already backs up out-of-band).
 	var backupStore *backupstore.Store
-	if key, kerr := config.DecodeKey(cfg.EncryptionKey); kerr == nil {
-		backupStore = backupstore.New(db, filepath.Join(cfg.DataDir, "backups"), key)
+	var backupS3Status func() web.BackupS3Status // the Backups page's S3 line (nil: backups.s3 not set)
+	backupKey, kerr := config.DecodeKey(cfg.EncryptionKey)
+	if kerr == nil {
+		backupStore = backupstore.New(db, filepath.Join(cfg.DataDir, "backups"), backupKey)
+	}
+	// The backups.s3 bucket: one client for the app-data backups and the daily state backup, and a
+	// check of it shortly after start (in the background: S3 being down never delays the start). Its
+	// state is the Backups page's status line. A block that is set but can't be used gets no check:
+	// its alert and the page then say why (setupBackupS3).
+	backupS3Set := setupBackupS3(cfg.Backups.S3, backupStore.Available(), infraAlertsOf(alertStore), log)
+	backupS3Status = backupS3Set.status
+	if key := backupKey; kerr == nil {
+		backupS3, backupS3Err := backupS3Set.client, backupS3Set.err
+		// The runners' alerts: one per outage, under the alert's own key (which volume, which kind of
+		// failure), never the error's text, so a repeat is the same alert and its "resolved" finds it.
+		// A failed S3 request is not theirs: its outcome goes to the bucket's follower, which raises
+		// the one alert of the bucket (backup:s3).
+		backupAlerts := newOutageSink(infraAlertsOf(alertStore), log)
+		endStaleBackupAlerts(backupAlerts, backupS3 != nil, cfg.BackupsOn() && backupStore.Available())
+		backupHooks := backupsched.S3Hooks{}
+		if h := backupS3Set.health; h != nil {
+			h.start(ctx, &wg)
+			backupHooks = backupS3Hooks(h, backupAlerts)
+		}
 
 		// Scheduled, encrypted app-data backups (opt-in). Snapshots every app's data volumes
 		// on a fixed interval, keeps N per target, and — when an S3 destination is configured —
@@ -565,42 +601,35 @@ func cmdServe(args []string) error {
 			var uploader backupsched.Uploader
 			s3prefix := ""
 			if sc := cfg.Backups.S3; sc != nil {
-				pathStyle := true
-				if sc.PathStyle != nil {
-					pathStyle = *sc.PathStyle
-				}
-				cl, serr := s3.New(s3.Config{
-					Endpoint: sc.Endpoint, Region: sc.Region, Bucket: sc.Bucket,
-					AccessKeyID: sc.AccessKeyID, SecretAccessKey: sc.SecretAccessKey,
-					UsePathStyle: pathStyle, Insecure: sc.Insecure,
-				}, nil)
-				if serr != nil {
-					log.Warn("backups: S3 destination misconfigured; backing up locally only", "err", serr)
+				if backupS3 == nil {
+					log.Warn("backups: S3 destination misconfigured; backing up locally only", "err", backupS3Err)
 				} else {
-					uploader = cl
+					uploader = backupS3
 					s3prefix = sc.Prefix
 				}
 			}
 			appsFn := func() []string {
-				apps, _ := gitStore.List()
+				apps, err := gitStore.List()
+				if err != nil {
+					// Intentional: nil, not an empty list. The runner ends the alerts of volumes it no
+					// longer finds, and must not take a failed read for "no apps".
+					return nil
+				}
 				out := make([]string, 0, len(apps))
 				for _, a := range apps {
 					out = append(out, a.Project)
 				}
 				return out
 			}
-			alertCb := func(level, title, detail string) {
-				_ = alertStore.EnqueueInfra(context.Background(), alert.Outbox{
-					Target: "backups", Kind: "backup", Level: level, Transition: "firing",
-					Summary: title + ": " + detail, DedupeKey: "backup:" + title + ":" + detail,
-				})
-			}
+			alertCb := backupAlertFn(backupAlerts)
 			bsCfg := backupsched.Config{
 				Interval: cfg.BackupSchedule(), Retention: cfg.BackupRetention(),
 				HelperImage: cfg.BackupHelperImage(), Key: key,
 				EnvFileDir: filepath.Join(cfg.DataDir, "backups", ".creds"), S3Prefix: s3prefix,
 			}
 			backupRunner := backupsched.New(runner, upkeepSem, backupStore, appsFn, uploader, bsCfg, alertCb, log)
+			backupRunner.SetS3Hooks(backupHooks)
+			backupRunner.SetCycleHook(func(live map[string]bool) { endGoneVolumeAlerts(backupAlerts, live) })
 			wg.Add(1)
 			go func() { defer wg.Done(); backupRunner.Run(ctx) }()
 			log.Info("scheduled app-data backups enabled", "interval", cfg.BackupSchedule(), "retention", cfg.BackupRetention(), "off_box", uploader != nil)
@@ -610,16 +639,11 @@ func cmdServe(args []string) error {
 		// set, app-data backups on or off: uploaded once a day, 10 kept on the server and in S3. Only
 		// the encrypted archive is uploaded; the encryption key stays on this server.
 		if sc := cfg.Backups.S3; sc != nil && backupStore.Available() && len(sc.Problems("backups.s3")) == 0 {
-			if cl, serr := s3ClientFor(sc); serr != nil {
-				log.Warn("backups.s3 misconfigured; the daily Mooring-state backup is off", "err", serr)
+			if backupS3 == nil {
+				log.Warn("backups.s3 misconfigured; the daily Mooring-state backup is off", "err", backupS3Err)
 			} else {
-				stateAlert := func(level, title, detail string) {
-					_ = alertStore.EnqueueInfra(context.Background(), alert.Outbox{
-						Target: "backups", Kind: "backup", Level: level, Transition: "firing",
-						Summary: title + ": " + detail, DedupeKey: "backup:mooring-state",
-					})
-				}
-				stateRunner := backupsched.NewState(backupStore, cl, sc.Prefix, stateAlert, log)
+				stateRunner := backupsched.NewState(backupStore, backupS3, sc.Prefix, backupAlertFn(backupAlerts), log)
+				stateRunner.SetS3Hooks(backupHooks)
 				wg.Add(1)
 				go func() { defer wg.Done(); stateRunner.Run(ctx) }()
 				log.Info("daily Mooring-state backup to S3 enabled", "bucket", sc.Bucket, "keep", backupsched.StateKeep)
@@ -659,7 +683,11 @@ func cmdServe(args []string) error {
 		// that account. The edge runs only the system caddy, and a plugin it lacks is reported as
 		// unavailable (deploy gate, catch-all alert, Edge page) instead of being installed.
 		asRoot := os.Geteuid() == 0
-		ownedDir := ownedCaddyDir(cfg) // "" as root: ResolveCaddy("") never picks the owned build
+		ownedDir := ownedCaddyDir(cfg) // "" as root: the owned build is never resolved, checked or installed
+		if caddyPin == nil {
+			// No guard (as root, or encryption_key can't be decoded): no owned build either, as when root.
+			ownedDir = ""
+		}
 		// Builds installed before the host scan existed are 0700; the scanner (root with no capabilities)
 		// can only read a world-readable file. data_dir/bin stay 0700, so no other account reaches it.
 		if err := edge.EnsureOwnedCaddyReadable(ownedDir); err != nil {
@@ -670,7 +698,8 @@ func cmdServe(args []string) error {
 			dnsPlugins = edge.NewDNSPlugins(providers)
 			// The installer always exists when a namespace uses dns01: even when it can't install (as root),
 			// its Sync sets the plugin state from each launched binary.
-			dnsInstaller = &edge.DNSPluginInstaller{DataDir: ownedDir, Providers: providers, State: dnsPlugins, Log: log}
+			dnsInstaller = ownedCaddyInstaller(ownedDir, caddyPin, dnsPlugins, log)
+			dnsInstaller.Providers = providers
 			missing = dnsInstaller.Check(ctx)
 			if len(missing) > 0 && asRoot {
 				for _, p := range missing {
@@ -691,7 +720,9 @@ func cmdServe(args []string) error {
 			return out
 		}
 		base.Wildcards = activeWildcards()
-		caddyBin := func() string { return edge.ResolveCaddy(ownedDir) }
+		// The Mooring-owned build when it is a recorded build, else the previous recorded build, else the
+		// system caddy (edge.BinPin.Resolve; a nil pin: the system caddy).
+		caddyBin := caddyPin.Resolve
 		ok, why := edge.Available(caddyBin())
 		if !ok {
 			// No edge here: nothing will install or serve these plugins. Say so instead of "installing".
@@ -780,7 +811,7 @@ func cmdServe(args []string) error {
 			for _, w := range wildcards {
 				tokens = append(tokens, w.DNS01Token)
 			}
-			sup.Stderr = edge.NewRedactWriter(os.Stderr, tokens)
+			sup.Stderr = edge.NewNoticeFilter(edge.NewRedactWriter(os.Stderr, tokens))
 			// A Caddy that would replace the running one — a downloaded build (install loop, refresh) or a
 			// package-replaced binary (stale watcher) — must pass caddyBuildCheck. tokens: redacted from the
 			// error, which reaches an alert.
@@ -846,8 +877,8 @@ func cmdServe(args []string) error {
 			refresher := dnsInstaller
 			if refresher == nil && ownedDir != "" {
 				if fi, serr := os.Lstat(edge.OwnedCaddyPath(ownedDir)); serr == nil && fi.Mode().IsRegular() {
-					refresher = &edge.DNSPluginInstaller{DataDir: ownedDir, State: edge.NewDNSPlugins(nil), Log: log, OnSwap: sup.Restart,
-						CheckBuild: checkBuild, RefusedRender: refusedRender}
+					refresher = ownedCaddyInstaller(ownedDir, caddyPin, edge.NewDNSPlugins(nil), log)
+					refresher.OnSwap, refresher.CheckBuild, refresher.RefusedRender = sup.Restart, checkBuild, refusedRender
 				}
 			}
 			if refresher != nil {
@@ -894,9 +925,10 @@ func cmdServe(args []string) error {
 				Name: "Caddy", Target: "caddy", PID: sup.PID, Restart: sup.Restart,
 				// The binary the relaunch picks must run and accept the rendered config: a half-unpacked
 				// package, or an apt upgrade to a Caddy major the config isn't written for, must not take the
-				// edge down — the old process keeps serving and edge_child_stale says why.
+				// edge down — the old process keeps serving and edge_child_stale says why. Nor is the edge
+				// restarted while the file at the owned build's path is one Mooring refuses to run.
 				Validate: func(c context.Context) error {
-					return caddyRelaunchCheck(c, caddyBin(), procExe(sup.PID()), cfg, checkBuild)
+					return pinnedRelaunchCheck(c, caddyPin, procExe(sup.PID()), cfg, checkBuild)
 				},
 			})
 
@@ -1114,6 +1146,7 @@ func cmdServe(args []string) error {
 		CronStore:    cronStore,
 		APITokens:    apiTokenStore,
 		Backups:      backupStore,
+		BackupS3:     backupS3Status,
 
 		// The catch-all deploy gate, catch-all watch and Edge page read the DNS plugin state.
 		EdgeDNSPlugins: dnsPlugins,
@@ -1132,6 +1165,16 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Env files a previous run left (a crash, an OOM kill) hold apps' variables. Nothing can run compose
+	// through srv before it is handed out just below, so none of these files is in use.
+	srv.SweepEnvFiles()
+	// From here on the runner's start guard (installed with the runner) is web.Server.StartGuard.
+	guardSrv.Store(srv)
+	// Each app's compose file lives under data_dir; the snapshot's compose target comes from the app's name,
+	// never from container labels. The first start of this version moves every compose file out of its run
+	// dir, before anything below can run compose.
+	mon.SetComposeLayout(srv.ComposeLayout)
+	srv.MigrateComposeFiles(ctx)
 	// The block list and the responder start once the dashboard is up: the never-block set reads its
 	// live allowlist, API tokens' CIDRs and sessions, and revokes go through its sessions.
 	late.web.Store(srv)
@@ -1868,6 +1911,141 @@ func probeWritable(dir string) error {
 	name := f.Name()
 	f.Close()
 	return os.Remove(name)
+}
+
+// kindCaddyBuildRefused is the alert for a file at the Mooring-owned Caddy build's path that is not a
+// build in the record of builds Mooring installed. One alert per refused file (dedupe key
+// caddybin:<digest>, or caddybin:<reason> for a file that was not hashed).
+const kindCaddyBuildRefused = "caddy_build_refused"
+
+const caddyBuildClearedText = "The Mooring-owned Caddy build is a recorded build again (or was removed)."
+
+// caddyBuildRefusedAlert is the alert for r. Its text has the path, the reason (a fixed text), the
+// file's SHA-256 and what the edge runs instead: never key material or the record's contents.
+func caddyBuildRefusedAlert(r edge.BinRefusal) alert.Outbox {
+	key, what := r.Reason, r.Reason
+	if r.Digest != "" {
+		key, what = r.Digest, r.Reason+" (sha256 "+r.Digest+")"
+	}
+	using := "The edge uses " + r.Using + " instead"
+	switch r.Using {
+	case "":
+		using = "There is no other Caddy on this server for the edge to start"
+	case r.Path + ".bak":
+		using = "The edge uses the previous build (" + r.Using + ") instead"
+	}
+	return alert.Outbox{Target: "caddy", Kind: kindCaddyBuildRefused, Level: alert.LevelCritical, Transition: "firing",
+		DedupeKey: "caddybin:" + key,
+		Summary: "Mooring refuses to run the file at " + r.Path + ": " + what + ". " + using +
+			"; a running Caddy is not stopped. " + caddyBuildCompromised + " To install a fresh build: sudo mooring setup --yes"}
+}
+
+// resolveCaddyBuildAlerts ends every caddy_build_refused alert that is open, this process's or an
+// earlier one's.
+func resolveCaddyBuildAlerts(alerts infraAlerts, summary string, log *slog.Logger) {
+	if alerts == nil {
+		return
+	}
+	open, err := alerts.OpenInfraAlerts(context.Background(), kindCaddyBuildRefused)
+	if err != nil {
+		log.Warn("edge: could not read the open Caddy build alerts", "err", err)
+		return
+	}
+	for key, target := range open {
+		if aerr := alerts.EnqueueInfra(context.Background(), alert.Outbox{Target: target, Kind: kindCaddyBuildRefused,
+			Level: alert.LevelCritical, Transition: "resolved", Summary: summary, DedupeKey: key}); aerr != nil {
+			log.Warn("edge: could not enqueue the Caddy build alert's resolve", "err", aerr)
+		}
+	}
+}
+
+// serveCaddyPin builds the guard of the Mooring-owned Caddy build for the service and prepares its
+// record (edge.BinPin.Init with marker: the builds of an installation that never had a record are
+// recorded once). A refused file raises caddy_build_refused, once per file: an alert already open from
+// an earlier start is not raised again. It is resolved when the file is a recorded build again or is
+// gone, and at start when nothing is refused.
+//
+// nil — the edge then runs only the system caddy — when edge.mode isn't managed, when Mooring runs as
+// root (ownedCaddyDir), or when encryption_key can't be decoded.
+//
+// Intentional: an Init error (the database can't say whether this installation had a record) is logged
+// and the guard is KEPT: it still refuses what the record does not cover. Falling back to an unchecked
+// resolve would run the very file the record exists to refuse.
+func serveCaddyPin(ctx context.Context, cfg *config.Config, marker edge.AdoptionMarker, alerts infraAlerts, log *slog.Logger) *edge.BinPin {
+	dir := ownedCaddyDir(cfg)
+	if cfg.Edge.Mode != config.EdgeManaged || dir == "" {
+		resolveCaddyBuildAlerts(alerts, "Mooring no longer runs a Mooring-owned Caddy build on this server.", log)
+		return nil
+	}
+	opt, ok := caddyPinOptions(cfg, dir)
+	if !ok {
+		log.Error("edge: encryption_key can't be decoded, so the Mooring-owned Caddy build can't be checked against the record of builds Mooring installed; the edge runs only the system caddy")
+		return nil
+	}
+	opt.Log = log
+	opt.OnRefused = func(r edge.BinRefusal) {
+		if alerts == nil {
+			return
+		}
+		o := caddyBuildRefusedAlert(r)
+		// One alert, not one per restart: nothing is recorded when an earlier start raised it for this
+		// same file (fireInfraOnce).
+		if _, err := fireInfraOnce(alerts, o); err != nil {
+			// Intentional: when the store can't say what is open, the alert is recorded anyway. This
+			// one is critical: sent twice is better than not sent.
+			if err := alerts.EnqueueInfra(context.Background(), o); err != nil {
+				log.Warn("edge: could not enqueue the Caddy build alert", "err", err)
+			}
+		}
+	}
+	opt.OnCleared = func() { resolveCaddyBuildAlerts(alerts, caddyBuildClearedText, log) }
+	pin, err := edge.NewBinPin(opt)
+	if err != nil {
+		log.Error("edge: the Mooring-owned Caddy build can't be checked against the record of builds Mooring installed; the edge runs only the system caddy", "err", err)
+		return nil
+	}
+	if err := pin.Init(ctx, marker); err != nil {
+		log.Error("edge: the record of Caddy builds Mooring installed could not be prepared; a Mooring-owned build that is not already in it is not run", "err", err)
+	}
+	if st := pin.Status(); st.State != edge.BinRefused {
+		resolveCaddyBuildAlerts(alerts, caddyBuildClearedText, log)
+	}
+	return pin
+}
+
+// ownedCaddyInstaller is the installer of Mooring-owned Caddy builds (the DNS plugin install loop, the
+// refresh after a host scan), always with the guard: it resolves the Caddy it inspects through pin and
+// records every build it installs.
+func ownedCaddyInstaller(ownedDir string, pin *edge.BinPin, state *edge.DNSPlugins, log *slog.Logger) *edge.DNSPluginInstaller {
+	return &edge.DNSPluginInstaller{DataDir: ownedDir, State: state, Log: log, Pin: pin}
+}
+
+// caddyBuildRefusedError is pinnedRelaunchCheck's refusal: the restart is held back because of the file
+// at the owned build's path, not because of the Caddy the edge would start.
+type caddyBuildRefusedError struct{ st edge.BinStatus }
+
+func (e *caddyBuildRefusedError) Error() string {
+	return "Mooring refuses to run the file at " + e.st.Path + ": " + e.st.Reason
+}
+
+// StaleAdvice is what edge_child_stale tells the operator to do (hostproc reads it from the error).
+func (e *caddyBuildRefusedError) StaleAdvice() string {
+	return caddyBuildCompromised + " Install a fresh build with `sudo mooring setup --yes`; Mooring restarts Caddy once the file at that path is a recorded build or is removed."
+}
+
+// pinnedRelaunchCheck is the stale-child watcher's check: caddyRelaunchCheck on the Caddy the guard
+// resolves, and no restart at all while the file at the owned build's path is refused.
+//
+// Intentional: the restart is held back even though it would start another Caddy (the previous build or
+// the system caddy), not the refused file: the running Caddy is a build Mooring checked, the fallback
+// may lack the DNS plugins or the version the routes need, and a file replaced behind Mooring's back is
+// for the operator to look at first. The caddy_build_refused alert says what to do.
+func pinnedRelaunchCheck(ctx context.Context, pin *edge.BinPin, running string, cfg *config.Config, validate func(ctx context.Context, bin string) error) error {
+	st := pin.Status()
+	if st.State == edge.BinRefused {
+		return &caddyBuildRefusedError{st}
+	}
+	return caddyRelaunchCheck(ctx, st.Using, running, cfg, validate)
 }
 
 // caddyRelaunchCheck is the stale-child watcher's check before it restarts the edge onto the Caddy now

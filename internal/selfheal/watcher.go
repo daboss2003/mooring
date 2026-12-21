@@ -41,9 +41,14 @@ var ErrNotFixed = errors.New("the deployed definition declares no fixed copy cou
 // were read). The watcher treats it like a deferral.
 var ErrNothingMissing = errors.New("the service already runs the copy count its deployed definition declares")
 
+// ErrLeased is returned by an Actioner that ran nothing because the app took the expected_down lease
+// after the tick read it (a deploy or restart began in between). The watcher treats it like a deferral.
+var ErrLeased = errors.New("the app holds the expected_down lease")
+
 // refused reports an Actioner error that means nothing ran.
 func refused(err error) bool {
-	return errors.Is(err, ErrNoReplacement) || errors.Is(err, ErrNotFixed) || errors.Is(err, ErrNothingMissing)
+	return errors.Is(err, ErrNoReplacement) || errors.Is(err, ErrNotFixed) || errors.Is(err, ErrNothingMissing) ||
+		errors.Is(err, ErrLeased)
 }
 
 // Target narrows a remediation to specific copies of the service.
@@ -572,6 +577,13 @@ func (w *Watcher) remediate(ctx context.Context, app monitor.App, service string
 			// facts were read; the next decision uses the fresh ones.
 			w.commit(ctx, key, d.Next, now)
 			w.cfg.Log.Warn("selfheal: copies not restored (the deployed definition declares no missing copy)", "app", app.Project, "service", service, "err", err)
+			return
+		}
+		if errors.Is(err, ErrLeased) {
+			// Intentional: no attempt consumed — nothing ran. A deploy or restart took the app's lease after
+			// this tick read it; the next tick sees the lease (EXPECTED_DOWN) or what the deploy left.
+			w.commit(ctx, key, d.Next, now)
+			w.cfg.Log.Info("selfheal: remediation not run (the app is being deployed or restarted)", "app", app.Project, "service", service, "rung", d.Rung)
 			return
 		}
 		// The attempt is consumed whether or not the action succeeded (a failed

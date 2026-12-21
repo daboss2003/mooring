@@ -1,43 +1,142 @@
-# Bring your existing `.env`
+# Importing a `.env` file
 
-Already have a `.env` for your app? You don't have to retype it. Import it once and Mooring takes over managing the live environment from there.
+Import an existing `.env` file into an app's stored values in one step, from the dashboard or the
+CLI. Mooring copies the values into its encrypted store; the file itself is not used afterwards.
 
-See also: [Secrets & config files](./config-files-and-secrets.md) · [Deploy your first app](./first-steps.md)
+See also: [Config files and secrets](./config-files-and-secrets.md) · [App guide](./app-guide.md) · [`mooring.yaml` reference](./definition-file.md)
 
 ---
 
-## The idea
+## What an import does
 
-Mooring **owns the environment your app runs with**. A `.env` you provide is an *import source* — Mooring reads it, stores the values, and writes the real environment file itself at deploy time. Your original file is never the one the app runs, so there's a single source of truth.
+- Each `KEY=value` line becomes one stored value of the app.
+- Each value is stored as a **secret** or as a **variable**. A secret's value is not shown on the
+  Environment page; a variable's is.
+- A value is stored as a secret when its key contains one of `SECRET`, `TOKEN`, `PASSWORD`,
+  `PASSWD`, `_PASS`, `PRIVATE`, `CREDENTIAL`, `APIKEY`, `API_KEY`, `_KEY`, `AUTH`, `SALT`, `SEED`,
+  `DSN`, `CONNECTION_STRING` or `ACCESS_KEY`, or when the value looks like a credential (see
+  [pasted secrets](./config-files-and-secrets.md#pasted-secrets)).
+- Keys already stored and not in the file are kept.
+- The import is applied to the values stored at that moment. A change saved meanwhile on the
+  Environment page, or by a deploy that creates `generate` secrets, is kept.
+- Each import adds a version to the app's
+  [History](./config-files-and-secrets.md#history-and-rollback), which keeps the last 20 (3 for a
+  PR preview). Roll back there to undo an import.
+- In a PR preview, the next push removes each imported secret that the pull request's
+  `mooring.yaml` neither declares nor uses, and replaces the imported variables with the base
+  app's ([previews](./config-files-and-secrets.md#previews)).
 
-When you import, Mooring sorts each value into one of two kinds:
-
-- **Secrets** (passwords, API keys, tokens) — stored **encrypted** and write-only. They're injected into the app at runtime and never shown back in plain text. Mooring leans toward treating anything secret-shaped as a secret.
-- **Plain settings** (log level, feature flags) — stored as ordinary values you can see and edit.
-
-## Importing
-
-**In the dashboard:** open your app → **Env**, and add values there directly. This is the easiest way for a few values.
-
-**From a file (CLI):** for a big existing `.env`, import it in one go over SSH:
-
-```bash
-mooring secret import --slug my-app --from ./prod.env
-```
-
-Mooring parses the file, classifies each key, and stores everything. The values are read from the file — never passed on the command line.
-
-If an import would **change a secret that's already set** (a rotation) or turn a secret into a plain value, Mooring holds those back and asks you to confirm them explicitly, so you can't overwrite a live credential by accident. Everything else applies normally.
-
-**Keys Mooring ignores.** Docker Compose's own settings — its pre-defined variables such as `COMPOSE_PROJECT_NAME`, `COMPOSE_FILE`, `COMPOSE_PROFILES`, `COMPOSE_COMPATIBILITY` and `COMPOSE_IGNORE_ORPHANS` — and `DOCKER_DEFAULT_PLATFORM` are never passed to compose; Mooring sets project, files, profiles and build platform itself. They can still be stored but have no effect, and a `.env` committed to the app's repo can't change them either. Other names that merely start with `COMPOSE_` (an app's own `COMPOSE_TOKEN`, say) are ordinary variables.
-
-## Referencing secrets in config
-
-In your app's definition or config files, refer to a secret **by name** rather than pasting its value:
+An import does not pass anything to a container by itself. A service gets a stored value only
+through its `env` in `mooring.yaml`:
 
 ```yaml
-env:
-  DATABASE_URL: { secret: DATABASE_URL }
+        env:
+          LOG_LEVEL: info
+          PRICE_LABEL: "from $5"
+          DATABASE_URL: { secret: DATABASE_URL }
 ```
 
-The actual value is set separately (dashboard or import) and supplied when the app runs. This keeps real credentials out of your YAML and out of your repo, so those files are safe to commit. A secret reference only ever resolves within the same app.
+The name must also be listed under `spec.secrets`. See
+[env values](./config-files-and-secrets.md#env-values).
+
+Stored values are passed as they are: no reference in them is filled in. A `.env` file committed
+to the repository is not imported. Mooring checks it against the
+[value limits](./config-files-and-secrets.md#value-limits) before each deploy and compose command,
+and, for an app with no stored values, against the
+[work limits](./config-files-and-secrets.md#work-limits).
+
+## File format
+
+| Rule | Detail |
+|---|---|
+| Lines | `KEY=value`. Empty lines and lines starting with `#` are skipped. A leading `export ` is dropped. |
+| Keys | `^[A-Z_][A-Z0-9_]*$`: upper-case letters, digits and `_`. Any other key refuses the whole import. |
+| Quotes | One pair of matching `"` or `'` around the value is removed. |
+| Expansion | None. `$VAR` and `${VAR}` are stored as text. |
+| Multi-line values | Not supported: each line is one value. |
+| Size | At most 256 KiB. |
+| NUL bytes | A value with a NUL byte refuses the import. |
+
+## Import from the dashboard
+
+1. Open the app, then **Environment**.
+2. Under **Import from a `.env` file**, choose the file and press **Import**.
+3. The page lists the new keys under **Variables** and **Secrets**.
+
+Keys that already exist are updated, secrets included.
+
+## Import from the CLI
+
+1. Copy the file to the server.
+2. Run:
+
+   ```console
+   $ sudo mooring secret import --slug my-app --from ./prod.env
+   imported into "my-app": 4 added, 0 changed, 0 unchanged (4 applied)
+   the live .env re-renders from the encrypted store on the next deploy; the imported file is not the live file
+   ```
+
+3. Delete the file.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--slug` | required | The app. |
+| `--from` | required | The file to import. Values are read from the file, never from the command line. |
+| `--confirm-rotations` | off | Also apply changes to secrets that already have a value. |
+| `--config` | `/etc/mooring/config.yaml` | Mooring's config file. |
+
+Without `--confirm-rotations`, a line that would change the value of an existing secret, or turn an
+existing secret into a variable, is not applied. The command lists those keys and applies the rest:
+
+```text
+import would rotate/downgrade these live secrets: [DATABASE_URL]
+re-run with --confirm-rotations to apply them (other changes are still applied below)
+```
+
+The command needs read access to `config.yaml` and the database, hence `sudo`. It writes an audit
+entry with the counts, without key names or values.
+
+## When values take effect
+
+A running container keeps the values it started with. New values are used the next time the app's
+containers are created: at the next deploy, or at a redeploy from the app page.
+
+## Keys that are ignored
+
+These stored keys are never passed to Docker Compose, which reads them as its own settings:
+
+- `COMPOSE_PROJECT_NAME`, `COMPOSE_FILE`, `COMPOSE_PROFILES`, `COMPOSE_PATH_SEPARATOR`,
+  `COMPOSE_ENV_FILES`, `COMPOSE_DISABLE_ENV_FILE`
+- `COMPOSE_COMPATIBILITY`, `COMPOSE_IGNORE_ORPHANS`, `COMPOSE_REMOVE_ORPHANS`,
+  `COMPOSE_CONVERT_WINDOWS_PATHS`, `COMPOSE_PARALLEL_LIMIT`, `COMPOSE_BAKE`
+- `COMPOSE_MENU`, `COMPOSE_EXPERIMENTAL`, `COMPOSE_ANSI`, `COMPOSE_STATUS_STDOUT`,
+  `COMPOSE_PROGRESS`, `COMPOSE_HTTP_TIMEOUT`, `COMPOSE_TLS_VERSION`
+- `DOCKER_DEFAULT_PLATFORM`
+
+They can be stored but have no effect. Other keys that start with `COMPOSE_` are ordinary values.
+
+An app with no stored values passes Compose a copy of the `.env` file in its directory, as it is.
+That file can't change Compose's settings either:
+
+- Mooring sets these in Compose's environment, which wins over the env file:
+  `COMPOSE_PROFILES`, `COMPOSE_COMPATIBILITY`, `COMPOSE_IGNORE_ORPHANS`, `COMPOSE_PARALLEL_LIMIT`,
+  `COMPOSE_REMOVE_ORPHANS`, `COMPOSE_ANSI`, `COMPOSE_MENU`, `COMPOSE_RELAY_IMAGE`,
+  `COMPOSE_EXPERIMENTAL`, `COMPOSE_EXPERIMENTAL_GIT_REMOTE`, `COMPOSE_EXPERIMENTAL_OCI_REMOTE`,
+  `COMPOSE_EXPERIMENTAL_WATCH_TAR`, `COMPOSE_CONVERT_WINDOWS_PATHS` and `DOCKER_DEFAULT_PLATFORM`.
+- `COMPOSE_PROJECT_NAME`, `COMPOSE_FILE` and `COMPOSE_PATH_SEPARATOR` are overridden by the `-p`
+  and `-f` Mooring passes. `COMPOSE_DISABLE_ENV_FILE` is read only without `--env-file`, which
+  Mooring always passes.
+- Compose (v5.6) reads the other `COMPOSE_` settings, `COMPOSE_ENV_FILES`, `COMPOSE_STATUS_STDOUT`
+  and `COMPOSE_PROGRESS` among them, before the env file, or not at all.
+- `DOCKER_` keys in the file never reach Compose's settings.
+
+## Refusals
+
+| Message | Cause |
+|---|---|
+| `env key "…" is invalid (must match ^[A-Z_][A-Z0-9_]*$)` | A key with lower-case letters or other characters. |
+| `import too large (… bytes, max 262144)` | The file is over 256 KiB. |
+| `env value for "…" contains a NUL byte` | A binary value. |
+| `the app's environment would take … in Mooring's store, more than the 16 MiB it keeps per app (env values and secrets together); …` | The import would take the app's stored values over 16 MiB ([size limit](./config-files-and-secrets.md#size-limit)). The dashboard prefixes it with `env not saved: `. Nothing is imported. |
+| `slug must match [a-z][a-z0-9-]{1,30}` | A wrong `--slug`. |
+| `env not changed: <message>` | The dashboard: the app's stored values [can't be read](./config-files-and-secrets.md#when-the-stored-values-cant-be-read). Nothing is imported. |

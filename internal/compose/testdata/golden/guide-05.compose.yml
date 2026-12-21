@@ -1,0 +1,13 @@
+name: shop-api
+services:
+    api:
+        image: ghcr.io/example/shop-api:1.4.0
+        volumes:
+            - ./.mooring/secrets/api/JWT_KEY:/run/secrets/JWT_KEY:ro
+            - ./.mooring/secrets/api/JWT_KEY_PUB:/run/secrets/JWT_KEY_PUB:ro
+        environment:
+            - DATABASE_URL=${DATABASE_URL}
+            - LOG_LEVEL=info
+            - PRICE_LABEL=from $$5
+            - SENTRY_DSN=${SENTRY_DSN:-}
+            - SESSION_KEY=${SESSION_KEY}

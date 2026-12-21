@@ -1,6 +1,7 @@
 package gitstore
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
 	"testing"
@@ -190,25 +191,49 @@ func TestWebhookRotateLookup(t *testing.T) {
 	if err := s.Save(ctx, SaveInput{Project: "shop", RepoURL: "https://github.com/o/r.git", Ref: "refs/heads/main", BuildPolicy: "never"}); err != nil {
 		t.Fatal(err)
 	}
-	token, err := s.RotateWebhook(ctx, "shop")
-	if err != nil || token == "" {
-		t.Fatalf("rotate: %v token=%q", err, token)
+	token, secret, err := s.RotateWebhook(ctx, "shop")
+	if err != nil || token == "" || secret == "" {
+		t.Fatalf("rotate: %v token=%q secretlen=%d", err, token, len(secret))
+	}
+	if secret == token {
+		t.Fatal("the signing secret must not be the URL token")
 	}
 	project, hmacSecret, ok := s.WebhookLookup(token)
 	if !ok || project != "shop" || len(hmacSecret) == 0 {
 		t.Fatalf("lookup: ok=%v project=%q secretlen=%d", ok, project, len(hmacSecret))
 	}
+	// The secret handed to the caller is the one the webhook handlers verify with.
+	if string(hmacSecret) != secret {
+		t.Error("RotateWebhook returned a secret other than the stored one")
+	}
+	// Neither value is stored in the clear: the token as a hash, the secret sealed.
+	var hash, enc []byte
+	if err := s.db.QueryRow(`SELECT webhook_token_hash, webhook_secret_enc FROM app_git WHERE project='shop'`).Scan(&hash, &enc); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(hash, []byte(token)) || bytes.Contains(enc, []byte(token)) {
+		t.Error("the URL token is stored in the clear")
+	}
+	if bytes.Contains(enc, []byte(secret)) || bytes.Contains(hash, []byte(secret)) {
+		t.Error("the signing secret is stored in the clear")
+	}
 	// An unknown token never resolves.
 	if _, _, ok := s.WebhookLookup("bogus-token"); ok {
 		t.Error("bogus token resolved")
 	}
-	// Rotation invalidates the old token.
-	token2, _ := s.RotateWebhook(ctx, "shop")
+	// Rotation invalidates the old token and replaces the secret.
+	token2, secret2, _ := s.RotateWebhook(ctx, "shop")
 	if token2 == token {
 		t.Error("rotation produced the same token")
 	}
+	if secret2 == secret || secret2 == "" {
+		t.Error("rotation did not replace the signing secret")
+	}
 	if _, _, ok := s.WebhookLookup(token); ok {
 		t.Error("old token still resolves after rotation")
+	}
+	if _, got, ok := s.WebhookLookup(token2); !ok || string(got) != secret2 {
+		t.Error("the rotated secret is not the stored one")
 	}
 	if _, _, ok := s.WebhookLookup(token2); !ok {
 		t.Error("new token does not resolve")

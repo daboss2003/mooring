@@ -118,10 +118,12 @@ func fetchStateBackup(ctx context.Context, cfg *config.Config, which string, std
 	if err != nil {
 		return "", "", fmt.Errorf("backups.s3: %w", err)
 	}
+	// A failed request is reported as s3.Explain's sentence and hint, not the provider's answer.
+	target := s3.Target{Bucket: sc.Bucket, Region: sc.Region, Endpoint: sc.Endpoint, Insecure: sc.Insecure}
 	where := "s3://" + sc.Bucket + "/" + sc.Prefix + backupsched.StateDir
 	objs, err := backupsched.StateBackups(ctx, b, sc.Prefix)
 	if err != nil {
-		return "", "", fmt.Errorf("listing %s: %w", where, err)
+		return "", "", explainS3("listing "+where, err, target)
 	}
 	if len(objs) == 0 {
 		return "", "", fmt.Errorf("no Mooring-state backups in %s", where)
@@ -153,7 +155,7 @@ func fetchStateBackup(ctx context.Context, cfg *config.Config, which string, std
 
 	rc, _, err := b.Get(ctx, pick.Key)
 	if err != nil {
-		return "", "", fmt.Errorf("downloading %s: %w", src, err)
+		return "", "", explainS3("downloading "+src, err, target)
 	}
 	defer rc.Close()
 	// The data dir rather than /tmp: it holds the database already, so it has the room, and it's

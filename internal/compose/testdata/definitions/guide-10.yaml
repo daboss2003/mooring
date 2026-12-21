@@ -1,0 +1,17 @@
+apiVersion: mooring/v1
+kind: App
+metadata:
+  slug: shop-staging
+spec:
+  compose:
+    services:
+      web:
+        image: ghcr.io/example/shop-web:1.5.0-rc1
+        ports:
+          - internal: 8080
+  edge:
+    base_domain: staging
+    routes:
+      - subdomain: shop
+        service: web
+        port: 8080

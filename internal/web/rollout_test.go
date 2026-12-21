@@ -63,7 +63,7 @@ type roCall struct {
 // roWorld is a fake host for rollout tests. Its `docker` (first on PATH) logs every call together with
 // what the last container view it handed out showed, and fails every call naming failOn. Its
 // container view (the server's snapFn) plays the logged calls: `compose … up … -- <svc>` replaces the
-// service's containers with a new one (unless the service is marked unchanged), `restart|start <id>`
+// service's containers with a new one (unless the service is marked unchanged), `restart|start -- <id>`
 // begins a new run of that copy. A container reports what its behaviour says for its run's age.
 type roWorld struct {
 	t      *testing.T
@@ -213,9 +213,9 @@ func (w *roWorld) play() {
 			n := w.gens[key]
 			w.ctrs = append(keep, &roCtr{app: app, svc: svc, id: fmt.Sprintf("%s-%d", svc, n),
 				tag: fmt.Sprintf("%s#%d", svc, n), started: now, b: w.behaviour(key), cpu: 1})
-		case len(args) == 2 && (args[0] == "restart" || args[0] == "start"):
+		case len(args) == 3 && (args[0] == "restart" || args[0] == "start") && args[1] == "--":
 			for _, x := range w.ctrs {
-				if x.id != args[1] {
+				if x.id != args[2] {
 					continue
 				}
 				if state, _, _ := x.b(now.Sub(x.started)); args[0] == "start" && state == "running" {
@@ -561,7 +561,8 @@ func TestRolloutBudgetEndsPacing(t *testing.T) {
 func TestRolloutRestartsCopiesOneAtATime(t *testing.T) {
 	s, w := newRolloutTest(t, "", nil)
 	old := time.Now().Add(-time.Hour)
-	ids := []string{"web-a", "web-b", "web-c"}
+	webA, webB, webC := lcID('a'), lcID('b'), lcID('c')
+	ids := []string{webA, webB, webC}
 	for _, id := range ids {
 		w.add("shop", "web", id, old, roHealthy)
 	}
@@ -572,13 +573,13 @@ func TestRolloutRestartsCopiesOneAtATime(t *testing.T) {
 		t.Fatalf("err=%v problems=%v", res.err, res.problems)
 	}
 	calls := w.calls()
-	if got := strings.Join(w.argvs(), ", "); got != "restart web-a, restart web-b, restart web-c" {
-		t.Fatalf("calls = %s", got)
+	if got, want := strings.Join(w.argvs(), ", "), "restart -- "+webA+", restart -- "+webB+", restart -- "+webC; got != want {
+		t.Fatalf("calls = %s\nwant %s", got, want)
 	}
-	if !strings.Contains(calls[1].shown, "web-a#1=healthy") || !strings.Contains(calls[2].shown, "web-b#1=healthy") {
+	if !strings.Contains(calls[1].shown, webA+"#1=healthy") || !strings.Contains(calls[2].shown, webB+"#1=healthy") {
 		t.Fatalf("each copy must wait for the previous one's restart to be healthy: %v", calls)
 	}
-	if !res.has("→ web copy web-a (1/3): docker restart web-a") || !res.has("  web copy web-c: healthy after") {
+	if !res.has("→ web copy "+webA[:12]+" (1/3): docker restart "+webA[:12]) || !res.has("  web copy "+webC[:12]+": healthy after") {
 		t.Fatalf("output:\n%s", res.output())
 	}
 	if strings.Join(res.started, ",") != "web" {
@@ -590,23 +591,24 @@ func TestRolloutRestartsCopiesOneAtATime(t *testing.T) {
 func TestRolloutStartsStoppedCopiesOneAtATime(t *testing.T) {
 	s, w := newRolloutTest(t, "", nil)
 	old := time.Now().Add(-time.Hour)
-	w.add("shop", "worker", "worker-a", old, roExited(0))
-	w.add("shop", "worker", "worker-b", old, roExited(137))
-	w.add("shop", "worker", "worker-c", old, roHealthy)
+	workerA, workerB, workerC := lcID('d'), lcID('e'), lcID('f')
+	w.add("shop", "worker", workerA, old, roExited(0))
+	w.add("shop", "worker", workerB, old, roExited(137))
+	w.add("shop", "worker", workerC, old, roHealthy)
 	w.on["shop/worker"] = roHealthyAfter(50 * time.Millisecond)
-	step := rolloutStep{Service: "worker", Copies: []string{"worker-a", "worker-b", "worker-c"}, CopyAction: "start", Deadline: 5 * time.Second}
+	step := rolloutStep{Service: "worker", Copies: []string{workerA, workerB, workerC}, CopyAction: "start", Deadline: 5 * time.Second}
 	res := runRolloutTest(roCtx(t), s, []rolloutStep{step}, rolloutOpts{})
 	if res.err != nil || len(res.problems) != 0 {
 		t.Fatalf("err=%v problems=%v\n%s", res.err, res.problems, res.output())
 	}
 	calls := w.calls()
-	if got := strings.Join(w.argvs(), ", "); got != "start worker-a, start worker-b, start worker-c" {
-		t.Fatalf("calls = %s", got)
+	if got, want := strings.Join(w.argvs(), ", "), "start -- "+workerA+", start -- "+workerB+", start -- "+workerC; got != want {
+		t.Fatalf("calls = %s\nwant %s", got, want)
 	}
-	if !strings.Contains(calls[1].shown, "worker-a#1=healthy") {
+	if !strings.Contains(calls[1].shown, workerA+"#1=healthy") {
 		t.Fatalf("worker-b must wait for worker-a: %v", calls)
 	}
-	if !res.has("  worker copy worker-c: already running") {
+	if !res.has("  worker copy " + workerC[:12] + ": already running") {
 		t.Fatalf("output:\n%s", res.output())
 	}
 }

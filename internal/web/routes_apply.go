@@ -403,7 +403,7 @@ func (s *Server) applyRoutes(ctx context.Context, project string, def *definitio
 				PathPrefix:      r.PathPrefix,
 				HSTS:            r.HSTS,
 				SecurityHeaders: r.SecurityHeaders,
-				RedirectHTTP:    r.RedirectHTTP,
+				PlainHTTP:       !r.RedirectsHTTP(),
 				Enabled:         true,
 				CA:              r.CA,
 				LB:              r.LB,
