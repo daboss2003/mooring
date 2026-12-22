@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"math/bits"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -697,7 +698,8 @@ func (w *Watcher) removeReplicas(ctx context.Context, snap *monitor.Snapshot, k 
 	live := runningReplicaIDs(snap, k)
 	var valid []string
 	for _, id := range ids {
-		if live[id] {
+		// A copy stopped twice before a tick (two clicks) is removed once and lowers desired by one.
+		if live[id] && !slices.Contains(valid, id) {
 			valid = append(valid, id)
 		}
 	}
