@@ -100,14 +100,23 @@ func TestAbuse_ValidatorChargesEveryDollar(t *testing.T) {
 // reported ones took 0.4 to 1.7 s.
 func TestAbuse_AcceptedDollarsAreCheapForCompose(t *testing.T) {
 	p := newComposeProbe(t)
-	const limit = 600 * time.Millisecond
+	minimal := "services:\n  web:\n    image: nginx:1.27\n"
+	// Intentional: the limit scales with this machine. A plain 1 MB .env costs compose ~0.06 s on an Apple M1
+	// and about three times that on a CI runner, where the accepted 1 MB of '$-' took 0.65 s against 0.21 s on
+	// the M1. 600 ms or ten plain files, whichever is more: the reported shapes cost 7 to 28 plain files.
+	plain := []byte("A=" + strings.Repeat("a", 1_000_000) + "\n")
+	base := p.composeCPU(minimal, plain)
+	for i := 0; i < 2; i++ {
+		base = min(base, p.composeCPU(minimal, plain))
+	}
+	limit := max(600*time.Millisecond, 10*base)
+	t.Logf("plain 1 MB .env: %s CPU; limit %s", base.Round(time.Millisecond), limit.Round(time.Millisecond))
 	report := func(name string, n int, cpu time.Duration) {
 		t.Logf("%s: largest accepted n = %d, compose config -q: %s CPU", name, n, cpu.Round(time.Millisecond))
 		if cpu > limit {
 			t.Errorf("%s: %s of compose's CPU for an accepted file", name, cpu)
 		}
 	}
-	minimal := "services:\n  web:\n    image: nginx:1.27\n"
 	dotenvs := map[string]func(n int) []byte{
 		".env: n $$":                   func(n int) []byte { return []byte("A=" + strings.Repeat("$$", n) + "\n") },
 		".env: n unset $B":             func(n int) []byte { return []byte("A=" + strings.Repeat("$B", n) + "\n") },
