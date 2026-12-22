@@ -53,7 +53,7 @@ its own form with its own **Save** button.
 | Column | Shows |
 |---|---|
 | Setting | The label, the key path and a `security` badge for a [security key](#security-keys). |
-| In force | The value in force with the defaults applied, and when a change applies. A change that waits for a restart shows `restart` and `running <value> until then`. |
+| In force | The value in force with the defaults applied, and when a change applies. A change that waits for a restart shows `restart` and `running <value> until then`. A change that applies at once but is not in force yet shows `not applied` and `running <value> until a reload (sudo systemctl reload mooring)`: one made with `sudo mooring settings` or in `config.yaml` before a reload, or a longer `session.idle_timeout` that could not be applied (the log has `session idle timeout not raised`). A save on this page that changes a key that applies now, or `edge.catch_all` or `edge.base_domains`, applies every such change too. `not applied` is not shown while the stored settings fail their integrity check, can't be read, or are refused. |
 | Set in | `config.yaml, line N`, `dashboard` or `default`. |
 | Change | The field, or why the key can't be changed here. |
 

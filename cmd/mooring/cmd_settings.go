@@ -57,6 +57,26 @@ Sections: general, edge, alerts, upkeep, start_gate, backups, audit_retention, s
 // cliSettingsTamperedAdvice is the refusal of a writer while the newest version fails its check.
 const cliSettingsTamperedAdvice = "the stored settings fail their integrity check: run `sudo mooring settings verify`, then `sudo mooring settings restore ID` (a valid version) or `sudo mooring settings reset`"
 
+// cliSettingsUnreadableFix is what to do about a newest version this release can't read (another
+// release stored it; it verifies): restore and reset are the ways out.
+const cliSettingsUnreadableFix = "go back to a version this version of Mooring can read (sudo mooring settings history, then sudo mooring settings restore ID), store an empty one (sudo mooring settings reset), or run the version of Mooring that stored it"
+
+// cliSettingsUnreadableRefusal is the refusal of set, unset, import and adopt over such a version:
+// its id, then cliSettingsUnreadableFix.
+const cliSettingsUnreadableRefusal = "version %d can't be read by this version of Mooring (another version stored it); nothing was saved. To fix it: %s"
+
+// cliSettingsUnreadableRead is the same refusal of a reader that needs the version's keys (export,
+// adopt without --yes).
+const cliSettingsUnreadableRead = "version %d can't be read by this version of Mooring (another version stored it). To fix it: %s"
+
+// cliSettingsOverriddenFix leads the unset advice of a refusal that has problems in force too: the
+// values config.yaml overrides are only part of the fix.
+const cliSettingsOverriddenFix = "For the values config.yaml overrides: "
+
+// cliSettingsStillRefused follows a stored change (a removal) that leaves a dashboard value
+// config.yaml overrides that breaks a rule; "To fix it:" and its unset follow.
+const cliSettingsStillRefused = "still refused: a dashboard value config.yaml overrides breaks a rule; mooring starts (it logs an error), but reloads and changes other than removals are refused"
+
 // cliSettingsActor is the actor of a version the CLI stores (the audit row names the sudo caller).
 const cliSettingsActor = "root"
 
@@ -418,6 +438,12 @@ func (v *cliSettingsView) finish(w cliSettingsOut) error {
 			fmt.Fprintf(w.out, "\nthe config these settings make is refused: mooring starts with it (it logs an error), but will not reload with it\n%s\nTo fix it: %s\n", refusal, settingsUnsetFix(over.keys))
 		} else {
 			fmt.Fprintf(w.out, "\nthe config these settings make is refused: mooring will not start or reload with it\n%s\n", refusal)
+			switch {
+			case errors.Is(v.refusal, config.ErrDocument):
+				fmt.Fprintf(w.out, "To fix it: %s\n", cliSettingsUnreadableFix)
+			case len(over.keys) > 0:
+				fmt.Fprintf(w.out, "%s%s\n", cliSettingsOverriddenFix, settingsUnsetFix(over.keys))
+			}
 		}
 		return &exitError{code: 1, err: v.refusal, printed: true}
 	}
@@ -503,12 +529,28 @@ func cliSettingsExport(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut
 		fmt.Fprintln(w.err, "no dashboard settings are stored")
 		return nil
 	}
+	if err := v.unreadable(); err != nil {
+		return err
+	}
 	b, err := config.DocumentExport(v.st.Version.Doc, v.raw)
 	if err != nil {
 		return err
 	}
 	_, err = w.out.Write(b)
 	return err
+}
+
+// unreadable is the refusal of a reader that needs the newest stored version's keys (export, adopt
+// without --yes) when this release can't read that version (another release stored it; it verifies);
+// nil otherwise.
+func (v *cliSettingsView) unreadable() error {
+	if v.st.Version == nil || v.st.Tampered || v.st.KeyMismatch {
+		return nil
+	}
+	if _, err := config.ParseDocument(v.st.Version.Doc); err != nil {
+		return fmt.Errorf(cliSettingsUnreadableRead, v.st.Version.ID, cliSettingsUnreadableFix)
+	}
+	return nil
 }
 
 // cliSettingsReadOnly runs fn on a read-only connection to dbPath that never creates, migrates or
@@ -719,8 +761,15 @@ func cliSettingsVerify(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut
 			fmt.Fprintf(w.out, "To fix it: %s\n", settingsUnsetFix(over.keys))
 		} else {
 			fail("\n%s: mooring will not start or reload with it\n%s", what, refusal)
-			if v.st.doc() != nil {
+			switch {
+			case errors.Is(v.refusal, config.ErrDocument):
+				// set and unset are refused over a version this release can't read.
+				fmt.Fprintf(w.out, "To fix it: %s\n", cliSettingsUnreadableFix)
+			case v.st.doc() != nil:
 				fmt.Fprintln(w.out, "change a dashboard value with sudo mooring settings set|unset KEY, or restore a version")
+				if len(over.keys) > 0 {
+					fmt.Fprintf(w.out, "%s%s\n", cliSettingsOverriddenFix, settingsUnsetFix(over.keys))
+				}
 			}
 		}
 	} else if v.st.doc() != nil {
@@ -1206,6 +1255,13 @@ func cliSettingsWrite(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut,
 				curDoc = latest.Doc
 			}
 		}
+		// A newest version another release stored, which this one can't read: a change made to it
+		// can't be built or compared, so only restore and reset (allowTampered) go on.
+		if latest != nil && !tampered && !wr.allowTampered {
+			if _, perr := config.ParseDocument(curDoc); perr != nil {
+				return fmt.Errorf(cliSettingsUnreadableRefusal, latest.ID, cliSettingsUnreadableFix)
+			}
+		}
 		// base is what the change is compared with: the document in force or, while the newest version
 		// fails its check, the newest version that verifies (an empty document when none does).
 		base, baseID := curDoc, int64(0)
@@ -1217,8 +1273,7 @@ func cliSettingsWrite(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut,
 		}
 		// unread: the id of the version to compare with when this release can't read it (a newer release
 		// stored it). Intentional (owner decision): restore and reset then compare with no settings and
-		// say so, so they can still replace it. The other writers keep refusing (their build or the
-		// comparison fails).
+		// say so, so they can still replace it. The other writers were refused above.
 		var unread int64
 		if _, perr := config.ParseDocument(base); perr != nil && wr.allowTampered {
 			unread = baseID
@@ -1269,6 +1324,9 @@ func cliSettingsWrite(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut,
 				}
 			} else {
 				fmt.Fprintf(w.err, "\nnothing was saved: mooring would not start or reload with these settings\n")
+				if keys := cliSettingsStoredKeys(curDoc, ch.doc, over.keys); len(keys) > 0 {
+					fmt.Fprintf(w.err, "%s%s\n", cliSettingsOverriddenFix, settingsUnsetFix(keys))
+				}
 			}
 			if tampered && s.fileRefused {
 				fmt.Fprintf(w.err, "%s, and config.yaml alone is refused: %s\n", settingsTamperedText, tamperedRecoverFix(s.missing))
@@ -1323,6 +1381,11 @@ func cliSettingsWrite(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut,
 			fmt.Fprintf(w.out, "version %d can't be read by this version of Mooring, so changes are listed against no settings\n", unread)
 		}
 		cliSettingsReport(w.out, s, v, changed, against, note, !wr.afterSaysOverridden, warnings)
+		// A removal is stored while another value config.yaml overrides still breaks a rule (removals
+		// are always allowed): name what is left to remove.
+		if _, _, over, aerr := config.EffectiveAtStart(raw, ch.doc, a.config); aerr == nil && len(over) > 0 {
+			fmt.Fprintf(w.out, "%s\nTo fix it: %s\n", cliSettingsStillRefused, settingsUnsetFix(overriddenKeys(over)))
+		}
 		if wr.after != nil {
 			wr.after(w.out, s, true)
 		}
@@ -1968,6 +2031,9 @@ func cliSettingsAdopt(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut)
 			fmt.Fprintln(w.out, "config.yaml sets no key the dashboard settings can hold; nothing to adopt")
 			plan.print(w.out, a.config, v.raw, v.file, nil)
 			return nil
+		}
+		if err := v.unreadable(); err != nil {
+			return err
 		}
 		newDoc, err := plan.merge(v.st.doc())
 		if err != nil {

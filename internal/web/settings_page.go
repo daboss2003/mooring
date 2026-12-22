@@ -202,6 +202,7 @@ type settingsRowView struct {
 	Label      string
 	Value      string // in force once nothing waits for a restart
 	Running    string // what the service runs until the next restart ("" when nothing waits)
+	NotApplied string // a live key: what the service runs until a reload ("" when Value is in force)
 	Source     string // "file", "dashboard" or "default"
 	Line       int
 	Overridden bool
@@ -246,6 +247,22 @@ func (s *Server) settingsPendingRestart(st *settingsState, k config.MovableKey) 
 		return s.settingsRevokePending(st.eff, k.Path)
 	}
 	now, next := settingsShown(s.cfg, k.Path), settingsShown(st.eff, k.Path)
+	return now, now != next
+}
+
+// settingsNotApplied reports what the service runs for a SettingLive key k when that differs from the
+// effective value: a raised session.idle_timeout that could not be applied (SetLive keeps the old
+// one), or a change made with the root CLI or in config.yaml, which applies at the next reload. Both
+// sides go through settingsShown, the accessors the service reads, so one value written two ways
+// ("30m", "0h30m0s"; unset and its default) compares equal.
+func (s *Server) settingsNotApplied(st *settingsState, k config.MovableKey) (running string, pending bool) {
+	// Intentional: nothing while the stored settings fail their check or can't be read. st.eff is
+	// then config.yaml and the defaults alone, which the page's banner already says, and a live key
+	// stored before would show as "not applied" though it is what the service runs.
+	if st.eff == nil || st.tampered || st.readErr || k.Apply != config.SettingLive {
+		return "", false
+	}
+	now, next := settingsShown(s.Live(), k.Path), settingsShown(st.eff, k.Path)
 	return now, now != next
 }
 
@@ -405,6 +422,9 @@ func (s *Server) settingsRow(st *settingsState, k config.MovableKey, base *confi
 	if running, pending := s.settingsPendingRestart(st, k); pending {
 		row.Running = running
 	}
+	if running, pending := s.settingsNotApplied(st, k); pending {
+		row.NotApplied = running
+	}
 	src := st.src[k.Path]
 	switch src.Kind {
 	case config.SourceFile:
@@ -458,7 +478,7 @@ func (s *Server) settingsRow(st *settingsState, k config.MovableKey, base *confi
 	}
 	if settingsIsMasked(k.Path) {
 		// Never the full value: not as text, not in the field (the page's HTML is the browser's).
-		row.Value, row.Running = settingsMaskURL(row.Value), settingsMaskURL(row.Running)
+		row.Value, row.Running, row.NotApplied = settingsMaskURL(row.Value), settingsMaskURL(row.Running), settingsMaskURL(row.NotApplied)
 		row.Masked, row.Input = row.Input != "", ""
 		row.Help = "Shown as scheme and host only."
 		if row.Masked {

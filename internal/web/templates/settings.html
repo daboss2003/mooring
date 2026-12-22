@@ -36,6 +36,7 @@
               <div class="mono small muted">{{.Path}}</div></td>
             <td class="wrap-cell"><span class="mono">{{.Value}}</span>
               {{if .Running}}<div class="small"><span class="pill pill-warn">restart</span> <span class="muted">running {{.Running}} until then</span></div>{{end}}
+              {{if .NotApplied}}<div class="small"><span class="pill pill-warn">not applied</span> <span class="muted">running {{.NotApplied}} until a reload (sudo systemctl reload mooring)</span></div>{{end}}
               <div class="small muted">{{if eq .Apply "now"}}Applies now{{else if eq .Apply "revoke"}}Turning it off applies now, turning it on at the next restart{{else}}Applies at the next restart{{end}}</div></td>
             <td>{{if eq .Source "file"}}<span class="chip">config.yaml{{if .Line}}, line {{.Line}}{{end}}</span>{{if .Overridden}}<div class="small muted">overrides the dashboard value</div>{{end}}
               {{else if eq .Source "dashboard"}}<span class="chip">dashboard</span>

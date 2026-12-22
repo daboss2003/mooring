@@ -728,9 +728,9 @@ read-only and never write it. They work before the service has created the datab
 |---|---|
 | `list` | `config.yaml: <path>`, a line saying which stored version applies, then one table per section: `KEY`, `VALUE` (the value in force, defaults included), `FROM` (`config.yaml line N`, `dashboard` or `default`; `(overrides the dashboard value)` when both set it), `APPLIES` (`after a reload`, `at restart`, or `off: after a reload; on: at restart`) and `TIER` (`owner` or `security`). |
 | `get KEY` | The key's value in force, and `from:`, `applies:` and `tier:` lines. `alerting.dead_mans_url` is shown in full. |
-| `export` | The values stored in the newest version, without defaults, as YAML in the shape of `config.yaml`. A key `config.yaml` also sets is commented out under `# overridden by config.yaml`. A `dns01` value is the name of a credential. `alerting.dead_mans_url` is shown in full. Without stored settings: `no dashboard settings are stored` on stderr, exit `0`. |
+| `export` | The values stored in the newest version, without defaults, as YAML in the shape of `config.yaml`. A key `config.yaml` also sets is commented out under `# overridden by config.yaml`. A `dns01` value is the name of a credential. `alerting.dead_mans_url` is shown in full. Without stored settings: `no dashboard settings are stored` on stderr, exit `0`. When the newest version can't be read by this version of Mooring: `version N can't be read by this version of Mooring (another version stored it). To fix it: go back to a version this version of Mooring can read (sudo mooring settings history, then sudo mooring settings restore ID), store an empty one (sudo mooring settings reset), or run the version of Mooring that stored it`, exit `1`; `adopt` without `--yes` prints the same. |
 | `history` | One row per version, newest first: `ID`, `TIME`, `ACTOR`, `SOURCE` (`dashboard`, `cli`, `restore` or `reset`), `CHECK` (`ok` or `FAILS`), `CHANGED` (the keys that differ from the version before; `-` for none) and `NOTE`. |
-| `verify` | Each kept version with `ok` or `FAILS its integrity check`, then `the newest version (N) is ok`, then whether the config the settings make with `config.yaml` is accepted. When only dashboard values `config.yaml` overrides break a rule: `the config these settings make with config.yaml is refused: mooring starts with it (it logs an error), but will not reload with it`, the problems, and `To fix it: remove the dashboard value: sudo mooring settings unset <key>`. `list` and `get` print the same, with `the config these settings make is refused: mooring starts with it (it logs an error), but will not reload with it`. |
+| `verify` | Each kept version with `ok` or `FAILS its integrity check`, then `the newest version (N) is ok`, then whether the config the settings make with `config.yaml` is accepted. When only dashboard values `config.yaml` overrides break a rule: `the config these settings make with config.yaml is refused: mooring starts with it (it logs an error), but will not reload with it`, the problems, and `To fix it: remove the dashboard value: sudo mooring settings unset <key>`. `list` and `get` print the same, with `the config these settings make is refused: mooring starts with it (it logs an error), but will not reload with it`. When other problems come with such values, the refusal ends `For the values config.yaml overrides: remove the dashboard value: sudo mooring settings unset <key>`. When the newest version can't be read by this version of Mooring, it ends `To fix it: go back to a version this version of Mooring can read (sudo mooring settings history, then sudo mooring settings restore ID), store an empty one (sudo mooring settings reset), or run the version of Mooring that stored it`. |
 
 `verify` exits `1` when the newest version fails its check, the configured `encryption_key` does not
 open the database's key check, the config is refused, or the settings can't be read.
@@ -788,7 +788,9 @@ Before it stores anything, a writer:
    `` the stored settings fail their integrity check: run `sudo mooring settings verify`, then `sudo mooring settings restore ID` (a valid version) or `sudo mooring settings reset` ``.
    When `config.yaml` alone is refused too:
    `the stored settings fail their integrity check, and config.yaml alone is refused: sudo mooring settings verify, then sudo mooring settings restore ID (a version that verifies), or set the missing keys in config.yaml (<keys>)`.
-   `reset` is then refused at step 6.
+   `reset` is then refused at step 6. While the newest version can't be read by this version of
+   Mooring (another version stored it), `set`, `unset`, `import` and `adopt --yes` refuse:
+   `version N can't be read by this version of Mooring (another version stored it); nothing was saved. To fix it: go back to a version this version of Mooring can read (sudo mooring settings history, then sudo mooring settings restore ID), store an empty one (sudo mooring settings reset), or run the version of Mooring that stored it`.
 5. Refuses a change of `edge.trusted_proxies` while `config.yaml` sets `edge.client_ip_header` and
    not `edge.trusted_proxies` (`set`, `import`, `restore`). While the newest version fails its
    integrity check, the change is judged against the newest version that verifies. Not checked
@@ -801,6 +803,9 @@ Before it stores anything, a writer:
    `nothing was saved: mooring would start with these settings (it logs an error), but would not reload with them`
    and, for such values the stored settings hold,
    `To fix it: remove the dashboard value: sudo mooring settings unset <key>` (several joined with `; `).
+   When other problems come with them, the first line is followed by
+   `For the values config.yaml overrides: remove the dashboard value: sudo mooring settings unset <key>`
+   for such values the stored settings hold.
    A change that only removes dashboard values (`unset`) is stored when Mooring would start with the
    result and the only problems left are those of dashboard values `config.yaml` overrides, so
    several such values can be removed one after another.
@@ -820,6 +825,7 @@ once more. A second change gives
 | `applies at the next restart: <keys>` | Run `sudo systemctl restart mooring`. A catch-all key shows `(turned off: a reload applies it)`. |
 | `The newest stored settings verify again. A running Mooring applies them at a reload (sudo systemctl reload mooring: the keys a reload applies) or a restart (sudo systemctl restart mooring: all of them); the settings_tampered alert closes then.` | `restore` or `reset` after a failed check. The alert stays open until then. |
 | `warning: <text>` | A warning the new settings bring that the config did not have before. |
+| `still refused: a dashboard value config.yaml overrides breaks a rule; mooring starts (it logs an error), but reloads and changes other than removals are refused`, then `To fix it: remove the dashboard value: sudo mooring settings unset <key>` (several joined with `; `) | The new settings still hold such a value, for example after `unset` of the first of two. |
 
 A command that changes nothing prints why (`<key> already has this value; nothing changed`, or for
 several pairs `these settings already have these values; nothing changed`) and exits `0`.
