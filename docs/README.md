@@ -57,6 +57,7 @@ know: [Glossary](./glossary.md).
 |---|---|
 | [`config.yaml` reference](./host-file.md) | Every key of the server's configuration file |
 | [Checking and editing `config.yaml`](./config-editing.md) | `config init`, `config check`, `config edit`, reading errors, reload or restart |
+| [Dashboard settings](./settings.md) | The Settings page: the keys it can change, when a change applies, history, `mooring settings` |
 | [Command-line reference](./cli.md) | Every `mooring` command and flag |
 | [The HTTP API](./api.md) | The token-authenticated `/api/v1` |
 | [Architecture](./architecture.md) | Processes, paths, the deploy pipeline, background loops |

@@ -54,22 +54,18 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 
 	// Re-authenticate, behind the SAME lockout as login (a failed delete attempt counts
 	// toward it, so this endpoint can't be used to brute-force the password).
-	if s.locked(r.Context(), peer, actor) {
-		_ = s.audit.Log(r.Context(), audit.Event{Actor: actor, IP: peer, Action: "app_delete", Target: slug, Outcome: audit.Deny, Level: audit.Security, Detail: "locked out"})
+	switch s.reauth(r, "app_delete", slug, false) {
+	case reauthOK:
+	case reauthLocked:
 		http.Error(w, "too many attempts — try again later", http.StatusTooManyRequests)
 		return
-	}
-	// Password first; TOTP only checked when the password matched (&&-short-circuit) so a
-	// wrong password can't burn the single-use TOTP watermark.
-	reauthOK := s.verifyOperatorPassword(r.Context(), actor, r.PostFormValue("password")) &&
-		s.verifyTOTPOnce(r.Context(), actor, r.PostFormValue("totp"))
-	if !reauthOK {
-		s.recordFailure(r.Context(), peer, actor)
-		_ = s.audit.Log(r.Context(), audit.Event{Actor: actor, IP: peer, Action: "app_delete", Target: slug, Outcome: audit.Deny, Level: audit.Security, Detail: "re-auth failed"})
+	case reauthReused:
+		http.Error(w, reauthCodeUsed+" App not deleted.", http.StatusUnprocessableEntity)
+		return
+	default:
 		http.Error(w, "password or 2FA code incorrect — app not deleted", http.StatusForbidden)
 		return
 	}
-	s.clearFailures(r.Context(), peer, actor)
 
 	gateErr, errs := s.teardownApp(r.Context(), slug)
 	if gateErr != nil {

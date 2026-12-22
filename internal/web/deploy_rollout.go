@@ -109,7 +109,7 @@ func (s *Server) runDeployRollout(ctx context.Context, d deployRollout, onLine f
 		}
 	}
 
-	steps := deployRolloutSteps(d.def, services, unchanged, changed, d.base, s.cfg.Server.StartGateSettings())
+	steps := deployRolloutSteps(d.def, services, unchanged, changed, d.base, s.startGateSettings())
 	var res deployRolloutResult
 	var recreate []string
 	for _, st := range steps {

@@ -86,10 +86,24 @@ type securityLogs struct {
 	closeOnce   sync.Once
 }
 
-// openSecurityLogs builds and starts security-log collection when cfg turns it on (nil when off).
+// The constructors of the on-host store and the archive (tests replace them to see the options).
+var (
+	openSecurityLogStore  = siemstore.Open
+	newSecurityLogArchive = archive.New
+)
+
+// openSecurityLogs is openSecurityLogsKeeping with the retentions applied.
+func openSecurityLogs(ctx context.Context, cfg *config.Config, alerts *alertstore.Store, db *store.DB, log *slog.Logger, more ...func(*detect.Options)) *securityLogs {
+	return openSecurityLogsKeeping(ctx, cfg, alerts, db, log, false, more...)
+}
+
+// openSecurityLogsKeeping builds and starts security-log collection when cfg turns it on (nil when
+// off). keepAged: no segment and no archived object is removed for its age (security_logs.hot_retention,
+// security_logs.archive.retention), as while the stored dashboard settings fail their check; the disk
+// cap still applies.
 // Intentional: a failure to start never refuses boot (an upgrade must not take the edge down): it is
 // logged, alerted and shown on the Security page, and Mooring runs without security logs.
-func openSecurityLogs(ctx context.Context, cfg *config.Config, alerts *alertstore.Store, db *store.DB, log *slog.Logger, more ...func(*detect.Options)) *securityLogs {
+func openSecurityLogsKeeping(ctx context.Context, cfg *config.Config, alerts *alertstore.Store, db *store.DB, log *slog.Logger, keepAged bool, more ...func(*detect.Options)) *securityLogs {
 	if !cfg.SecurityLogs.On() {
 		// Turned off instead of fixed: nothing that was failing runs any more.
 		resolveInfra(alerts, kindSecLogsNotRunning, "security-logs:not-running", "Security logs are turned off.")
@@ -98,7 +112,7 @@ func openSecurityLogs(ctx context.Context, cfg *config.Config, alerts *alertstor
 		endArchiveAlerts(infraAlertsOf(alerts), "Security logs, and with them the S3 archive, are turned off.", log)
 		return nil
 	}
-	s, err := startSecurityLogs(ctx, cfg, alerts, db, log, more...)
+	s, err := startSecurityLogs(ctx, cfg, alerts, db, log, keepAged, more...)
 	if err != nil {
 		log.Error("security logs: not started; Mooring runs without them", "err", err)
 		if alerts != nil {
@@ -122,7 +136,7 @@ func openSecurityLogs(ctx context.Context, cfg *config.Config, alerts *alertstor
 	return s
 }
 
-func startSecurityLogs(ctx context.Context, cfg *config.Config, alerts *alertstore.Store, db *store.DB, log *slog.Logger, more ...func(*detect.Options)) (*securityLogs, error) {
+func startSecurityLogs(ctx context.Context, cfg *config.Config, alerts *alertstore.Store, db *store.DB, log *slog.Logger, keepAged bool, more ...func(*detect.Options)) (*securityLogs, error) {
 	master, err := config.DecodeKey(cfg.EncryptionKey)
 	if err != nil {
 		return nil, err
@@ -138,9 +152,10 @@ func startSecurityLogs(ctx context.Context, cfg *config.Config, alerts *alertsto
 	}
 	box := securityLogBox()
 	dir := filepath.Join(cfg.DataDir, "security-logs")
-	st, err := siemstore.Open(siemstore.Options{
+	st, err := openSecurityLogStore(siemstore.Options{
 		Dir: dir, Box: box,
 		HotRetention:      cfg.SecurityLogs.HotRetentionOrDefault(),
+		KeepAged:          keepAged,
 		MaxDiskBytes:      cfg.SecurityLogs.HotMaxDiskBytes(),
 		ArchiveConfigured: cfg.SecurityLogs.Archive.S3 != nil,
 		// The data dir shares its filesystem with mooring.db: at the disk-pressure threshold the store
@@ -284,8 +299,8 @@ func startSecurityLogs(ctx context.Context, cfg *config.Config, alerts *alertsto
 			s.archS3 = newArchiveS3Health(cl, sc.Prefix, infraAlertsOf(alerts), log)
 			s.archS3.start(wctx, &s.workers)
 			s.archSink = sink
-			s.arch = archive.New(archive.Options{Store: st, Up: cl, Key: master, Prefix: sc.Prefix, Box: box,
-				Retention: cfg.SecurityLogs.Archive.RetentionOrDefault(), Alerts: al, Log: log,
+			s.arch = newSecurityLogArchive(archive.Options{Store: st, Up: cl, Key: master, Prefix: sc.Prefix, Box: box,
+				Retention: cfg.SecurityLogs.Archive.RetentionOrDefault(), KeepAll: keepAged, Alerts: al, Log: log,
 				// The Security page and the archive's own events carry the explained sentence; the log
 				// keeps the technical error.
 				Explain: s3ExplainFor(cl.Target()), Result: s.archiveResult, Local: func(error) { sink.retry() },

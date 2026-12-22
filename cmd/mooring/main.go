@@ -32,6 +32,21 @@ Host config file (/etc/mooring/config.yaml):
   config schema    Print the JSON Schema of config.yaml, mooring.yaml or the Host
                    file (config schema [config|mooring|host]).
 
+Dashboard settings (root; config.yaml wins for every key it sets):
+  settings list    Every dashboard setting: the value in force, where it comes
+                   from, when it applies (--section S); settings get KEY shows one.
+  settings set     Store settings (settings set KEY VALUE [KEY VALUE…], VALUE in
+                   YAML; several pairs are one version, checked together);
+                   settings unset KEY removes one.
+  settings export  Print the stored settings as YAML; settings import FILE
+                   replaces them with FILE's.
+  settings history The stored versions; settings restore ID stores one again.
+  settings verify  Check every stored version and the config they make; exit 1
+                   when the newest fails its check or the config is refused.
+  settings reset   Store an empty version: config.yaml and the defaults only.
+  settings adopt   Copy the settings config.yaml sets into the dashboard
+                   settings and print the lines to delete (--yes stores them).
+
 Definition file (mooring.yaml — same validation as the dashboard):
   validate         Parse + validate a mooring.yaml through the §5.6/§6.2 chokepoints
                    (read-only, no DB — safe in CI).
@@ -91,6 +106,8 @@ func main() {
 		err = cmdInit(args)
 	case "secret":
 		err = cmdSecret(args)
+	case "settings":
+		err = cmdSettings(args)
 	case "token":
 		err = cmdToken(args)
 	case "restore":

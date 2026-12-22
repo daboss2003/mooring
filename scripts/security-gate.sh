@@ -70,6 +70,8 @@ fuzz internal/edge        FuzzCaddySums
 fuzz internal/edge        FuzzCaddySumsSigned
 fuzz internal/edge        FuzzRenderRedirect
 fuzz internal/yamldiag    FuzzExplain
+fuzz internal/settingsstore FuzzVerify
+fuzz internal/config      FuzzEffective
 
 hr "Phase-1 external static tools (run if installed)"
 if have govulncheck; then run "govulncheck (zero reachable)" govulncheck ./...; else skip govulncheck; fi

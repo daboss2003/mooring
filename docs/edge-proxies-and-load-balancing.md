@@ -62,6 +62,12 @@ receive the client's address.
 
 Both keys are valid only with `edge.mode: managed` and are read when Mooring starts.
 
+Behind Cloudflare only, the **Behind Cloudflare** box on the dashboard's Settings page sets
+`edge.trusted_proxies: [cloudflare]` without editing `config.yaml`. It applies at the next restart.
+It is offered when `config.yaml` sets neither `edge.trusted_proxies` nor `edge.client_ip_header`;
+any other list and the header are set in `config.yaml`
+([Behind Cloudflare](./settings.md#behind-cloudflare)).
+
 These header names are refused for `client_ip_header`: `Host`, `Forwarded`, `Cookie`,
 `Authorization`, `Proxy-Authorization`, `Connection`, `Content-Length`, `Transfer-Encoding`,
 `Upgrade`.

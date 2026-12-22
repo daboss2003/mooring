@@ -417,6 +417,7 @@ The lines that tell you whether the server is ready:
 | Line | What it reports |
 |---|---|
 | `config` | Only when `config.yaml` is missing (`!`) or refused (`✗`, with the lines to fix). |
+| `settings` | What the [dashboard settings](./settings.md) add to `config.yaml`. `✗` when the newest stored version fails its integrity check or is refused, or when `encryption_key` does not open the database. The service does not start with a refused version or with that key. See [The settings line](./cli.md#the-settings-line). |
 | `service` | Whether `mooring.service` runs. `✗` when it restarts in a loop or stopped on a refused config. |
 | `hostnames` | The hostnames `config.yaml` makes the edge request certificates for. |
 | `dns record` | Whether the dashboard hostname resolves to this server. `!` when it does not resolve, points elsewhere, or is proxied by a CDN. |

@@ -46,7 +46,7 @@ func (s *Server) renderInc(w http.ResponseWriter, r *http.Request, status int, n
 	p.CSRFToken = CSRFToken(r.Context())
 	p.Username = sessionUser(r)
 	p.EdgeMode = string(s.cfg.Edge.Mode)
-	p.IdleTimeoutMs = s.cfg.Session.IdleTimeout.D().Milliseconds()
+	p.IdleTimeoutMs = s.Live().Session.IdleTimeout.D().Milliseconds()
 	p.UpdateBanner = s.updateBanner()
 	p.CanAdmin = s.canAdmin(p.Username)
 	s.writeInc(w, status, name, p)

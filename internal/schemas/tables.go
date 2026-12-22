@@ -109,8 +109,9 @@ func configOptions() jsonschema.Options {
 			"cookie.prefix":               {"__Host-", "__Secure-", ""},                                                       // switch c.Cookie.Prefix
 			"caddy_editor.mode":           {string(config.EditorStrict), string(config.EditorReview), ""},
 			"compose_validation.mode":     {string(config.EditorStrict), string(config.EditorReview), ""},
-			"server.build_concurrency":    {"auto", "serial", "parallel", ""},  // validateServer
-			"security_logs.response.mode": {"off", "recommend", "enforce", ""}, // validateSecurityLogs
+			"server.build_concurrency":    {"auto", "serial", "parallel", ""},                                                                     // validateServer
+			"security_logs.response.mode": {"off", "recommend", "enforce", ""},                                                                    // validateSecurityLogs
+			"settings_lock":               {config.SettingsLockNoneName, string(config.SettingsLockSecurity), string(config.SettingsLockAll), ""}, // Problems
 		},
 	}
 }

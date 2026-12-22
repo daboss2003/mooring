@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/daboss2003/mooring/internal/crypto"
 	"github.com/daboss2003/mooring/internal/yamldiag"
@@ -93,6 +95,11 @@ type Config struct {
 
 	DataDir string `yaml:"data_dir"`
 
+	// SettingsLock freezes dashboard edits of the settings (v0.37.0): none (default), security (the
+	// security-tier keys) or all. Stored dashboard values still apply; the root CLI still writes.
+	// File-only.
+	SettingsLock SettingsLock `yaml:"settings_lock"`
+
 	// ProtectedProjects are Compose projects Mooring must never start/stop/
 	// redeploy (the socket-proxy, and later the edge) — plan §3 protected set.
 	ProtectedProjects []string `yaml:"protected_projects"`
@@ -100,6 +107,9 @@ type Config struct {
 	// derived, not from YAML
 	parsedAllowlist []netip.Prefix
 	parsedProxies   []netip.Prefix
+	// fileKept are the newRules paths whose config.yaml value breaks the rule and is used as it is
+	// (a load warning says so); Problems doesn't refuse them.
+	fileKept map[string]bool
 }
 
 // ServerConfig configures the read-only "Server" tab (host inspection + cleanup).
@@ -275,10 +285,12 @@ func (s ServerConfig) StartGateSettings() StartGateSettings {
 	return out
 }
 
-// validate reports out-of-range server.start_gate values (unset = default).
-func (g StartGateConfig) validate(add addFn) {
+// validate reports out-of-range server.start_gate values (unset = default). pairDecided is false
+// in the file phase while config.yaml leaves settle_grace or max_settle to the dashboard settings:
+// the two are then compared in the effective config.
+func (g StartGateConfig) validate(add addFn, pairDecided bool) {
 	const at = "server.start_gate."
-	if s := (ServerConfig{StartGate: g}).StartGateSettings(); s.SettleGrace > s.MaxSettle {
+	if s := (ServerConfig{StartGate: g}).StartGateSettings(); s.SettleGrace > s.MaxSettle && pairDecided {
 		add(at+"settle_grace", "server.start_gate.settle_grace: must not exceed max_settle")
 	}
 	if g.CPUBusyPct != 0 && (g.CPUBusyPct < 10 || g.CPUBusyPct > 100) {
@@ -525,7 +537,7 @@ var serverRootNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,30}$`)
 // paths is enforced at use time in internal/web (fail-closed), so this only
 // rejects obviously-malformed config: bad root names, duplicates, and
 // non-absolute paths.
-func (c *Config) validateServer(add addFn) {
+func (c *Config) validateServer(add addFn, decided func(path string) bool) {
 	seen := map[string]bool{}
 	for i, r := range c.Server.FileRoots {
 		at := fmt.Sprintf("server.file_roots[%d]", i)
@@ -549,7 +561,7 @@ func (c *Config) validateServer(add addFn) {
 		add("server.build_concurrency", "server.build_concurrency: must be auto, serial or parallel")
 	}
 	c.Server.validateServiceLogLimits(add)
-	c.Server.StartGate.validate(add)
+	c.Server.StartGate.validate(add, decided("server.start_gate.settle_grace") && decided("server.start_gate.max_settle"))
 }
 
 // IsProtectedProject reports whether a compose project is in the protected set.
@@ -642,6 +654,10 @@ type EdgeConfig struct {
 	// caddy binary with your DNS provider's module compiled in (vanilla Caddy has none —
 	// build one with xcaddy). Optional; leave unset to keep per-subdomain HTTP-01.
 	DNS01 *EdgeDNS01 `yaml:"dns01,omitempty"`
+	// DNS01Credentials are named DNS provider credentials (v0.37.0). A dns01 block refers to one by
+	// name (`credential:`) instead of carrying provider + api_token itself; dashboard settings can
+	// only refer by name. File-only: the tokens never leave config.yaml.
+	DNS01Credentials []EdgeDNS01Credential `yaml:"dns01_credentials,omitempty"`
 	// CatchAll is the OPERATOR CONSENT for a catch-all route on the DEFAULT namespace: an app may
 	// declare `subdomain: "*"` on this base_domain only when this is true (and dns01 is set). Off by
 	// default — one app claiming "everything else" in a shared namespace needs the root of trust to
@@ -669,6 +685,13 @@ type EdgeConfig struct {
 	// X-Forwarded-For (edgeDefaultClientIPHeader).
 	ClientIPHeader string `yaml:"client_ip_header"`
 }
+
+// defaultApplyProbeWindow is edge.apply_probe_window when unset or 0s (defaultApplyProbeWindowText
+// as a warning writes it).
+const (
+	defaultApplyProbeWindow     = 20 * time.Second
+	defaultApplyProbeWindowText = "20s"
+)
 
 // edgeTrustedProxyPresets maps the preset names edge.trusted_proxies accepts to the client IP
 // header each defaults to. The ranges live in internal/edge (cdnranges.go), which re-validates
@@ -759,10 +782,98 @@ type EdgeCA struct {
 type EdgeDNS01 struct {
 	Provider string `yaml:"provider"`
 	APIToken string `yaml:"api_token"`
+	// Credential names an edge.dns01_credentials entry (v0.37.0). Set either Credential or
+	// Provider + APIToken. After a load, Provider and APIToken hold the named credential's values
+	// (resolveDNS01Credentials), so readers of Provider/APIToken need no change.
+	Credential string `yaml:"credential,omitempty"`
+
+	fromCredential bool // Provider and APIToken were filled from Credential (not written inline)
+}
+
+// EdgeDNS01Credential is one named DNS provider credential (edge.dns01_credentials, v0.37.0).
+type EdgeDNS01Credential struct {
+	Name     string `yaml:"name"`
+	Provider string `yaml:"provider"`
+	APIToken string `yaml:"api_token"`
 }
 
 // dnsProviderRe constrains a Caddy DNS provider module name to a safe identifier.
 var dnsProviderRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,40}$`)
+
+// dnsCredentialNameRe is the name of an edge.dns01_credentials entry (the grammar of edge.cas names).
+var dnsCredentialNameRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
+
+// dns01CredentialByName returns the edge.dns01_credentials entry called name.
+func (c *Config) dns01CredentialByName(name string) (EdgeDNS01Credential, bool) {
+	for _, cr := range c.Edge.DNS01Credentials {
+		if cr.Name == name {
+			return cr, true
+		}
+	}
+	return EdgeDNS01Credential{}, false
+}
+
+// dns01Blocks are the config's dns01 blocks with the key path each is written at.
+func (c *Config) dns01Blocks() (blocks []*EdgeDNS01, at []string) {
+	if c.Edge.DNS01 != nil {
+		blocks, at = append(blocks, c.Edge.DNS01), append(at, "edge.dns01")
+	}
+	for i, b := range c.Edge.BaseDomains {
+		if b.DNS01 != nil {
+			blocks, at = append(blocks, b.DNS01), append(at, fmt.Sprintf("edge.base_domains[%d].dns01", i))
+		}
+	}
+	return blocks, at
+}
+
+// resolveDNS01Credentials fills Provider and APIToken of every dns01 block that names a credential
+// (and writes neither itself) from that edge.dns01_credentials entry. A block that also writes them,
+// or names no entry, is left as it is: Problems refuses it.
+func (c *Config) resolveDNS01Credentials() {
+	blocks, _ := c.dns01Blocks()
+	for _, d := range blocks {
+		if d.Credential == "" || d.fromCredential || d.Provider != "" || d.APIToken != "" {
+			continue
+		}
+		if cr, ok := c.dns01CredentialByName(d.Credential); ok {
+			d.Provider, d.APIToken, d.fromCredential = cr.Provider, cr.APIToken, true
+		}
+	}
+}
+
+// dns01CredentialProblems checks edge.dns01_credentials and the dns01 blocks that name an entry. A
+// block written inline (no credential) is checked where it is written.
+func (c *Config) dns01CredentialProblems(add addFn) {
+	seen := map[string]bool{}
+	for i, cr := range c.Edge.DNS01Credentials {
+		at := fmt.Sprintf("edge.dns01_credentials[%d]", i)
+		if !dnsCredentialNameRe.MatchString(cr.Name) {
+			add(at+".name", "%s.name: must match [a-z][a-z0-9-]{0,30}", at)
+		} else if seen[cr.Name] {
+			add(at+".name", "%s.name: duplicate name", at)
+		}
+		seen[cr.Name] = true
+		if !dnsProviderRe.MatchString(strings.TrimSpace(cr.Provider)) {
+			add(at+".provider", "%s.provider: must be a caddy DNS module name [a-z0-9._-] (e.g. cloudflare)", at)
+		}
+		if strings.TrimSpace(cr.APIToken) == "" {
+			add(at+".api_token", "%s.api_token is required", at)
+		}
+	}
+	blocks, at := c.dns01Blocks()
+	for i, d := range blocks {
+		switch {
+		case d.Credential == "":
+		case !d.fromCredential && (d.Provider != "" || d.APIToken != ""):
+			add(at[i], "%s: set credential, or provider and api_token, not both", at[i])
+		case !d.fromCredential:
+			add(at[i]+".credential", "%s.credential: names no edge.dns01_credentials entry", at[i])
+		}
+	}
+}
+
+// dns01Inline reports whether d's provider and api_token are its own to check (not a credential's).
+func dns01Inline(d *EdgeDNS01) bool { return d.Credential == "" }
 
 // EdgeCAByName returns the configured CA with the given name.
 func (c *Config) EdgeCAByName(name string) (EdgeCA, bool) {
@@ -1085,7 +1196,16 @@ func ParseDuration(s string) (time.Duration, error) {
 // D returns the value as a time.Duration.
 func (d Duration) D() time.Duration { return time.Duration(d) }
 
-func applyDefaults(c *Config) {
+// applyDefaults fills the defaults of a config read from config.yaml alone.
+func applyDefaults(c *Config) { applyDefaultsFrom(c, nil) }
+
+// applyDefaultsFrom fills the defaults; fromDoc reports the Movable paths whose value comes from the
+// dashboard settings (nil: none). A config.yaml value that breaks a rule added in v0.37.0 is
+// corrected or kept with a load warning (newRules); a value from the settings is left for Problems.
+func applyDefaultsFrom(c *Config, fromDoc func(path string) bool) {
+	if fromDoc == nil {
+		fromDoc = func(string) bool { return false }
+	}
 	if c.BindAddr == "" {
 		c.BindAddr = "127.0.0.1:9000"
 	}
@@ -1093,7 +1213,7 @@ func applyDefaults(c *Config) {
 		c.Edge.Mode = EdgeManaged
 	}
 	if c.Edge.ApplyProbeWindow == 0 {
-		c.Edge.ApplyProbeWindow = Duration(20 * time.Second)
+		c.Edge.ApplyProbeWindow = Duration(defaultApplyProbeWindow)
 	}
 	if len(c.Edge.TrustedProxies) > 0 && c.Edge.ClientIPHeader == "" {
 		c.Edge.ClientIPHeader = edgeDefaultClientIPHeader(c.Edge.TrustedProxies)
@@ -1116,6 +1236,9 @@ func applyDefaults(c *Config) {
 	}
 	if c.ComposeValidation.Mode == "" {
 		c.ComposeValidation.Mode = EditorStrict
+	}
+	if c.SettingsLock == SettingsLockNoneName {
+		c.SettingsLock = SettingsLockNone
 	}
 	if c.DataDir == "" {
 		c.DataDir = "/var/lib/mooring"
@@ -1163,10 +1286,13 @@ func applyDefaults(c *Config) {
 	if c.Alerting.QuietStartHour == 0 && c.Alerting.QuietEndHour == 0 {
 		c.Alerting.QuietStartHour, c.Alerting.QuietEndHour = -1, -1 // disabled
 	}
-	// Intentional: an out-of-range quiet hour (e.g. quiet_end_hour: 24) turns quiet hours OFF with a
-	// warning instead of refusing to boot: older releases accepted such values, and refusing would take
-	// the edge and every app down on upgrade. (Every hour quiet would hold warnings forever.)
-	if outOfRange := func(h int) bool { return h < -1 || h > 23 }; outOfRange(c.Alerting.QuietStartHour) || outOfRange(c.Alerting.QuietEndHour) {
+	// Intentional: an out-of-range quiet hour (e.g. quiet_end_hour: 24) in config.yaml turns quiet
+	// hours OFF with a warning instead of refusing to boot: older releases accepted such values, and
+	// refusing would take the edge and every app down on upgrade. (Every hour quiet would hold warnings
+	// forever.) One from the dashboard settings is left as it is: Problems refuses it.
+	docHourBad := fromDoc("alerting.quiet_start_hour") && quietHourOutOfRange(c.Alerting.QuietStartHour) ||
+		fromDoc("alerting.quiet_end_hour") && quietHourOutOfRange(c.Alerting.QuietEndHour)
+	if !docHourBad && (quietHourOutOfRange(c.Alerting.QuietStartHour) || quietHourOutOfRange(c.Alerting.QuietEndHour)) {
 		c.LoadWarnings = append(c.LoadWarnings, fmt.Sprintf(
 			"alerting.quiet_start_hour / quiet_end_hour must be hours from 0 to 23 (0 is midnight), or -1 to disable; got %d and %d, so quiet hours are off",
 			c.Alerting.QuietStartHour, c.Alerting.QuietEndHour))
@@ -1202,7 +1328,11 @@ func applyDefaults(c *Config) {
 	}
 	c.LoadWarnings = append(c.LoadWarnings, securityLogsWarnings(c.SecurityLogs)...)
 	c.LoadWarnings = append(c.LoadWarnings, securityResponseWarnings(c)...)
+	c.relaxNewRules(fromDoc)
 }
+
+// quietHourOutOfRange reports an alerting.quiet_*_hour that is neither an hour (0..23) nor -1.
+func quietHourOutOfRange(h int) bool { return h < -1 || h > 23 }
 
 // Load reads, parses, and fully validates the config at path. It is the only
 // entry point; a returned error means refuse-to-boot.
@@ -1314,13 +1444,24 @@ func refusal(ps []yamldiag.Problem) error {
 }
 
 // Problems is what Validate refuses the config for, each with the key path it is about (none: the
-// config is valid). Like Validate it fills the parsed allowlist and trusted proxies.
-func (c *Config) Problems() []yamldiag.Problem {
+// config is valid). Like Validate it fills the parsed allowlist and trusted proxies, and resolves
+// the dns01 blocks that name a credential.
+func (c *Config) Problems() []yamldiag.Problem { return c.problems(nil) }
+
+// problems is Problems. With fileSets (the file phase: config.yaml alone, before the dashboard
+// settings are merged in) a rule that needs a Movable key config.yaml doesn't set is left to the
+// effective config, and so is a required Movable key config.yaml doesn't set; every other rule runs.
+// nil fileSets runs every rule.
+func (c *Config) problems(fileSets func(path string) bool) []yamldiag.Problem {
 	var out []yamldiag.Problem
 	add := func(path, format string, a ...any) {
 		out = append(out, yamldiag.Problem{Kind: yamldiag.KindSemantic, Path: path, Msg: fmt.Sprintf(format, a...)})
 	}
+	// decided reports whether the value of a Movable key is final here: always in the effective
+	// config; in the file phase only when config.yaml sets the key (else the dashboard may).
+	decided := func(path string) bool { return fileSets == nil || fileSets(path) }
 	c.parsedAllowlist, c.parsedProxies = nil, nil
+	c.resolveDNS01Credentials()
 
 	// --- encryption key ---
 	if key, err := DecodeKey(c.EncryptionKey); err != nil {
@@ -1451,29 +1592,29 @@ func (c *Config) Problems() []yamldiag.Problem {
 	// --- edge mode ---
 	switch c.Edge.Mode {
 	case EdgeManaged:
-		if strings.TrimSpace(c.Edge.ACMEEmail) == "" {
+		if strings.TrimSpace(c.Edge.ACMEEmail) == "" && decided("edge.acme_email") {
 			add("edge.acme_email", "edge.acme_email: required in managed mode (ACME contact); fail-closed")
 		}
-		if strings.TrimSpace(c.Edge.ACMECA) == "" {
+		if strings.TrimSpace(c.Edge.ACMECA) == "" && decided("edge.acme_ca") {
 			add("edge.acme_ca", "edge.acme_ca: required in managed mode (pin a single ACME issuer)")
 		}
 		if bd := strings.TrimSpace(c.Edge.BaseDomain); bd != "" && (len(bd) > 253 || !edgeHostnameRe.MatchString(bd)) {
 			add("edge.base_domain", "edge.base_domain: must be a valid FQDN with no wildcards (e.g. mooring.example.com)")
 		}
 		if d := c.Edge.DNS01; d != nil {
-			if strings.TrimSpace(c.Edge.BaseDomain) == "" {
+			if strings.TrimSpace(c.Edge.BaseDomain) == "" && decided("edge.base_domain") {
 				add("edge.dns01", "edge.dns01 (wildcard cert) requires edge.base_domain")
 			}
-			if !dnsProviderRe.MatchString(strings.TrimSpace(d.Provider)) {
+			if dns01Inline(d) && !dnsProviderRe.MatchString(strings.TrimSpace(d.Provider)) {
 				add("edge.dns01.provider", "edge.dns01.provider: must be a caddy DNS module name [a-z0-9._-] (e.g. cloudflare)")
 			}
-			if strings.TrimSpace(d.APIToken) == "" {
+			if dns01Inline(d) && strings.TrimSpace(d.APIToken) == "" {
 				add("edge.dns01.api_token", "edge.dns01.api_token is required for the DNS-01 wildcard cert")
 			}
 		}
 		// A catch-all route (subdomain: "*") is served by the namespace's wildcard certificate, so
 		// edge.catch_all is meaningless — and unsafe — without dns01 on the default namespace.
-		if c.Edge.CatchAll && c.Edge.DNS01 == nil {
+		if c.Edge.CatchAll && c.Edge.DNS01 == nil && decided("edge.dns01") {
 			add("edge.catch_all", "edge.catch_all requires edge.dns01 (the catch-all is served by the namespace's wildcard certificate)")
 		}
 	case EdgeExternal:
@@ -1524,7 +1665,7 @@ func (c *Config) Problems() []yamldiag.Problem {
 	// named namespace can't shadow it.
 	seenBD := map[string]bool{}
 	seenBDDomain := map[string]string{} // lowercased domain -> the key it is written under (for error text)
-	if bd := strings.ToLower(strings.TrimSpace(c.Edge.BaseDomain)); bd != "" {
+	if bd := strings.ToLower(strings.TrimSpace(c.Edge.BaseDomain)); bd != "" && decided("edge.base_domain") {
 		seenBDDomain[bd] = "edge.base_domain"
 	}
 	for i, b := range c.Edge.BaseDomains {
@@ -1555,7 +1696,7 @@ func (c *Config) Problems() []yamldiag.Problem {
 			}
 			seenBDDomain[dom] = fmt.Sprintf("edge.base_domains[%d].domain", i)
 		}
-		if d := b.DNS01; d != nil {
+		if d := b.DNS01; d != nil && dns01Inline(d) {
 			if !dnsProviderRe.MatchString(strings.TrimSpace(d.Provider)) {
 				add(at+".dns01.provider", "edge.base_domains[%d]: dns01.provider must be a caddy DNS module name [a-z0-9._-] (e.g. cloudflare)", i)
 			}
@@ -1578,12 +1719,13 @@ func (c *Config) Problems() []yamldiag.Problem {
 		}
 	}
 	if h := c.Edge.ClientIPHeader; h != "" {
-		if len(c.Edge.TrustedProxies) == 0 {
+		if len(c.Edge.TrustedProxies) == 0 && decided("edge.trusted_proxies") {
 			add("edge.client_ip_header", "edge.client_ip_header is set but edge.trusted_proxies is empty (the header is read only from a trusted proxy)")
 		} else if err := validateEdgeClientIPHeader(h); err != nil {
 			add("edge.client_ip_header", "edge.client_ip_header: %v", err)
 		}
 	}
+	c.dns01CredentialProblems(add)
 
 	// --- admin.listen, when set, must never be routable ---
 	if c.Admin.Listen != "" && !adminListenSafe(c.Admin.Listen) {
@@ -1597,10 +1739,14 @@ func (c *Config) Problems() []yamldiag.Problem {
 	if c.Admin.Subdomain != "" && !subdomainLabelRe.MatchString(c.Admin.Subdomain) {
 		add("admin.subdomain", "admin.subdomain: must be a single DNS label [a-z0-9-] (it becomes <subdomain>.<edge.base_domain>)")
 	}
-	if c.Admin.Subdomain != "" && strings.TrimSpace(c.Edge.BaseDomain) == "" {
+	if c.Admin.Subdomain != "" && strings.TrimSpace(c.Edge.BaseDomain) == "" && decided("edge.base_domain") {
 		add("admin.subdomain", "admin.subdomain needs edge.base_domain set")
 	}
-	if c.AdminExposed() {
+	exposed := c.AdminExposed()
+	// In the file phase, admin.subdomain with a base_domain the dashboard settings may set is checked
+	// for everything that doesn't need the dashboard's hostname itself.
+	maybeExposed := !exposed && c.Admin.Subdomain != "" && strings.TrimSpace(c.Edge.BaseDomain) == "" && !decided("edge.base_domain")
+	if exposed || maybeExposed {
 		// The key the dashboard's hostname comes from (AdminHostnameResolved).
 		hostKey := "admin.subdomain"
 		if strings.TrimSpace(c.Admin.Hostname) != "" {
@@ -1609,20 +1755,21 @@ func (c *Config) Problems() []yamldiag.Problem {
 		if c.Edge.Mode != EdgeManaged {
 			add(hostKey, "exposing the admin dashboard (admin.hostname/admin.subdomain) requires edge.mode: managed")
 		}
-		h := c.AdminHostnameResolved()
-		if len(h) > 253 || !edgeHostnameRe.MatchString(h) {
-			add(hostKey, "%s: the dashboard's hostname is not a valid FQDN", hostKey)
-		}
-		// Admin must never sit on a namespace APEX (the default base_domain OR any named
-		// base_domains apex): the admin plane sends HSTS includeSubDomains, so an apex admin
-		// would pin every app subdomain under that namespace, and the *.<apex> wildcard doesn't
-		// even cover the apex (cert divergence). Case-insensitive.
-		if h != "" && strings.EqualFold(h, strings.TrimSpace(c.Edge.BaseDomain)) {
-			add(hostKey, "admin must be a subdomain (e.g. admin.<edge.base_domain>), not the base_domain apex — apex HSTS would pin every app subdomain")
-		}
-		for i, b := range c.Edge.BaseDomains {
-			if h != "" && strings.EqualFold(h, strings.TrimSpace(b.Domain)) {
-				add(hostKey, "admin must be a subdomain, not the apex of edge.base_domains[%d] — apex HSTS would pin every app subdomain under it", i)
+		if h := c.AdminHostnameResolved(); exposed {
+			if len(h) > 253 || !edgeHostnameRe.MatchString(h) {
+				add(hostKey, "%s: the dashboard's hostname is not a valid FQDN", hostKey)
+			}
+			// Admin must never sit on a namespace APEX (the default base_domain OR any named
+			// base_domains apex): the admin plane sends HSTS includeSubDomains, so an apex admin
+			// would pin every app subdomain under that namespace, and the *.<apex> wildcard doesn't
+			// even cover the apex (cert divergence). Case-insensitive.
+			if h != "" && strings.EqualFold(h, strings.TrimSpace(c.Edge.BaseDomain)) {
+				add(hostKey, "admin must be a subdomain (e.g. admin.<edge.base_domain>), not the base_domain apex — apex HSTS would pin every app subdomain")
+			}
+			for i, b := range c.Edge.BaseDomains {
+				if h != "" && strings.EqualFold(h, strings.TrimSpace(b.Domain)) {
+					add(hostKey, "admin must be a subdomain, not the apex of edge.base_domains[%d] — apex HSTS would pin every app subdomain under it", i)
+				}
 			}
 		}
 		if !isLoopbackBind(c.AdminEdgeListen()) {
@@ -1706,8 +1853,30 @@ func (c *Config) Problems() []yamldiag.Problem {
 		add("retention.archive_max_mb", "retention.archive_max_mb: must be >= 1")
 	}
 
+	// --- rules added with the dashboard settings (v0.37.0): a config.yaml value that breaks one was
+	// corrected or kept with a load warning (fileKept), one from the dashboard settings is refused ---
+	for _, r := range newRules {
+		if r.broken(c) && !c.fileKept[r.path] {
+			add(r.path, "%s", r.msg)
+		}
+	}
+	for _, h := range []struct {
+		key  string
+		hour int
+	}{{"alerting.quiet_start_hour", c.Alerting.QuietStartHour}, {"alerting.quiet_end_hour", c.Alerting.QuietEndHour}} {
+		// Only a value from the dashboard settings is still out of range here (applyDefaultsFrom).
+		if quietHourOutOfRange(h.hour) {
+			add(h.key, "%s: must be an hour from 0 to 23 (0 is midnight), or -1 to turn quiet hours off", h.key)
+		}
+	}
+	switch c.SettingsLock {
+	case SettingsLockNone, SettingsLockNoneName, SettingsLockSecurity, SettingsLockAll:
+	default:
+		add("settings_lock", "settings_lock: must be none, security or all")
+	}
+
 	// --- Server tab (read-only host inspection + .deb cleanup) ---
-	c.validateServer(add)
+	c.validateServer(add, decided)
 
 	// --- Intervals: Go's tickers panic on a duration that isn't positive (0 takes the default above) ---
 	for _, iv := range []struct {
@@ -1753,6 +1922,170 @@ func (c *Config) Problems() []yamldiag.Problem {
 	c.validateSecurityLogs(add)
 
 	return out
+}
+
+// newRule is a rule added with the dashboard settings (v0.37.0) on a key older releases took any
+// value of. Intentional: a config.yaml value that breaks one does not refuse the start (an upgrade
+// must never stop the service): a range is corrected to its nearest bound, any other value is kept,
+// each with a load warning. A value from the dashboard settings that breaks one is refused.
+type newRule struct {
+	path   string
+	msg    string               // the refusal; value-free (see addFn)
+	broken func(c *Config) bool // with the defaults applied
+	// fix sets the nearest bound and returns it as msg writes it; nil: the value is kept as it is.
+	fix func(c *Config) string
+}
+
+// keptNote ends the load warning of a config.yaml value newRules keeps as it is.
+const keptNote = "; the value in config.yaml is used as it is"
+
+// durationRule is a newRule for the duration at path (field: nil when unset): above hi, or below lo
+// when loText is set (0 stays the default), is out of range.
+func durationRule(path string, field func(c *Config) *Duration, lo, hi time.Duration, loText, hiText, note string) newRule {
+	msg := path + ": must be at most " + hiText + note
+	if loText != "" {
+		msg = path + ": must be between " + loText + " and " + hiText + note
+	}
+	return newRule{path: path, msg: msg,
+		broken: func(c *Config) bool {
+			p := field(c)
+			return p != nil && (p.D() > hi || loText != "" && *p != 0 && p.D() < lo)
+		},
+		fix: func(c *Config) string {
+			if p := field(c); p.D() > hi {
+				*p = Duration(hi)
+				return hiText
+			}
+			*field(c) = Duration(lo)
+			return loText
+		},
+	}
+}
+
+const oneDay = 24 * time.Hour
+
+// newRules are checked by Problems; relaxNewRules applies them to config.yaml's values.
+var newRules = []newRule{
+	durationRule("session.idle_timeout", func(c *Config) *Duration { return &c.Session.IdleTimeout }, time.Minute, 7*oneDay, "1m", "7d", ""),
+	durationRule("session.absolute_timeout", func(c *Config) *Duration { return &c.Session.AbsoluteTimeout }, time.Minute, 90*oneDay, "1m", "90d", ""),
+	durationRule("monitor.poll_interval", func(c *Config) *Duration { return &c.Monitor.PollInterval }, 0, 10*time.Minute, "", "10m", ""),
+	durationRule("monitor.metrics_retention", func(c *Config) *Duration { return &c.Monitor.MetricsRetention }, time.Hour, 365*oneDay, "1h", "365d", ""),
+	durationRule("git.poll_interval", func(c *Config) *Duration { return c.Git.PollInterval }, 0, oneDay, "", "24h", " (0 turns polling off)"),
+	probeWindowRule(),
+	durationRule("alerting.eval_interval", func(c *Config) *Duration { return &c.Alerting.EvalInterval }, 0, time.Hour, "", "1h", ""),
+	durationRule("alerting.notify_min_interval", func(c *Config) *Duration { return &c.Alerting.NotifyMinInterval }, 0, time.Hour, "", "1h", ""),
+	durationRule("alerting.dead_mans_interval", func(c *Config) *Duration { return &c.Alerting.DeadMansInterval }, 0, oneDay, "", "24h", ""),
+	durationRule("server.version_check_interval", func(c *Config) *Duration { return &c.Server.VersionCheckInterval }, 0, 7*oneDay, "", "7d", ""),
+	durationRule("server.image_scan_interval", func(c *Config) *Duration { return &c.Server.ImageScanInterval }, 0, 30*oneDay, "", "30d", ""),
+	durationRule("server.image_update_interval", func(c *Config) *Duration { return &c.Server.ImageUpdateInterval }, 0, 30*oneDay, "", "30d", ""),
+	durationRule("backups.schedule", func(c *Config) *Duration { return &c.Backups.Schedule }, 0, 31*oneDay, "", "31d", ""),
+	durationRule("retention.interval", func(c *Config) *Duration { return &c.Retention.Interval }, 0, 7*oneDay, "", "7d", ""),
+	{path: "edge.acme_email",
+		msg: "edge.acme_email: must be an email address such as ops@example.com, with no spaces, at most 254 characters",
+		broken: func(c *Config) bool {
+			return strings.TrimSpace(c.Edge.ACMEEmail) != "" && !acmeEmailOK(c.Edge.ACMEEmail)
+		}},
+	{path: "edge.acme_ca",
+		msg:    "edge.acme_ca: must be an https:// URL (the ACME directory) of printable ASCII characters (an international domain name in its xn-- form), with no spaces, user name or password in it, and a port from 1 to 65535 if it has one",
+		broken: func(c *Config) bool { return strings.TrimSpace(c.Edge.ACMECA) != "" && !acmeCAOK(c.Edge.ACMECA) }},
+	{path: "alerting.dead_mans_url",
+		msg: "alerting.dead_mans_url: must be an http:// or https:// URL of printable ASCII characters (an international domain name in its xn-- form), with no spaces, user name or password in it",
+		broken: func(c *Config) bool {
+			u := c.Alerting.DeadMansURL
+			return u != "" && !absoluteURL(u, "http", "https")
+		}},
+}
+
+// probeWindowRule is edge.apply_probe_window's durationRule. 0s there means the default, so a
+// negative config.yaml value is corrected to the default, not to the bound 0 (which would run one
+// check with no wait).
+func probeWindowRule() newRule {
+	field := func(c *Config) *Duration { return &c.Edge.ApplyProbeWindow }
+	r := durationRule("edge.apply_probe_window", field, 0, 30*time.Minute, "0s", "30m", "")
+	toBound := r.fix
+	r.fix = func(c *Config) string {
+		if field(c).D() < 0 {
+			*field(c) = Duration(defaultApplyProbeWindow)
+			return defaultApplyProbeWindowText
+		}
+		return toBound(c)
+	}
+	return r
+}
+
+// relaxNewRules corrects (or keeps, in fileKept) every config.yaml value that breaks a newRule, with a
+// load warning; values at the paths fromDoc reports come from the dashboard settings and are left
+// for Problems.
+func (c *Config) relaxNewRules(fromDoc func(path string) bool) {
+	for _, r := range newRules {
+		if fromDoc(r.path) || !r.broken(c) {
+			continue
+		}
+		if r.fix != nil {
+			c.LoadWarnings = append(c.LoadWarnings, r.msg+"; using "+r.fix(c))
+			continue
+		}
+		if c.fileKept == nil {
+			c.fileKept = map[string]bool{}
+		}
+		c.fileKept[r.path] = true
+		c.LoadWarnings = append(c.LoadWarnings, r.msg+keptNote)
+	}
+}
+
+// hiddenRune reports a character that doesn't show or moves the text around it: a control or
+// format character (zero-width space, a direction override).
+func hiddenRune(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }
+
+// acmeEmailOK reports whether s has the shape of an email address: one '@' between a local part and
+// a domain with a dot inside it, no spaces or hidden characters, at most 254 bytes.
+func acmeEmailOK(s string) bool {
+	if len(s) > 254 || strings.IndexFunc(s, func(r rune) bool { return unicode.IsSpace(r) || hiddenRune(r) }) >= 0 {
+		return false
+	}
+	local, domain, _ := strings.Cut(s, "@")
+	dot := strings.LastIndexByte(domain, '.')
+	return local != "" && strings.Count(s, "@") == 1 && dot > 0 && dot < len(domain)-1
+}
+
+// acmeCAOK reports whether s is an https URL for edge.acme_ca: absoluteURL, and a port from 1 to
+// 65535 when a ':' follows the host.
+func acmeCAOK(s string) bool {
+	if !absoluteURL(s, "https") {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		return err == nil && n >= 1 && n <= 65535
+	}
+	return true
+}
+
+// absoluteURL reports whether s is an absolute URL with one of schemes and a host, written in
+// printable ASCII (an international domain name in its xn-- form) and without a user name or
+// password (the URL is shown and logged). url.Parse decodes %XX in the host, so the host is checked
+// again once decoded: a percent-escaped host outside ASCII is refused like the raw one.
+func absoluteURL(s string, schemes ...string) bool {
+	if !printableASCII(s) {
+		return false
+	}
+	u, err := url.Parse(s)
+	return err == nil && slices.Contains(schemes, u.Scheme) && u.Opaque == "" && u.User == nil && u.Hostname() != "" && printableASCII(u.Host)
+}
+
+// printableASCII reports whether every byte of s is a printable ASCII character other than the
+// space (0x21 to 0x7E).
+func printableASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 // argon2Problem is why a password hash is refused, without the hash: crypto's two fixed sentences,

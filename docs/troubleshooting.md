@@ -99,6 +99,10 @@ The exit status decides what systemd does:
 | `a change of encryption_key has not finished; not starting` | `78` | A key change is recorded as `moving` and `encryption_key_previous` is not set. `detail` says which key `encryption_key` is. | Set `encryption_key` to the new key and `encryption_key_previous` to the old key, or the other way round to go back to the old key, then restart ([go back to the old key](./backup-and-recovery.md#go-back-to-the-old-key)). |
 | `encryption_key and encryption_key_previous are not the two keys of the unfinished key change; not starting` | `78` | A key change is recorded as `moving`, and the configured pair is not its two keys: a second change was started before the first finished. `detail` says which configured key is the change's old or new key. | Configure the unfinished change's two keys and restart. Start the next change after the start log says the move is complete. |
 | `setup.enabled is set but this host has no working sandbox; not starting` | `78` | `setup.enabled: true` without a working sandbox. | Set `setup.enabled: false`, or install what the sandbox needs. |
+| `config.yaml with the dashboard settings is not valid; not starting` | `78` | `config.yaml` together with the stored [dashboard settings](./settings.md) is refused, for example after a change of `config.yaml`. `detail` names a key set in the dashboard settings with `(<key> is set in the dashboard settings)`. | `sudo mooring config check` shows the problems. Change the key in `config.yaml` (it wins), or the dashboard value with `sudo mooring settings set` or `unset`, then `sudo systemctl start mooring`. |
+| `the stored dashboard settings are refused; not starting` | `78` | The newest stored settings hold a key or a value that this version of Mooring does not take. | `sudo mooring settings history`, then `sudo mooring settings restore <id>` of an earlier version, or `sudo mooring settings reset`; then `sudo systemctl start mooring`. |
+| `the stored dashboard settings fail their integrity check, and config.yaml alone is not valid; not starting` | `78` | The newest stored settings fail their integrity check, and `config.yaml` without them is refused. | See [Settings fail their integrity check](#settings-fail-their-integrity-check). |
+| `the dashboard settings can't be read; not starting` | `1` | A database error. | Read `detail`. systemd retries every 2 seconds. |
 
 Doctor reports the same two states:
 
@@ -130,7 +134,7 @@ Every `ERROR` line and its `hint`: [Start](./config-editing.md#start).
 refused file:
 
 ```text
-/etc/mooring/config.yaml:14:1: edge.acme_ca: required in managed mode (pin a single ACME issuer)
+/etc/mooring/config.yaml:14:1: edge.acme_ca: required in managed mode (pin a single ACME issuer) (set it in config.yaml or in the dashboard settings)
   13 |
   14 | edge:
      | ^
@@ -144,8 +148,10 @@ message: [Reading the errors](./config-editing.md#reading-the-errors).
 | You see | Cause | Fix |
 |---|---|---|
 | `unknown key on this line`, with `hint: did you mean …?` | A misspelled or misplaced key. | Use the key from the hint. |
-| `edge.acme_ca: required in managed mode (pin a single ACME issuer)` | `edge.acme_ca` is missing. | Add `acme_ca: "https://acme-v02.api.letsencrypt.org/directory"` under `edge`. |
-| `edge.acme_email: required in managed mode (ACME contact); fail-closed` | `edge.acme_email` is missing. | Add your email address under `edge`. |
+| `edge.acme_ca: required in managed mode (pin a single ACME issuer) (set it in config.yaml or in the dashboard settings)` | `edge.acme_ca` is missing in `config.yaml` and in the dashboard settings. | Add `acme_ca: "https://acme-v02.api.letsencrypt.org/directory"` under `edge`. |
+| `edge.acme_email: required in managed mode (ACME contact); fail-closed (set it in config.yaml or in the dashboard settings)` | `edge.acme_email` is missing in `config.yaml` and in the dashboard settings. | Add your email address under `edge`. |
+| `… (<key> is set in the dashboard settings)` | A value stored in the [dashboard settings](./settings.md) makes the configuration invalid together with `config.yaml`. | Change the key in `config.yaml`, which wins, or the dashboard value: `sudo mooring settings set <key> <value>` or `sudo mooring settings unset <key>`. |
+| `config.yaml is refused together with the dashboard settings (version N)` | The same, at the end of `config check`. | The same. |
 | `ip_allowlist: empty (this is deny-all and would lock you out); set at least one CIDR` | The list has no entry. | Add `"127.0.0.1/32"` and `"::1/128"`. |
 | `bind_addr: must bind loopback only (127.0.0.1 / [::1]); the edge fronts the public ports` | `bind_addr` is a public address. | Set `bind_addr: "127.0.0.1:9000"`, or remove the line. |
 | `monitor.poll_interval: must be a positive duration, such as 30s (leave it out for the default)` (also `alerting.eval_interval`, `alerting.notify_min_interval`, `alerting.dead_mans_interval`) | The interval is negative. | Set a positive duration, or remove the line for the default. |
@@ -168,7 +174,10 @@ prints one of these and exits with status `78`:
 | `config init needs root and a terminal …` | The wizard was run without `sudo`, or with its input from a pipe. | `sudo mooring config init` in an SSH session. |
 | `/etc/mooring/config.yaml already exists: edit it with sudo mooring config edit` | The wizard never overwrites. | `sudo mooring config edit` |
 | `systemctl reload mooring` fails | The file is refused. The running service keeps its settings. | `sudo mooring config check`, fix the file, reload again. |
+| `systemctl reload mooring` fails, and `config check` prints `the dashboard settings can't be read (<reason>): … was not checked with them, and mooring will not start or reload until they can be` (exit status `2`) | `mooring.db` can't be read, for a reason other than a permission. | Fix what `<reason>` names, then `sudo mooring settings verify`. |
+| `WARN config: <key>: must be …; using …` or `WARN config: <key>: must be …; the value in config.yaml is used as it is` at start, or the same as a `warning:` of `config check` and doctor | A value in `config.yaml` breaks a [limit added in v0.37.0](./host-file.md#limits-added-in-v0370). A duration is used at the nearest limit, an email address or URL as it is. | Set a value the rule allows. |
 | A change has no effect after a reload | The setting needs a restart. | `sudo systemctl restart mooring` ([reload or restart](./config-editing.md#apply-a-change-reload-or-restart)) |
+| A change has no effect after a reload, and the log has `config reload rejected; keeping previous: the newest stored dashboard settings fail their integrity check` | No reload is applied while the stored settings fail their check. | See [Settings fail their integrity check](#settings-fail-their-integrity-check). |
 | The last edit broke something | `config edit` keeps the previous file. | `sudo cp /etc/mooring/config.yaml.last-good /etc/mooring/config.yaml`, then `sudo mooring config check` and restart. |
 
 ---
@@ -214,6 +223,76 @@ The SSH tunnel works when the hostname does not. Use it to get back in.
 | The password is lost | Only its hash is stored. | `mooring hash-password`, put the new `password_hash` under `auth` with `sudo mooring config edit`, `sudo systemctl reload mooring`. |
 | The phone with the authenticator app is lost | The secret is in `config.yaml`. | `mooring gen-totp`, replace `auth.totp_secret` (or remove the line), `sudo systemctl reload mooring`. |
 | Everyone was signed out | A reload or restart with a changed `auth` or `users` ends every session. | Sign in again. |
+| The dashboard is not reachable after a change of the base domain on the Settings page | The restart moved the dashboard to `<admin.subdomain>.<new base domain>`, and that hostname does not work yet. | Open the dashboard through the SSH tunnel. Or on the server: `sudo mooring settings unset edge.base_domain`, then `sudo systemctl restart mooring` ([Moving the dashboard's base domain](./settings.md#moving-the-dashboards-base-domain)). |
+
+---
+
+## Dashboard settings
+
+The Settings page and `sudo mooring settings` ([Dashboard settings](./settings.md)).
+
+### A setting can't be changed on the page
+
+| You see | Cause | Fix |
+|---|---|---|
+| `Set in config.yaml, line N. Change it there.` | `config.yaml` sets the key, and it wins. | Change it with `sudo mooring config edit`, or delete it there so the dashboard value applies. |
+| `Read-only: settings_lock: security in config.yaml.` | `settings_lock: security` in `config.yaml`. | Change the key in `config.yaml`, or `sudo mooring settings set`. |
+| `settings_lock: all is set in config.yaml, so the dashboard can't change settings.` | `settings_lock: all` in `config.yaml`. | The same. |
+| `Set up two-factor sign-in to change security settings. Nothing was saved.` | The key is a security key and the owner has no 2FA. | `mooring gen-totp`, set `auth.totp_secret`, `sudo systemctl reload mooring`. |
+| `The password or 2FA code is incorrect. Nothing was saved.` | A security key needs the password and a 2FA code at each save. | Enter both again. |
+| `This 2FA code was already used. Enter the next code. Nothing was saved.` (or `… Mooring was not restarted.`) | The form was sent again with the code this session just used, after a refusal past the password check. Not counted toward the sign-in lockout. | Wait for the next code and send the form again. |
+| `The settings changed since you opened the page, so nothing was saved. Reload the page and make your change again.` | Someone else saved first. | Reload the page. |
+| `Nothing was saved: with this change the configuration is not valid.` | The change, together with `config.yaml`, does not pass the start checks. The field says why. | Fix the value, or the key in `config.yaml` the message names. |
+| `Add a credential under edge.dns01_credentials in config.yaml (name, provider, api_token) to choose it here.` | No DNS-01 credential is named in `config.yaml`. | Add one ([DNS-01 credentials](./settings.md#dns-01-credentials)), then restart. |
+| `config.yaml sets edge.client_ip_header, so set edge.trusted_proxies there too.`, or `config.yaml sets edge.client_ip_header, so Behind Cloudflare can't be changed here. Nothing was saved.` | **Behind Cloudflare** is offered only when `config.yaml` sets neither key. While `config.yaml` sets `edge.client_ip_header` and not `edge.trusted_proxies`, a save or restore that changes it is refused. | Set `edge.trusted_proxies` in `config.yaml`. |
+| `<key>: must be at most … (<key> is set in the dashboard settings)` at a field | The value is outside the key's [limits](./settings.md#limits). | Enter a value inside them. |
+| `<key>: … (<key> is set in the dashboard settings; config.yaml overrides it)` | A dashboard value that `config.yaml` overrides breaks the key's rules, or a rule with a key only `config.yaml` sets; the message then starts with that key, for example `edge.client_ip_header is set but edge.trusted_proxies is empty`. | Remove it with **Remove the dashboard value**, or `sudo mooring settings unset <key>`. |
+| Log: `settings: a dashboard value config.yaml overrides breaks a rule; it is not in force, so Mooring starts, but reloads and dashboard saves other than removals are refused until it is removed` | The same, at start: the service runs without that value. | `sudo mooring settings unset <key>` (the `fix` in the line). |
+| `<host> does not resolve to an address. …` | A change of `edge.base_domain` moves the dashboard to `<host>`, which has no DNS record. | Add an `A` or `AAAA` record that points at this server. Wait for the next 2FA code, then save again. |
+| `<host> resolves to <addresses>, and every address it resolves to must be an address of this server (this server: …; not this server: …). …` | An address of `<host>` is not this server's. | Point every record of `<host>` at this server. Wait for the next 2FA code, then save again ([Moving the dashboard's base domain](./settings.md#moving-the-dashboards-base-domain)). |
+| A key is not on the page | It is set in `config.yaml` only. | [What stays in `config.yaml`](./settings.md#what-stays-in-configyaml). |
+
+### Settings fail their integrity check
+
+| You see | Cause |
+|---|---|
+| Alert `settings_tampered`, or the banner `The stored settings fail their integrity check. Mooring runs on config.yaml and the defaults. …` on the Settings page | The newest stored version does not verify under `encryption_key` or `encryption_key_previous`. Someone with write access to `mooring.db` may have changed it. |
+| Log: `the newest stored dashboard settings fail their integrity check; running on config.yaml and the defaults alone` | The same, at start. |
+| `✗ settings  the stored settings fail their integrity check (version N); …` in doctor | The same. |
+| Audit events, old scheduled app backups and old security logs are not deleted; alerts are sent while `alerting.enabled` is off and `config.yaml` does not set it | The service started while the stored settings failed their check ([Integrity check](./settings.md#integrity-check)). |
+| The notice `Mooring started while the stored settings failed their integrity check. …` on the Settings page | The newest version verifies now; the service still runs on what it started with. |
+
+Mooring ignores the stored settings, refuses saves, restores and reloads, and runs on `config.yaml`
+and the defaults. On the server:
+
+```bash
+sudo mooring settings verify          # which versions fail
+sudo mooring settings restore <id>    # a version that verifies, or:
+sudo mooring settings reset           # no dashboard settings
+sudo systemctl restart mooring
+```
+
+`restore` or `reset` resolves the alert once the newest version verifies. The restart applies every
+setting and ends the pauses. When `config.yaml` alone is not valid, `reset` is refused: restore a
+version, or set the keys `verify` names in `config.yaml`.
+
+| You see | Cause | Fix |
+|---|---|---|
+| `✗ settings  the configured encryption_key does not open this database's key check, so the stored settings (version N) can't be checked with it; the service will not start with this key` in doctor, or the same `warning:` from `config check` | `encryption_key` was changed without `encryption_key_previous`, or belongs to another server. | Put back the key the database was created with; to change the key, set `encryption_key_previous` to the old one ([Change the key](./backup-and-recovery.md#change-the-key)). Check with `sudo mooring verify-key`. |
+
+### Restart Mooring is refused
+
+| You see | Cause | Fix |
+|---|---|---|
+| `Mooring was not restarted: a deploy of <app> is running. Try again when it ends.` (or another operation) | Work runs that a restart would cut short. | Wait for it to end. |
+| `Mooring was not restarted: the service would not start with config.yaml and the dashboard settings: <problem>` | The service would refuse to start. | Fix the key the problem names, in `config.yaml` or on the page, then restart. |
+| `Mooring was not restarted: the service would not start: the stored dashboard settings fail their integrity check, and config.yaml alone is not valid: <problem>` | See [Settings fail their integrity check](#settings-fail-their-integrity-check). | — |
+| `Mooring was not restarted: encryption_key in config.yaml does not open this database, …` or `neither encryption_key nor encryption_key_previous in config.yaml opens this database, …` | `config.yaml` has a key the database was not created with. | Put back the key; to change it, set `encryption_key_previous` to the old key ([Change the key](./backup-and-recovery.md#change-the-key)). |
+| `Mooring was not restarted: a change of encryption_key has not finished: …` or `… are not the two keys of the unfinished key change: …` | A key change is unfinished and `config.yaml` does not hold its two keys. | Set `encryption_key` to the new key and `encryption_key_previous` to the old key. |
+| `Mooring was not restarted: setup.enabled is set but this host has no working sandbox (…)` | `setup.enabled: true` without a working sandbox. | Install what the sandbox needs, or set `setup.enabled: false`. |
+| `Mooring was not restarted: config.yaml changed while it was checked; try again` | `config.yaml` was written during the check. | Try again. |
+| `Mooring was not restarted: the dashboard settings can't be read, so the service might not start: …` | A database error. | Read the error; `sudo mooring settings verify`. |
+| `Set up two-factor sign-in to restart Mooring from the dashboard, or run sudo systemctl restart mooring on the server.` | The owner has no 2FA. | `sudo systemctl restart mooring` |
 
 ---
 
@@ -470,7 +549,8 @@ sentence:
 | Log: `level=ERROR msg="key change: moving the data to encryption_key did not finish; encryption_key_previous is still needed, and the next start tries again"` | A step of the key change failed; `err` names it. The service runs and reads with both keys. The change stays recorded as `moving`. | Keep both keys set. Fix what `err` names and restart; the start runs the steps again ([the master key](./backup-and-recovery.md#the-master-key-and-key-rotation)). With `the Caddy build record can't be signed again while the service runs as root`, start the service as its service user. |
 | Log: `level=WARN msg="key change: stored values that open with neither encryption_key nor encryption_key_previous are left as they are" env_blobs=2` | Stored values that neither key opens, counted by database table. | Enter those values again where they are configured: an app's environment (`env_blobs`), git connection (`app_git`), ops settings (`app_ops`), config files (`app_config_files`), setup scripts (`setup_scripts`), alert channels (`alert_channels`), the GitHub connection (`github_connection`). |
 | Log: `level=WARN msg="key change: stored mooring.yaml versions that verify under neither encryption_key nor encryption_key_previous are left as they are, and stay refused"` | `count` stored versions fail their integrity check under both keys. | Deploy each app whose rollback or start is refused. |
-| `mooring secret import`: `encryption_key_previous is set and the change to encryption_key is not recorded as complete: …` | `encryption_key_previous` is set and the service has not yet completed the key change to `encryption_key`. The import stored nothing. | Start the service, wait for `key change: the move to encryption_key is complete` in its log, then run the import again ([the master key](./backup-and-recovery.md#the-master-key-and-key-rotation)). |
+| Log: `level=WARN msg="key change: stored dashboard settings versions that verify under neither encryption_key nor encryption_key_previous are left as they are, and stay refused"` | `count` stored dashboard settings versions fail their integrity check under both keys. | When the newest is one of them: [Settings fail their integrity check](#settings-fail-their-integrity-check). Older ones can't be restored. |
+| `mooring secret import`: `encryption_key_previous is set and the change to encryption_key is not recorded as complete: …` | `encryption_key_previous` is set and the service has not yet completed the key change to `encryption_key`. The import stored nothing. | Start the service, wait for `key change: the move to encryption_key is complete` in its log, then run the import again ([the master key](./backup-and-recovery.md#the-master-key-and-key-rotation)). The same applies to the commands of `mooring settings` that store a version. |
 
 Restoring: [Backup and recovery](./backup-and-recovery.md).
 

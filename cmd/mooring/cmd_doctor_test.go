@@ -2502,11 +2502,11 @@ func TestApplyStepsWarningIsNotAnInstall(t *testing.T) {
 
 // A config.yaml value Mooring corrected instead of refusing to boot shows up in doctor.
 func TestConfigWarnings(t *testing.T) {
-	if got := configWarnings(&config.Config{}); len(got) != 0 {
+	if got := configWarnings(&config.Config{}, nil); len(got) != 0 {
 		t.Fatalf("no load warnings → no results, got %+v", got)
 	}
 	cfg := &config.Config{LoadWarnings: []string{"alerting.quiet_start_hour / quiet_end_hour must be hours from 0 to 23"}}
-	got := configWarnings(cfg)
+	got := configWarnings(cfg, nil)
 	if len(got) != 1 || got[0].name != "config" || got[0].state != "warn" || !strings.Contains(got[0].detail, "quiet_start_hour") {
 		t.Fatalf("want one config warn carrying the warning, got %+v", got)
 	}
@@ -2697,14 +2697,14 @@ func TestSecurityLogChecksOff(t *testing.T) {
 	stubSIEMHost(t, siemHost{groups: map[string]string{"adm": "4"}, account: &serviceAccount{uid: "998", gid: "998", groups: []string{"998"}},
 		unit: map[string]string{"MemoryMax": "402653184"}})
 	cfg := siemConfig(func(s *config.SecurityLogsConfig) { s.Enabled = off() })
-	if got := securityLogChecks(cfg, true); len(got) != 0 {
+	if got := securityLogChecks(cfg, nil, true); len(got) != 0 {
 		t.Errorf("security logs off: %+v, want no checks", got)
 	}
 	if stepIndex(plan(false, false, false, cfg, setupEdgeExternal), admGroupStepDesc) >= 0 {
 		t.Error("security logs off: the adm step is planned")
 	}
 	var names []string
-	for _, r := range securityLogChecks(siemConfig(func(s *config.SecurityLogsConfig) { s.HostLogs.Enabled = off() }), true) {
+	for _, r := range securityLogChecks(siemConfig(func(s *config.SecurityLogsConfig) { s.HostLogs.Enabled = off() }), nil, true) {
 		names = append(names, r.name)
 	}
 	if want := []string{"security archive", "memory max"}; !reflect.DeepEqual(names, want) {
@@ -2729,10 +2729,10 @@ func TestSecurityLogChecksOrder(t *testing.T) {
 		}
 		return out
 	}
-	if got, want := names(securityLogChecks(siemConfig(nil), true)), []string{"adm group", "auth log", "fail2ban log", "security archive", "memory max"}; !reflect.DeepEqual(got, want) {
+	if got, want := names(securityLogChecks(siemConfig(nil), nil, true)), []string{"adm group", "auth log", "fail2ban log", "security archive", "memory max"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("checks %q, want %q", got, want)
 	}
-	if got, want := names(securityLogChecks(nil, true)), []string{"adm group", "auth log", "fail2ban log", "memory max"}; !reflect.DeepEqual(got, want) {
+	if got, want := names(securityLogChecks(nil, nil, true)), []string{"adm group", "auth log", "fail2ban log", "memory max"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("no config: checks %q, want %q", got, want)
 	}
 }
@@ -2963,7 +2963,7 @@ func TestHostLogFileChecks(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			stubSIEMHost(t, siemHost{groups: c.groups, account: c.account, unit: map[string]string{"SupplementaryGroups": c.unitGroups}, logs: c.logs})
-			got, ok := resultNamed(checkHostLogs(siemConfig(nil)), c.check)
+			got, ok := resultNamed(checkHostLogs(siemConfig(nil), nil), c.check)
 			if !ok || got.state != c.state || !strings.Contains(got.detail, c.detail) || !strings.Contains(got.fix, c.fix) {
 				t.Errorf("got %+v (found %v)\nwant %s, detail containing %q, fix containing %q", got, ok, c.state, c.detail, c.fix)
 			}
@@ -3002,7 +3002,7 @@ func TestJournalCheck(t *testing.T) {
 			journalDirs = c.dirs
 			stubSIEMHost(t, siemHost{groups: groups, account: &serviceAccount{uid: "998", gid: "998", groups: append([]string{"998"}, c.member...)},
 				unit: map[string]string{}, logs: hostlog.Config{Journal: true}})
-			rs := checkHostLogs(siemConfig(nil))
+			rs := checkHostLogs(siemConfig(nil), nil)
 			got, ok := resultNamed(rs, "journal")
 			if !ok || got.state != c.state || !strings.Contains(got.detail, c.detail) {
 				t.Errorf("got %+v (found %v), want %s containing %q", got, ok, c.state, c.detail)
@@ -3044,7 +3044,7 @@ func TestConfigWarningsLeaveTheArchiveToItsCheck(t *testing.T) {
 		config.WarnSecurityLogsNoArchive + " — security logs are kept only on this host (14 days)",
 		"security_logs.hot_max_disk_mb 100 is below the minimum 256; using 256",
 	}}
-	got := configWarnings(cfg)
+	got := configWarnings(cfg, nil)
 	if len(got) != 1 || !strings.Contains(got[0].detail, "hot_max_disk_mb") {
 		t.Errorf("config lines %+v, want only the hot_max_disk_mb warning", got)
 	}

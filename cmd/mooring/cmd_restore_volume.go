@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -101,11 +102,34 @@ func cmdRestoreVolume(args []string) error {
 	runner := dockerexec.NewRunner(dockerexec.NewSemaphore(), true, "")
 	fmt.Printf("restoring volume %q (app %q) from backup %s …\n", target, rec.Project, *backupID)
 	tmpDir := filepath.Join(cfg.DataDir, "backups") // 0700; holds the verified plaintext transiently
-	if err := appbackup.RestoreVolume(context.Background(), runner, target, cfg.BackupHelperImage(), key, f, tmpDir, func(line string) {
+	image := restoreHelperImage(context.Background(), *configPath, cfg, os.Stdout)
+	if err := appbackup.RestoreVolume(context.Background(), runner, target, image, key, f, tmpDir, func(line string) {
 		fmt.Println("  " + line)
 	}); err != nil {
 		return err
 	}
 	fmt.Printf("restored volume %q. Start the app again from the dashboard.\n", target)
 	return nil
+}
+
+// restoreHelperImage is backups.helper_image of the effective config (config.yaml with the dashboard
+// settings, read without writing to the database), so an image set in the dashboard is used. When the
+// settings can't be read or applied it is file's (config.yaml alone, or the default), and one line on w
+// says so.
+func restoreHelperImage(ctx context.Context, path string, file *config.Config, w io.Writer) string {
+	cfg, _, st, _, err := loadEffectiveReadOnly(ctx, path)
+	var why string
+	switch {
+	case st.ReadErr != nil:
+		why = "the dashboard settings can't be read (" + errorLine(st.ReadErr) + ")"
+	case st.Tampered:
+		why = "the newest stored dashboard settings fail their integrity check (" + settingsVerifyCommand + ")"
+	case err != nil || cfg == nil:
+		why = "config.yaml with the dashboard settings is not valid (" + checkCommand + ")"
+	default:
+		return cfg.BackupHelperImage()
+	}
+	image := file.BackupHelperImage()
+	fmt.Fprintf(w, "note: %s; using backups.helper_image from config.yaml alone: %s\n", why, image)
+	return image
 }

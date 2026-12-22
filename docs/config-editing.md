@@ -6,6 +6,9 @@
 - `mooring config check` runs the checks `mooring serve` runs at start, without starting anything.
 - `mooring config edit` opens the file in an editor and installs the result only when it is valid.
 
+The service runs on the file together with the newest stored
+[dashboard settings](./settings.md). `config check` and `config edit` judge the file with them.
+
 A file that fails the checks is **refused**: the service does not start with it and does not
 reload it. The error names the file, the line and the column, and shows the line.
 
@@ -54,11 +57,27 @@ sudo mooring config check
 | Exit status | Meaning |
 |---|---|
 | `0` | The file is valid. |
-| `78` | The file is refused: an empty file, a YAML mistake, an unknown key, a value of the wrong type, a value the validation refuses, or a wrong owner, group or mode of the file. |
-| `2` | The file is missing or cannot be read, the file cannot be judged as this user, or the command was called with wrong arguments (`--quiet` with `--errors-only` or `--json` included). |
+| `78` | The file is refused: an empty file, a YAML mistake, an unknown key, a value of the wrong type, a value the validation refuses, a wrong owner, group or mode of the file, or the file together with the stored dashboard settings. |
+| `2` | The file is missing or cannot be read, the file cannot be judged as this user, the stored dashboard settings cannot be read for a reason other than a permission, or the command was called with wrong arguments (`--quiet` with `--errors-only` or `--json` included). |
 
 The command changes nothing. No value from the file is printed ([masked values](#masked-values)). The file's owner and mode are
 checked as at start (see [the files in `/etc/mooring`](#files-in-the-config-directory)).
+
+The file is checked together with the newest stored dashboard settings, which the command reads
+from `<data_dir>/mooring.db` read-only:
+
+| Stored dashboard settings | Judged with | Printed |
+|---|---|---|
+| None, or no database yet | The defaults. | `Dashboard settings: none`, `none (there is no database yet)` or `none (the database is from before v0.37.0)`. |
+| A valid newest version | The settings, then the defaults. A key the file sets wins. | `Dashboard settings: N keys set (version V): <keys>`, and `; config.yaml overrides <keys>`. |
+| The newest version fails its integrity check | The defaults, as the service runs. | `warning: the stored settings fail their integrity check (version V); the service would run on config.yaml and the defaults (to fix: sudo mooring settings verify, then sudo mooring settings restore ID (a version that verifies) or sudo mooring settings reset)`, also with `--errors-only`. When the file alone is refused too, the fix is `sudo mooring settings verify, then sudo mooring settings restore ID (a version that verifies), or set the missing keys in config.yaml (<keys>)`. |
+| `encryption_key` does not open the database's key check | The defaults. | `warning: the configured encryption_key does not open this database's key check, so the stored settings (version V) can't be checked with it; the service will not start with this key (to fix: put back the encryption_key this database was created with (if you changed it, set encryption_key_previous to the old key); check with: sudo mooring verify-key)`. The exit status is `0` when the file is valid. |
+| Can't be read as this user (a permission error) | The file alone. | `note: the dashboard settings were not checked (<reason>), so this is config.yaml alone; to check it with them: sudo mooring config check`. When the file is refused without them: `note: without the dashboard settings it is refused:` and the problems; the exit status stays `0`. |
+| Can't be read for another reason | Not judged. | `mooring config: the dashboard settings can't be read (<reason>): <file> was not checked with them, and mooring will not start or reload until they can be`, exit status `2`. `systemctl reload mooring` then fails and sends no signal. |
+
+A key that the dashboard settings can hold and that no one sets is refused with the message's end
+`(set it in config.yaml or in the dashboard settings)`. A problem a dashboard value causes ends
+`(<key> is set in the dashboard settings)`.
 
 Run as a user who is not root and whose primary group is not the file's group, the command does
 not judge a group-readable file and exits with status `2`:
@@ -118,6 +137,7 @@ file refused for its owner, group or mode, and otherwise the second line and its
 ```console
 $ sudo mooring config check
 OK: /etc/mooring/config.yaml is valid
+Dashboard settings: 2 keys set (version 4): session.idle_timeout, server.start_gate.deploy_wait
 warning: security_logs: no archive.s3 configured — security logs are kept only on this host (14 days)
 Certificates are requested for (plus one per app route with its own hostname):
   admin.example.com  the dashboard (admin.subdomain)
@@ -129,22 +149,32 @@ Changed since /etc/mooring/config.yaml.last-good:
 
 | Part | Shown when |
 |---|---|
-| `OK: <file> is valid` | Always. With `--errors-only` a valid file prints nothing. |
+| `OK: <file> is valid` | Always. With `--errors-only` a valid file prints nothing, except the warning about stored settings that fail their integrity check. |
+| `Dashboard settings: …` | The stored dashboard settings were read. |
+| `note: the dashboard settings were not checked …` | They could not be read as this user. |
 | `warning: …` | The file is valid and a setting deserves attention. The service logs the same warnings at start. |
 | `warning: the dashboard hostname is <a>.<a>.<domain> …` | `admin.subdomain` is the same as the first label of `edge.base_domain`. |
 | `Certificates are requested for …` | `edge.mode` is `managed` and the file names the dashboard hostname or a base domain with `dns01` (listed as `*.<domain>`). App routes with their own hostname are not listed. |
-| `Changed since <file>.last-good:` | A `config.yaml.last-good` exists beside the file and the command can read it (it is readable by root only). Lists the settings that differ, by how they are applied. `no setting changed; nothing to apply` when none differ. |
+| `Changed since <file>.last-good:` | A `config.yaml.last-good` exists beside the file and the command can read it (it is readable by root only). Lists the settings that differ, by how they are applied. Both files are taken with the same dashboard settings. `no setting changed; nothing to apply` when none differ. |
 | `note: <file>.last-good does not load …` | The `.last-good` file is itself refused, so the difference is not known. |
 | `note: an edit that was not installed is kept at <file>.rejected-edit (root only): compare it with the file, then remove it` | A `config.yaml.rejected-edit` exists beside the file (see [what `config edit` refuses](#what-it-refuses)). |
 
 With `--json`, a valid file prints:
 
 ```json
-{"ok":true,"file":"/etc/mooring/config.yaml","warnings":["…"],"cert_hostnames":[{"host":"admin.example.com","why":"the dashboard (admin.subdomain)"}],"changed":{"since":"/etc/mooring/config.yaml.last-good","reload":["ip_allowlist","retention"],"restart":["admin","edge.acme_email","edge.base_domain"]}}
+{"ok":true,"file":"/etc/mooring/config.yaml","warnings":["…"],"cert_hostnames":[{"host":"admin.example.com","why":"the dashboard (admin.subdomain)"}],"changed":{"since":"/etc/mooring/config.yaml.last-good","reload":["ip_allowlist","retention"],"restart":["admin","edge.acme_email","edge.base_domain"]},"settings":{"state":"applied","version":4,"keys":["session.idle_timeout","server.start_gate.deploy_wait"]}}
 ```
 
 `repeated_label` (the doubled dashboard hostname), `changed` and `rejected_edit` (the path of a
-kept `config.yaml.rejected-edit`) are present only when they apply.
+kept `config.yaml.rejected-edit`) are present only when they apply. `settings` is always present:
+
+| Field | Meaning |
+|---|---|
+| `settings.state` | `applied`, `none` (no version stored), `no_database`, `no_table` (a database from before v0.37.0), `tampered` (the newest version fails its integrity check; not applied), `key_mismatch` (`encryption_key` does not open the database's key check, so the newest version can't be checked; not applied), `unread` (could not be read; the file was judged alone) or `refused` (the newest version is not settings this version of Mooring takes). |
+| `settings.version` | The newest version. Absent when there is none. |
+| `settings.keys` | The keys that version sets. `[]` when it applies none. |
+| `settings.overridden` | Of `keys`, the ones the file also sets. Absent when there are none. |
+| `settings.note` | Why they could not be read, or why they are refused. Absent otherwise. |
 
 ### A refused file
 
@@ -167,6 +197,29 @@ $ sudo mooring config check
 
 `--errors-only` prints the same.
 
+Refused together with stored dashboard settings, a problem a dashboard value causes has no line in
+the file, and the closing line names the version:
+
+```console
+$ sudo mooring config check
+/etc/mooring/config.yaml: edge.trusted_proxies applies only to edge.mode: managed (Mooring renders no edge in any other mode) (edge.trusted_proxies is set in the dashboard settings)
+
+/etc/mooring/config.yaml is refused together with the dashboard settings (version 5): mooring will not start or reload with them.
+```
+
+Change the value on the Settings page or with `sudo mooring settings set`, or set the key in the
+file, which wins. When the only problems are those of dashboard values the file overrides (not in
+force), the problems are followed by
+`To fix it: remove the dashboard value: sudo mooring settings unset <key>` (one per key, joined with `; `)
+and the closing line
+`<path> is refused together with the dashboard settings (version N): mooring starts with them (it logs an error), but will not reload with them.`
+When other problems are refused too, a `To fix it:` line names the same commands. The exit status is still
+the one of a refused file, so `systemctl reload` stays refused. Newest stored settings that this version of Mooring cannot read add
+`To fix it: sudo mooring settings verify, then sudo mooring settings restore ID (a version that verifies) or sudo mooring settings reset`.
+With no database yet, a file refused by a rule between two keys (`edge.catch_all` needs
+`edge.dns01`) adds
+`To fix it: config.yaml alone is refused, and there is no database yet, so the first start uses it alone: edit it with sudo mooring config edit`.
+
 With `--json`, a refused file prints the problems on stdout:
 
 ```json
@@ -183,6 +236,10 @@ With `--json`, a refused file prints the problems on stdout:
 | `problems[].hint` | What to change. Absent when there is none. |
 | `problems[].excerpt` | The line as shown, with values masked ([masked values](#masked-values)). Absent when the problem has no position. |
 | `more` | The number of problems beyond the first 20. Absent when there are none. |
+
+A file that loads alone and is refused together with the stored dashboard settings, or for a key
+that the dashboard settings could hold (`edge.acme_email`), adds the `settings` object of a valid
+file's JSON after `problems` and `more`.
 
 The exit status tells a valid file's JSON from a refused file's. A file that is missing, cannot be
 read or cannot be judged as this user prints this object on stdout, with exit status `2`:
@@ -225,9 +282,13 @@ What it does:
    its own process group, which is the terminal's foreground group while `config edit` is in the
    foreground.
 5. When the copy equals the file, prints `<file> unchanged` and stops.
-6. Checks the copy with the checks `mooring serve` runs at start. When it is refused, prints the
-   problems and asks `(e)dit again / (x) discard:`. `e` reopens the editor on the same copy; `x`
-   removes the copy and leaves the file as it was. There is no way to install a refused file.
+6. Checks the copy with the checks `mooring serve` runs at start, together with the newest stored
+   dashboard settings (read-only, as `config check` does). When it is refused, prints the
+   problems, `The edited file is refused; <file> was not changed.` (or
+   `The edited file is refused together with the dashboard settings (version V); <file> was not changed.`)
+   and asks `(e)dit again / (x) discard:`. `e` reopens the editor on the same copy; `x`
+   removes the copy and leaves the file as it was. There is no way to install a refused file. A
+   copy that deletes a key the dashboard settings set is accepted: their value applies.
 7. Checks that the file is still the one read in step 3: the same content, owner, group and mode.
 8. Writes the previous content to `/etc/mooring/config.yaml.last-good` (mode `0600`, owned by
    root), replacing an older one.
@@ -249,7 +310,14 @@ To apply (nothing was reloaded or restarted):
 ```
 
 When the previous file was itself refused, the difference is not known and the output names the
-restart command only.
+restart command only. The previous file and the new one are compared with the same dashboard
+settings.
+
+| Stored dashboard settings | Note before the install |
+|---|---|
+| The newest version fails its integrity check | `note: the stored settings fail their integrity check (version V), so the edit was checked with config.yaml and the defaults alone, as the service runs (to fix: …)` |
+| `encryption_key` does not open the database's key check | `note: the configured encryption_key does not open this database's key check, so the stored settings (version V) can't be checked with it, and the edit was checked with config.yaml and the defaults alone; the service will not start with this key (to fix: …)` |
+| Can't be read | `note: the dashboard settings could not be read (<reason>), so the edit was checked without them; check the result: sudo mooring config check` |
 
 The warning of step 11, for a file with mode `0644`:
 
@@ -683,18 +751,30 @@ mooring.yaml:17:1: a definition must contain exactly one document
 | Changed setting | Apply with |
 |---|---|
 | `ip_allowlist`, `trust_proxy`, `trusted_proxies`, `auth`, `users`, `retention` | `sudo systemctl reload mooring` |
+| `session.idle_timeout`, `edge.apply_probe_window`, `server.build_cache_keep_enabled`, `server.build_cache_keep`, `server.build_concurrency`, `server.start_gate.enabled`, `server.start_gate.deploy_wait`, `server.start_gate.service_settle`, `server.start_gate.rollout_budget`, `server.start_gate.max_settle`, and a catch-all turned off in `edge.catch_all` or `edge.base_domains` | `sudo systemctl reload mooring` |
 | Every other setting | `sudo systemctl restart mooring` |
 
 A restart applies everything. During a restart the dashboard is unavailable for a moment; apps
-keep running. `config check` (run as root) and `config edit` print which of the two a change needs.
+keep running. `config check` (run as root) and `config edit` print which of the two a change needs:
+`reload` for the keys of the second row, except `edge.catch_all` and `edge.base_domains`, which
+they list as `restart`.
+
+A key changed in the [dashboard settings](./settings.md) applies as
+[When a change applies](./settings.md#when-a-change-applies) says: a save on the Settings page
+applies the keys of the second row at once and the others at the next restart.
 
 A reload:
 
 - Runs `mooring config check --errors-only` first. When the file is refused, `systemctl reload
   mooring` fails, no signal is sent, and the service keeps the configuration it has.
-- Reads `config.yaml` once and applies that one configuration to the dashboard (`ip_allowlist`,
-  `trust_proxy`, `trusted_proxies`, `auth`, `users`), to the edge's `ip_allowlist` and to the
-  retention policy.
+- Reads `config.yaml` and the newest stored dashboard settings once and applies that one
+  configuration to the dashboard (`ip_allowlist`, `trust_proxy`, `trusted_proxies`, `auth`,
+  `users`), to the edge's `ip_allowlist`, to the retention policy and to the keys of the second
+  row.
+- Changes nothing when the newest stored dashboard settings fail their integrity check or can't be
+  read, `config.yaml` changes included.
+- Resolves an open `settings_tampered` alert when it applies stored dashboard settings that verify
+  ([Integrity check](./settings.md#integrity-check)).
 - Applies `ip_allowlist` to the dashboard and, with a dashboard hostname (`admin.hostname` or
   `admin.subdomain`), to the edge route of that hostname. The dashboard's own check uses the new
   list in every case below.
@@ -705,7 +785,9 @@ A reload:
   | Level | Log message | Meaning |
   |---|---|---|
   | `INFO` | `config reloaded (allowlist + auth)` | The configuration was applied. The lines about the edge follow ([`ip_allowlist` at the edge](#ip_allowlist-at-the-edge)). |
-  | `ERROR` | `config reload rejected; keeping previous` | The file did not load (`err` has the problem). Nothing was applied: the dashboard, the edge and the retention policy keep the previous settings. Fix the file (`sudo mooring config check`) and reload again. |
+  | `ERROR` | `config reload rejected; keeping previous` | The file did not load, or not together with the dashboard settings (`err` has the problem). Nothing was applied: the dashboard, the edge and the retention policy keep the previous settings. Fix the file (`sudo mooring config check`) and reload again. When a dashboard value `config.yaml` overrides breaks a rule, the line has `hint` `remove a dashboard value marked "config.yaml overrides it" with sudo mooring settings unset <key>`. |
+  | `ERROR` | `config reload rejected; keeping previous: the newest stored dashboard settings fail their integrity check` | Nothing was applied ([Integrity check](./settings.md#integrity-check)). |
+  | `ERROR` | `config reload rejected; keeping previous: the dashboard settings can't be read` | Nothing was applied (`err` has the cause). |
   | `ERROR` | `config reload: the dashboard refused the config; nothing was applied (the dashboard, the edge's ip_allowlist and the retention policy keep the previous settings)` | The file loaded and the dashboard refused it (`err` has the cause). Nothing was applied. |
 - Sent while the service is starting (`SIGHUP` before start-up has finished), is handled once
   start-up finishes.
@@ -778,6 +860,15 @@ on a volume that attaches late is picked up without a restart.
 | A key change is unfinished and `encryption_key_previous` is not set | `78` | `a change of encryption_key has not finished; not starting` | `set encryption_key to the new key and encryption_key_previous to the old key, or the other way round to go back to the old key, then: sudo systemctl restart mooring` |
 | A key change is unfinished and the two configured keys are not its keys | `78` | `encryption_key and encryption_key_previous are not the two keys of the unfinished key change; not starting` | `set encryption_key to the new key and encryption_key_previous to the old key, or the other way round to go back to the old key, then: sudo systemctl restart mooring` |
 | `setup.enabled: true` on a host without a working sandbox | `78` | `setup.enabled is set but this host has no working sandbox; not starting` | `install what the sandbox needs, or set setup.enabled: false in config.yaml, then: sudo systemctl restart mooring` |
+| The stored dashboard settings can't be read (a database error) | `1` | `the dashboard settings can't be read; not starting` | `the unit starts the service again every 2s, so a volume that attaches late is picked up without a restart` |
+| The newest stored dashboard settings are not settings this version takes | `78` | `the stored dashboard settings are refused; not starting` | `see them: sudo mooring settings list; go back to an earlier version: sudo mooring settings history, then sudo mooring settings restore <id>; then: sudo systemctl restart mooring` |
+| The file together with the newest stored dashboard settings is refused | `78` | `config.yaml with the dashboard settings is not valid; not starting` | `run: sudo mooring config check (it checks config.yaml with the dashboard settings); the dashboard settings: sudo mooring settings list` |
+| The newest stored dashboard settings fail their integrity check, and the file alone is refused | `78` | `the stored dashboard settings fail their integrity check, and config.yaml alone is not valid; not starting` | `someone with write access to mooring.db may have changed the stored settings. sudo mooring settings verify lists the versions that fail; restore one that verifies (sudo mooring settings restore <id>), or set the keys in config.yaml, then: sudo systemctl restart mooring` |
+
+Without stored dashboard settings, a missing key that the dashboard settings could hold
+(`edge.acme_email`) gives `config.yaml is not valid; not starting`. Set it in the file. The start
+that refuses it has created the database, so from then on one command can set the missing keys
+too: `sudo mooring settings set edge.acme_email VALUE edge.acme_ca VALUE`.
 
 Every line has a `detail` field with the cause. The lines about the file also have `file`. The
 line for a refused file has `line` (the first problem's line, when it has one) and `problems` (the
@@ -820,8 +911,10 @@ The first is printed when the service is running, the second when it is not.
 
 ### The unit file
 
-The unit file settings behind this are `RestartPreventExitStatus=78` and this line, which runs
-before the `ExecReload=` line that sends `SIGHUP`:
+The unit file settings behind this are `RestartPreventExitStatus=78`,
+`SuccessExitStatus=75` and `RestartForceExitStatus=75` (the exit of **Restart Mooring** on the
+[Settings page](./settings.md#restart-mooring), after which systemd starts the service again), and
+this line, which runs before the `ExecReload=` line that sends `SIGHUP`:
 
 ```ini
 ExecReload=/usr/local/bin/mooring config check --errors-only --config /etc/mooring/config.yaml

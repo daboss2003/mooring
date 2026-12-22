@@ -192,7 +192,7 @@ func (s *Server) expandSubdomains(def *definition.Definition) error {
 	// per item; a subdomain that actually resolves through an undeclared name still fails in
 	// resolve() below regardless.)
 	if appDefault != "" && defUsesSubdomain(def) && !s.cfg.HasBaseDomain(appDefault) {
-		return fmt.Errorf("spec.edge.base_domain %q is not a namespace declared in config.yaml edge.base_domains", appDefault)
+		return fmt.Errorf("spec.edge.base_domain %q is not a namespace declared in edge.base_domains (config.yaml or the dashboard settings)", appDefault)
 	}
 	resolve := func(sub, itemBase string) (string, error) {
 		name := strings.TrimSpace(itemBase)
@@ -202,24 +202,24 @@ func (s *Server) expandSubdomains(def *definition.Definition) error {
 		bd, ok := s.cfg.BaseDomainByName(name)
 		if !ok {
 			if name == "" {
-				return "", fmt.Errorf("subdomain %q needs edge.base_domain set in config.yaml (e.g. base_domain: mooring.example.com)", sub)
+				return "", fmt.Errorf("subdomain %q needs edge.base_domain set in config.yaml or the dashboard settings (e.g. base_domain: mooring.example.com)", sub)
 			}
-			return "", fmt.Errorf("subdomain %q uses base_domain namespace %q, which is not declared in config.yaml edge.base_domains", sub, name)
+			return "", fmt.Errorf("subdomain %q uses base_domain namespace %q, which is not declared in edge.base_domains (config.yaml or the dashboard settings)", sub, name)
 		}
 		if sub == "*" {
 			// A namespace catch-all (schema allows "*" only on a route). It is served by the
 			// namespace's DNS-01 wildcard certificate, so the namespace MUST have dns01; and it needs
-			// OPERATOR CONSENT (config.yaml catch_all) on top of this app's opt-in, so one app can't
+			// OPERATOR CONSENT (catch_all, at start AND now: catchAllConsent) on top of this app's opt-in, so one app can't
 			// claim "everything else" in a shared namespace without the root of trust agreeing.
 			nsLabel := name
 			if nsLabel == "" {
 				nsLabel = "default (edge.base_domain " + bd.Domain + ")"
 			}
 			if bd.DNS01 == nil {
-				return "", fmt.Errorf(`edge route subdomain "*" needs dns01 on namespace %s (one wildcard certificate): config.yaml edge`, nsLabel)
+				return "", fmt.Errorf(`edge route subdomain "*" needs dns01 on namespace %s (one wildcard certificate): edge.base_domains (config.yaml or the dashboard settings)`, nsLabel)
 			}
-			if !bd.CatchAll {
-				return "", fmt.Errorf(`edge route subdomain "*" on namespace %s needs operator consent: set catch_all: true on that namespace in config.yaml edge`, nsLabel)
+			if !s.catchAllConsent(bd.Domain) {
+				return "", fmt.Errorf(`edge route subdomain "*" on namespace %s needs operator consent: set catch_all: true on that namespace in edge.base_domains (config.yaml or the dashboard settings)`, nsLabel)
 			}
 			return "*." + bd.Domain, nil
 		}
@@ -369,11 +369,11 @@ func (s *Server) applyRoutes(ctx context.Context, project string, def *definitio
 				bd, ok := s.cfg.BaseDomainByApex(apex)
 				switch {
 				case !ok:
-					return fmt.Errorf("catch-all route %q targets apex %q, which is not a declared namespace in config.yaml edge.base_domains", host, apex)
+					return fmt.Errorf("catch-all route %q targets apex %q, which is not a declared namespace in edge.base_domains (config.yaml or the dashboard settings)", host, apex)
 				case bd.DNS01 == nil:
-					return fmt.Errorf("catch-all route %q needs dns01 on namespace %q (one wildcard certificate): config.yaml edge", host, apex)
-				case !bd.CatchAll:
-					return fmt.Errorf("catch-all route %q needs operator consent: set catch_all: true on namespace %q in config.yaml edge", host, apex)
+					return fmt.Errorf("catch-all route %q needs dns01 on namespace %q (one wildcard certificate): edge.base_domains (config.yaml or the dashboard settings)", host, apex)
+				case !s.catchAllConsent(apex):
+					return fmt.Errorf("catch-all route %q needs operator consent: set catch_all: true on namespace %q in edge.base_domains (config.yaml or the dashboard settings)", host, apex)
 				}
 				// One catch-all per namespace, server-wide (any path): a second app claiming the
 				// namespace's "everything else" is refused, naming both apps.

@@ -39,6 +39,7 @@
 - Reference
   - [config.yaml reference](host-file.md)
   - [Checking and editing config.yaml](config-editing.md)
+  - [Dashboard settings](settings.md)
   - [Command-line reference](cli.md)
   - [The HTTP API](api.md)
   - [Architecture](architecture.md)

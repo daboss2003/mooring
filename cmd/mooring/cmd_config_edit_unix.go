@@ -77,6 +77,7 @@ func cmdConfigEdit(args []string) error {
 		},
 		runEditor:    runConfigEditor,
 		parse:        config.ParseNamed,
+		settings:     readSettingsReadOnly,
 		groupID:      lookupGroupID,
 		serveRefusal: servePermsRefusal,
 		saveTerm:     saveTerminal,
@@ -131,8 +132,12 @@ type configEdit struct {
 	euid        func() int
 	interactive func() bool
 	runEditor   func(ctx context.Context, file string) error
-	parse       func(raw []byte, file string) (*config.Config, error)
-	groupID     func(name string) (gid int, ok bool)
+	// parse is the file phase (config.ParseNamed).
+	parse func(raw []byte, file string) (*config.Config, error)
+	// settings reads the stored dashboard settings of the installation a file describes, read-only
+	// (readSettingsReadOnly). nil: none are read, and a file is judged by parse alone.
+	settings func(ctx context.Context, file *config.Config) settingsState
+	groupID  func(name string) (gid int, ok bool)
 	// serveRefusal: why serve refuses the installed file for its owner or mode (nil func: not asked).
 	serveRefusal func(path string) error
 	// saveTerm remembers the terminal's settings and returns what puts them back (nil: nothing to do).
@@ -265,17 +270,68 @@ func (e *configEdit) run(ctx context.Context) error {
 			}
 			return nil
 		}
-		newCfg, perr := e.parse(edited, e.path)
+		newCfg, st, perr := e.check(ctx, edited)
 		if perr == nil {
-			return e.install(dir, base, tmp, target, edited, newCfg)
+			e.settingsNote(st)
+			return e.install(dir, base, tmp, target, edited, newCfg, st)
 		}
 		fmt.Fprintln(e.out, strings.TrimRight(refusalText(perr), "\n"))
-		fmt.Fprintf(e.out, "\nThe edited file is refused; %s was not changed.\n", e.path)
+		if st.doc() != nil {
+			fmt.Fprintf(e.out, "\nThe edited file is refused together with the dashboard settings (%s); %s was not changed.\n", settingsVersionText(st), e.path)
+		} else {
+			if st.Tampered {
+				fmt.Fprintf(e.out, "note: %s\n", tamperedEditNote(st))
+			}
+			fmt.Fprintf(e.out, "\nThe edited file is refused; %s was not changed.\n", e.path)
+		}
 		// Intentional: no "install anyway". A file serve refuses must never reach the service's path.
 		if e.ask("(e)dit again / (x) discard: ", "ex") != 'e' {
 			return &exitError{code: 1, err: fmt.Errorf("edit discarded; %s was not changed", e.path)}
 		}
 	}
+}
+
+// check judges raw as the service would start with it: the file phase (parse), then, with
+// e.settings, the effective config with the stored dashboard settings of the installation raw
+// describes (its data_dir and keys), read-only. So an edit that removes a key the dashboard
+// settings supply is accepted, and one that makes the two together invalid is refused.
+func (e *configEdit) check(ctx context.Context, raw []byte) (*config.Config, settingsState, error) {
+	file, err := e.parse(raw, e.path)
+	if err != nil || e.settings == nil {
+		return file, settingsState{}, err
+	}
+	st := e.settings(ctx, file)
+	cfg, err := e.effectiveWith(raw, st)
+	return cfg, st, err
+}
+
+// effectiveWith is raw's config with the stored settings st, as check judges it. Settings that
+// could not be read leave the file phase's verdict (as in `config check`): judging the file without
+// them would refuse a file that leaves a key to them.
+func (e *configEdit) effectiveWith(raw []byte, st settingsState) (*config.Config, error) {
+	if e.settings == nil || st.ReadErr != nil {
+		return e.parse(raw, e.path)
+	}
+	cfg, _, err := config.Effective(raw, st.doc(), e.path)
+	return cfg, err
+}
+
+// settingsNote says, before an install, when the edit was not judged with the stored settings.
+func (e *configEdit) settingsNote(st settingsState) {
+	switch {
+	case st.Tampered:
+		fmt.Fprintf(e.out, "note: %s\n", tamperedEditNote(st))
+	case st.ReadErr != nil:
+		fmt.Fprintf(e.out, "note: the dashboard settings could not be read (%s), so the edit was checked without them; check the result: %s\n", settingsReadErrText(st.ReadErr), checkCommand)
+	}
+}
+
+// tamperedEditNote is what `config edit` says about stored settings that fail their check.
+func tamperedEditNote(st settingsState) string {
+	if st.KeyMismatch {
+		return settingsKeyMismatchText + ", so the stored settings (" + settingsVersionText(st) + ") can't be checked with it, and the edit was checked with config.yaml and the defaults alone; the service will not start with this key (to fix: " + settingsKeyMismatchFix + ")"
+	}
+	return settingsTamperedText + " (" + settingsVersionText(st) + "), so the edit was checked with config.yaml and the defaults alone, as the service runs (to fix: " + settingsRecoverFix + ")"
 }
 
 // checkEditDir refuses a directory in which someone other than this user could swap names.
@@ -569,8 +625,9 @@ func readCapped(f *os.File) ([]byte, error) {
 }
 
 // install puts the checked bytes in place. The file at the path is always complete: the old one
-// until the rename, the new one after it.
-func (e *configEdit) install(dir, base, editCopy string, t *editTarget, edited []byte, newCfg *config.Config) error {
+// until the rename, the new one after it. st is the stored settings newCfg was judged with; the
+// previous file is judged with the same ones, so the advice lists only what the edit changed.
+func (e *configEdit) install(dir, base, editCopy string, t *editTarget, edited []byte, newCfg *config.Config, st settingsState) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	// A signal's handler has removed the copies, released the lock and said the file was not
@@ -668,7 +725,7 @@ func (e *configEdit) install(dir, base, editCopy string, t *editTarget, edited [
 		return nil
 	}
 	fmt.Fprintf(e.out, "%s installed; the previous file is kept as %s\n", e.path, lastGoodPath(e.path))
-	oldCfg, oerr := e.parse(t.content, e.path)
+	oldCfg, oerr := e.effectiveWith(t.content, st)
 	if oerr != nil {
 		fmt.Fprintf(e.out, "The previous file did not load, so what changed is not known. To apply:\n  restart (%s)\n", restartCommand)
 		return nil

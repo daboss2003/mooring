@@ -427,8 +427,7 @@ func (s *Server) handleReclaimDisk(w http.ResponseWriter, r *http.Request) {
 		_ = s.audit.Log(auditCtx, audit.Event{Actor: actor, IP: peer, Action: "disk_reclaim", Outcome: audit.Error, Level: audit.Security, Detail: err.Error()})
 		return
 	}
-	if s.cfg.Server.BuildCacheGCOn() {
-		keep := s.cfg.Server.BuildCacheKeepSize()
+	if gcOn, keep := s.buildCacheKeep(); gcOn {
 		emit("$ docker builder prune   (keeping " + keep + " of recent cache)")
 		if err := s.runner.PruneBuildCache(ctx, keep, emit); err != nil {
 			emit("build-cache prune skipped: " + err.Error())

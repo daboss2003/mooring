@@ -31,10 +31,26 @@ edge:
   acme_ca: "https://acme.example/directory"
 `
 
+// corpusVerdictChanges are the corpus files whose verdict changed on purpose, by index in
+// testdata/accept_reject_corpus.json: the new verdict and why. v0.37.0 (dashboard settings): the
+// file phase leaves to the effective config a Movable key config.yaml doesn't set and the rules that
+// need one (effective.go); Effective with no settings still refuses each of these.
+var corpusVerdictChanges = map[int]struct {
+	accept bool
+	why    string
+}{
+	3:  {true, "edge.acme_email missing: a required Movable key the dashboard settings may set"},
+	6:  {true, "edge.acme_email and edge.acme_ca missing: required Movable keys the dashboard settings may set"},
+	27: {true, "edge.catch_all without edge.dns01: the file doesn't set edge.dns01, the dashboard settings may"},
+	46: {true, "edge.client_ip_header without edge.trusted_proxies: the file doesn't set edge.trusted_proxies, the dashboard settings may"},
+	77: {true, "admin.subdomain without edge.base_domain: the file doesn't set edge.base_domain, the dashboard settings may"},
+}
+
 // The loader is the root-of-trust gate: readable errors must not move one file across the
 // accept/refuse line. The corpus is every input this package's tests gave Parse at 1c6271d (the
 // last commit before diagnostics) plus files the strict decode refuses, with the verdict that
-// commit's Parse gave. Never regenerate it from the current code.
+// commit's Parse gave. Never regenerate it from the current code: a deliberate change of verdict is
+// an entry of corpusVerdictChanges, and any other change fails.
 func TestParseAcceptRejectUnchanged(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("testdata", "accept_reject_corpus.json"))
 	if err != nil {
@@ -54,12 +70,24 @@ func TestParseAcceptRejectUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for i, ch := range corpusVerdictChanges {
+		if i < 0 || i >= len(corpus) || corpus[i].Accept == ch.accept {
+			t.Errorf("corpusVerdictChanges[%d] changes no verdict of the corpus", i)
+		}
+	}
 	accepted := 0
-	for _, c := range corpus {
+	for i, c := range corpus {
 		y := strings.ReplaceAll(strings.ReplaceAll(c.YAML, "@BASE@", corpusBase), "@HASH@", hash)
 		cfg, err := Parse([]byte(y))
-		if (err == nil) != c.Accept {
-			t.Errorf("accept = %v, was %v before diagnostics (err: %v):\n%s", err == nil, c.Accept, err, c.YAML)
+		want := c.Accept
+		if ch, ok := corpusVerdictChanges[i]; ok {
+			want = ch.accept
+			if _, _, eerr := Effective([]byte(y), nil, "config.yaml"); eerr == nil {
+				t.Errorf("corpus %d (%s): Effective with no settings accepts it", i, ch.why)
+			}
+		}
+		if (err == nil) != want {
+			t.Errorf("corpus %d: accept = %v, want %v (err: %v):\n%s", i, err == nil, want, err, c.YAML)
 			continue
 		}
 		if err == nil {
@@ -317,7 +345,9 @@ func TestRepeatedLabel(t *testing.T) {
 // builds a new secState from ip_allowlist, trust_proxy, trusted_proxies, auth and users (and serve
 // pushes ip_allowlist to the edge), and the SIGHUP handler in cmd/mooring/cmd_serve.go swaps the
 // retention policy. Add a key here only together with the code that re-reads it on a reload:
-// telling an operator "reload" for a key that needs a restart leaves the old value running.
+// telling an operator "reload" for a key that needs a restart leaves the old value running. Below
+// the top level, a dashboard setting applied live (SettingLive) is applied by a reload too
+// (TestCfgApplyModeLiveKeys).
 func TestApplyModeReloadSet(t *testing.T) {
 	wantReload := []string{"auth", "ip_allowlist", "retention", "trust_proxy", "trusted_proxies", "users"}
 	var got []string
@@ -346,7 +376,7 @@ func TestApplyModeReloadSet(t *testing.T) {
 		"auth.totp_secret": ApplyReload, "users[1].role": ApplyReload, "retention.interval": ApplyReload, "ip_allowlist[0]": ApplyReload,
 		"edge.base_domains": ApplyRestart, "edge.trusted_proxies": ApplyRestart, "admin.hostname": ApplyRestart,
 		"encryption_key": ApplyRestart, "bind_addr": ApplyRestart, "alerting.enabled": ApplyRestart,
-		"security_logs.response.mode": ApplyRestart, "session.idle_timeout": ApplyRestart,
+		"security_logs.response.mode": ApplyRestart, "session.idle_timeout": ApplyReload, "session.absolute_timeout": ApplyRestart,
 		"": ApplyRestart, "no_such_key": ApplyRestart, "authx": ApplyRestart, "retention_extra.x": ApplyRestart,
 	} {
 		if got := ApplyMode(path); got != want {
@@ -379,10 +409,10 @@ func TestDiffApply(t *testing.T) {
 		"trust_proxy: true\ntrusted_proxies: [\"192.0.2.1\"]\n")
 	updated.IPAllowlist = append(updated.IPAllowlist, "198.51.100.7")
 	reload, restart := DiffApply(old, updated)
-	if want := []string{"ip_allowlist", "retention", "trust_proxy", "trusted_proxies", "users"}; !reflect.DeepEqual(reload, want) {
+	if want := []string{"ip_allowlist", "retention", "session.idle_timeout", "trust_proxy", "trusted_proxies", "users"}; !reflect.DeepEqual(reload, want) {
 		t.Errorf("reload = %v, want %v", reload, want)
 	}
-	if want := []string{"admin", "alerting.enabled", "edge.base_domain", "edge.l4_enabled", "security_logs.response", "server.disk_gc_enabled", "server.start_gate", "session"}; !reflect.DeepEqual(restart, want) {
+	if want := []string{"admin", "alerting.enabled", "edge.base_domain", "edge.l4_enabled", "security_logs.response", "server.disk_gc_enabled", "server.start_gate.max_wait"}; !reflect.DeepEqual(restart, want) {
 		t.Errorf("restart = %v, want %v", restart, want)
 	}
 	// Symmetric, and only what the file says counts: derived state and load warnings are not keys.
@@ -438,9 +468,13 @@ func TestRefusalErrorShapes(t *testing.T) {
 	if len(d.Problems) != 3 {
 		t.Errorf("problems: %+v", d.Problems)
 	}
-	// A problem about a key the file doesn't have is placed at its nearest parent.
-	d = diagnosticsOf(t, strings.Replace(validYAML(t, ""), "  acme_email: \"ops@example.com\"\n", "", 1))
-	if got, want := d.Error(), "config.yaml:9:1: edge.acme_email: required in managed mode (ACME contact); fail-closed"; got != want {
+	// A problem about a key the file doesn't have is placed at its nearest parent. (Since v0.37.0 a
+	// missing ACME key is the effective config's to refuse: the dashboard settings may set it.)
+	_, _, err := Effective([]byte(strings.Replace(validYAML(t, ""), "  acme_email: \"ops@example.com\"\n", "", 1)), nil, "config.yaml")
+	if !errors.As(err, &d) {
+		t.Fatalf("missing key: %v", err)
+	}
+	if got, want := d.Error(), "config.yaml:9:1: edge.acme_email: required in managed mode (ACME contact); fail-closed (set it in config.yaml or in the dashboard settings)"; got != want {
 		t.Errorf("missing key:\n got %q\nwant %q", got, want)
 	}
 	// A file the strict decode refuses.

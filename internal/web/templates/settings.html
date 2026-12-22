@@ -1,0 +1,134 @@
+{{template "top" .}}
+{{template "nav" .}}
+<main class="wrap">
+  <h1>Settings</h1>
+  {{template "settings_subnav" "settings"}}
+  {{with .Set}}
+  {{if .Unavailable}}
+  <div class="notice" role="status">{{.Unavailable}}</div>
+  {{else}}
+  <p class="muted">Change the settings that config.yaml leaves unset. A value set in config.yaml always wins and is read-only here. Clear a field to go back to the default. Settings marked <span class="badge badge-warn">security</span> ask for your password and 2FA code.</p>
+  {{if .Flash}}<div class="notice" role="status" id="settings-flash">{{.Flash}}</div>{{end}}
+  {{if .Err}}<div class="error" role="alert" id="settings-error">{{.Err}}</div>{{end}}
+  {{if .Tampered}}<div class="error" role="alert" id="settings-tampered">The stored settings fail their integrity check. Mooring runs on config.yaml and the defaults. See <code>sudo mooring settings verify</code>. Nothing can be saved or restored until it is resolved.</div>{{end}}
+  {{if .StartedBad}}<div class="notice notice-warn" role="status" id="settings-started-tampered">Mooring started while the stored settings failed their integrity check. Settings that apply at a restart come from config.yaml and the defaults until the next restart; audit retention, app backup pruning and security-log retention stay paused until then.</div>{{end}}
+  {{if .Blocked}}<div class="notice notice-warn" role="status" id="settings-blocked">{{.Blocked}}</div>{{end}}
+  {{if eq .Lock "security"}}<div class="notice" role="status" id="settings-lock">settings_lock: security is set in config.yaml, so settings marked security are read-only here.</div>{{end}}
+  {{if .Problems}}<div class="error" role="alert">The current settings don't make a valid configuration. The service keeps running with what it started with.
+    <ul class="checks">{{range .Problems}}<li>{{.}}</li>{{end}}</ul></div>{{end}}
+  {{if .VersionAt}}<p class="muted small">Version {{.Version}}, saved {{template "ts" .VersionAt}} by {{.VersionBy}}. <a href="/settings/history">History</a> · <a href="/settings/export.yaml">Export as YAML</a></p>{{end}}
+
+  {{if .Pending}}{{template "settings_restart" .}}{{end}}
+
+  {{range .Sections}}
+  <section class="panel" id="{{.ID}}">
+    <h2><span>{{.Title}}</span></h2>
+    {{if .Err}}<div class="error" role="alert">{{.Err}}</div>{{end}}
+    <form method="post" action="/settings/{{.ID}}">
+      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+      <input type="hidden" name="version" value="{{$.Set.Version}}">
+      <div class="table-scroll"><table class="grid settings-grid">
+        <thead><tr><th>Setting</th><th>In force</th><th>Set in</th><th>Change</th></tr></thead>
+        <tbody>
+          {{range .Rows}}
+          <tr id="row-{{.Path}}">
+            <td class="wrap-cell"><label for="f-{{.Path}}"><strong>{{.Label}}</strong></label>{{if .Security}} <span class="badge badge-warn">security</span>{{end}}
+              <div class="mono small muted">{{.Path}}</div></td>
+            <td class="wrap-cell"><span class="mono">{{.Value}}</span>
+              {{if .Running}}<div class="small"><span class="pill pill-warn">restart</span> <span class="muted">running {{.Running}} until then</span></div>{{end}}
+              <div class="small muted">{{if eq .Apply "now"}}Applies now{{else if eq .Apply "revoke"}}Turning it off applies now, turning it on at the next restart{{else}}Applies at the next restart{{end}}</div></td>
+            <td>{{if eq .Source "file"}}<span class="chip">config.yaml{{if .Line}}, line {{.Line}}{{end}}</span>{{if .Overridden}}<div class="small muted">overrides the dashboard value</div>{{end}}
+              {{else if eq .Source "dashboard"}}<span class="chip">dashboard</span>
+              {{else}}<span class="badge badge-muted">default</span>{{end}}</td>
+            <td class="wrap-cell settings-field">
+              {{if .Editable}}
+                {{if or (eq .Kind "bool") (eq .Kind "dns01")}}
+                <select id="f-{{.Path}}" name="{{.Field}}">{{range .Options}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}</select>
+                {{else if eq .Kind "proxies"}}
+                <input type="hidden" name="{{.Field}}" value="off">
+                <div class="check"><input type="checkbox" id="f-{{.Path}}" name="{{.Field}}" value="on"{{if .Input}} checked{{end}}><label for="f-{{.Path}}">Behind Cloudflare</label></div>
+                {{else if eq .Kind "domains"}}
+                <textarea id="f-{{.Path}}" name="{{.Field}}" rows="6" spellcheck="false" placeholder="- name: staging&#10;  domain: staging.example.com">{{.Input}}</textarea>
+                {{else if eq .Kind "list"}}
+                <textarea id="f-{{.Path}}" name="{{.Field}}" rows="3" spellcheck="false" placeholder="default">{{.Input}}</textarea>
+                {{else if eq .Kind "int"}}
+                <input type="text" id="f-{{.Path}}" name="{{.Field}}" value="{{.Input}}" inputmode="numeric" maxlength="12" autocomplete="off" placeholder="default" class="w-num-lg">
+                {{else}}
+                <input type="text" id="f-{{.Path}}" name="{{.Field}}" value="{{.Input}}" maxlength="4096" autocomplete="off" spellcheck="false" placeholder="{{if .Masked}}stored value kept{{else if eq .Kind "duration"}}default, e.g. 30m{{else}}default{{end}}">
+                {{end}}
+                {{if .Masked}}<div class="check"><input type="checkbox" id="u-{{.Path}}" name="unset" value="{{.Path}}"><label for="u-{{.Path}}">Remove the dashboard value</label></div>{{end}}
+              {{else}}
+                {{if .Why}}<span class="small muted">{{.Why}}</span>{{end}}
+                {{if .CanUnset}}<div class="check"><input type="checkbox" id="f-{{.Path}}" name="unset" value="{{.Path}}"><label for="f-{{.Path}}">Remove the dashboard value</label></div>{{end}}
+              {{end}}
+              {{range .Problems}}<div class="error small" role="alert">{{.}}</div>{{end}}
+              {{if and .Editable .Help}}<div class="small muted">{{.Help}}</div>{{end}}
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table></div>
+      {{if .Editable}}
+      <div class="stack mt1">
+        {{if .MoveSub}}
+        <label>If you change the base domain, the dashboard moves to {{.MoveSub}}.&lt;new base domain&gt; at the next restart. Type that address to confirm
+          <input type="text" name="confirm_host" autocomplete="off" spellcheck="false" placeholder="{{.MoveSub}}.example.com"></label>
+        {{end}}
+        {{if .Security}}
+          {{if $.Set.Has2FA}}
+          <div class="kv-row">
+            <label>Your password <span class="muted small">(for security settings)</span>
+              <input type="password" name="password" autocomplete="current-password"></label>
+            <label>2FA code
+              <input type="text" name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]*" maxlength="8"></label>
+          </div>
+          {{else}}
+          <p class="muted small">Set up two-factor sign-in to change security settings. The other settings in this section can be saved.</p>
+          {{end}}
+        {{end}}
+        <div><button type="submit" class="btn btn-primary">Save {{.Title}}</button></div>
+      </div>
+      {{end}}
+    </form>
+  </section>
+  {{end}}
+
+  {{if not .Pending}}{{if .CanRestart}}{{template "settings_restart" .}}{{end}}{{end}}
+  {{end}}
+  {{end}}
+</main>
+{{template "bottom" .}}
+
+{{/* The Settings pages' tabs; the argument is the active one: "settings" or "history". */}}
+{{define "settings_subnav"}}
+<nav class="subnav" aria-label="Settings">
+  <a href="/settings"{{if eq . "settings"}} class="active" aria-current="page"{{end}}>Settings</a>
+  <a href="/settings/history"{{if eq . "history"}} class="active" aria-current="page"{{end}}>History</a>
+</nav>
+{{end}}
+
+{{/* The restart panel (a settingsView; $.CSRFToken is not in scope, so the form takes .Token). */}}
+{{define "settings_restart"}}
+<section class="panel" id="restart">
+  <h2><span>{{if .Pending}}Waiting for a restart{{else}}Restart Mooring{{end}}</span>{{if .Pending}} <span class="pill pill-warn">{{len .Pending}} {{if eq (len .Pending) 1}}change{{else}}changes{{end}}</span>{{end}}</h2>
+  {{if .Pending}}<p>{{len .Pending}} {{if eq (len .Pending) 1}}change applies{{else}}changes apply{{end}} at the next restart: {{range $i, $p := .Pending}}{{if $i}}, {{end}}{{$p}}{{end}}.</p>{{end}}
+  {{if .CanRestart}}
+    {{if .Has2FA}}
+    <form method="post" action="/settings/restart" class="stack" data-confirm="Restart Mooring now? The dashboard is unavailable for a few seconds.">
+      <input type="hidden" name="csrf_token" value="{{.Token}}">
+      <div class="kv-row">
+        <label>Your password
+          <input type="password" name="password" autocomplete="current-password" required></label>
+        <label>2FA code
+          <input type="text" name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]*" maxlength="8" required></label>
+      </div>
+      <div><button type="submit" class="btn btn-primary">Restart Mooring</button></div>
+    </form>
+    {{else}}
+    <p class="muted">Set up two-factor sign-in to restart Mooring from the dashboard, or run <code>sudo systemctl restart mooring</code> on the server.</p>
+    {{end}}
+  {{else}}
+  <p class="muted">Run <code>sudo systemctl restart mooring</code> on the server.</p>
+  {{end}}
+</section>
+{{end}}

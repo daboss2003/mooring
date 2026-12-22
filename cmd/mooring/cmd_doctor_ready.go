@@ -35,27 +35,29 @@ import (
 // running service with nothing listening on the edge's ports, a dashboard hostname whose path
 // through the edge fails, and a bucket that is missing or refuses the key. Everything else warns.
 
-// readinessChecks runs them in the order doctor prints them. cfg nil (config.yaml not loaded):
-// the checks that read the config are replaced by one skip line.
-func readinessChecks(cfg *config.Config) []result {
+// readinessChecks runs them in the order doctor prints them. cfg is the effective config
+// (config.yaml with the dashboard settings); nil (config.yaml not loaded): the checks that read the
+// config are replaced by one skip line. src (nil: not known) says where each Movable key's value
+// comes from, for the fixes that name where to change one.
+func readinessChecks(cfg *config.Config, src config.Sources) []result {
 	svcLine, svc := checkServiceState()
 	out := []result{svcLine}
 	if cfg == nil {
 		out = append(out, result{"readiness", "skip", "config.yaml was not loaded: the hostname, DNS record, edge port, dashboard, backup and S3 bucket checks were not run", ""})
 	} else {
-		out = append(out, hostnameResults(cfg)...)
-		out = append(out, checkDNSRecords(cfg)...)
+		out = append(out, hostnameResults(cfg, src)...)
+		out = append(out, checkDNSRecords(cfg, src)...)
 		out = append(out, checkEdgePorts(cfg, svc))
 		if x, ok := checkDashboard(cfg, svc); ok {
 			out = append(out, x)
 		}
 	}
-	out = append(out, checkMemory(cfg))
+	out = append(out, checkMemory(cfg, src))
 	if x, ok := fail2banResult(fail2banInstalled()); ok {
 		out = append(out, x)
 	}
 	if cfg != nil {
-		out = append(out, backupsResult(cfg))
+		out = append(out, backupsResult(cfg, src))
 		out = append(out, checkS3Buckets(cfg)...)
 	}
 	return out
@@ -225,10 +227,20 @@ func repeatedLabelWarning(host string) string {
 	return "the dashboard hostname is " + host + ": admin.subdomain repeats the first label of edge.base_domain (if that is not meant, set edge.base_domain to the domain without it)"
 }
 
-// hostnameResults lists the hostnames config.yaml makes the edge request certificates for, and
-// warns about a repeated first label. No line when the config names none (app routes add their
-// own, which only the running service knows) or with edge.mode external.
-func hostnameResults(cfg *config.Config) []result {
+// repeatedLabelText is repeatedLabelWarning, saying where edge.base_domain is changed when the
+// dashboard settings set it (src; nil: not known).
+func repeatedLabelText(host string, src config.Sources) string {
+	if setInDashboardNote(src, "edge.base_domain") == "" {
+		return repeatedLabelWarning(host)
+	}
+	return "the dashboard hostname is " + host + ": admin.subdomain repeats the first label of edge.base_domain, which is set in the dashboard settings (if that is not meant, set edge.base_domain to the domain without it there: " + settingsSetHow + ")"
+}
+
+// hostnameResults lists the hostnames the effective config makes the edge request certificates
+// for, and warns about a repeated first label. No line when the config names none (app routes add
+// their own, which only the running service knows) or with edge.mode external. src (nil: not known)
+// says where each Movable key's value comes from.
+func hostnameResults(cfg *config.Config, src config.Sources) []result {
 	if cfg.Edge.Mode == config.EdgeExternal {
 		return nil
 	}
@@ -237,7 +249,7 @@ func hostnameResults(cfg *config.Config) []result {
 		out = append(out, result{"hostnames", "ok", certHostnamesHeader + "\n" + strings.Join(certHostnameLines(names), "\n"), ""})
 	}
 	if host, ok := cfg.RepeatedLabel(); ok {
-		out = append(out, result{"hostnames", "warn", repeatedLabelWarning(host), ""})
+		out = append(out, result{"hostnames", "warn", repeatedLabelText(host, src), ""})
 	}
 	return out
 }
@@ -269,7 +281,7 @@ type dnsAnswer struct {
 // it (the dashboard may never sit on an apex, and the names under it belong to app routes, which
 // only the running service knows), and a made-up label would be a lookup of a name the operator
 // never configured.
-func checkDNSRecords(cfg *config.Config) []result {
+func checkDNSRecords(cfg *config.Config, src config.Sources) []result {
 	if cfg.Edge.Mode != config.EdgeManaged || !cfg.AdminExposed() {
 		return nil
 	}
@@ -279,7 +291,7 @@ func checkDNSRecords(cfg *config.Config) []result {
 		return []result{{"dns record", "skip", "could not read this server's network interfaces, so DNS records were not compared", ""}}
 	}
 	addrs, err := lookupHostAddrs(host)
-	return []result{dnsRecordResult(host, true, dnsAnswer{addrs, err}, local, edge.CDNRanges(), hasCloudflarePreset(cfg), hostUsesDNS01(cfg, host))}
+	return []result{dnsRecordResult(host, true, dnsAnswer{addrs, err}, local, edge.CDNRanges(), hasCloudflarePreset(cfg), hostUsesDNS01(cfg, host), src)}
 }
 
 // localAddrs is this server's interface addresses a public DNS record can point at: not loopback,
@@ -336,11 +348,11 @@ func hostUsesDNS01(cfg *config.Config, host string) bool {
 // dnsRecordResult maps one hostname's lookup to doctor's line. local is this server's interface
 // addresses, cdn the CDN ranges Mooring ships (Cloudflare's); cfPreset: edge.trusted_proxies lists
 // cloudflare; dns01: the name's certificate is a DNS-01 wildcard; dashboard: host is the dashboard
-// hostname.
+// hostname; src (nil: not known): where edge.trusted_proxies comes from.
 // Intentional: a name that resolves somewhere else is a warn, never a fail. Behind a cloud
 // provider's NAT the public address is on no interface of the server, so doctor can't tell that
 // case from a wrong record.
-func dnsRecordResult(host string, dashboard bool, ans dnsAnswer, local []netip.Addr, cdn []netip.Prefix, cfPreset, dns01 bool) result {
+func dnsRecordResult(host string, dashboard bool, ans dnsAnswer, local []netip.Addr, cdn []netip.Prefix, cfPreset, dns01 bool, src config.Sources) result {
 	const name = "dns record"
 	const resolverFix = "check this server's resolver (/etc/resolv.conf), then run doctor again"
 	notFound := result{name, "warn", host + " does not resolve",
@@ -386,9 +398,9 @@ func dnsRecordResult(host string, dashboard bool, ans dnsAnswer, local []netip.A
 		return result{name, "warn", host + " resolves to " + strings.Join(loopback, ", ") + " on this server, a loopback address (an /etc/hosts entry): doctor can't see its public DNS record",
 			"check the public record from another machine: dig +short " + host}
 	case len(viaCDN) > 0:
-		fix := "add cloudflare to edge.trusted_proxies in " + config.DefaultPath + ", then sudo systemctl restart mooring: without it apps see the CDN's address as the client address (docs/edge-proxies-and-load-balancing.md, \"Behind a CDN or another proxy\"). "
+		fix := keyFix(src, "edge.trusted_proxies", "add cloudflare to edge.trusted_proxies") + ": without it apps see the CDN's address as the client address (docs/edge-proxies-and-load-balancing.md, \"Behind a CDN or another proxy\"). "
 		if cfPreset {
-			fix = "edge.trusted_proxies lists cloudflare, so apps get the client address from CF-Connecting-IP. "
+			fix = "edge.trusted_proxies" + setInDashboardNote(src, "edge.trusted_proxies") + " lists cloudflare, so apps get the client address from CF-Connecting-IP. "
 		}
 		if dns01 {
 			fix += "Its certificate comes from DNS-01, which needs no request to reach this server."
@@ -758,7 +770,7 @@ var readHostMemory = func() (ram, swap uint64, ok bool) {
 
 // checkMemory compares the host's RAM and swap with the write plane's gate. cfg nil: the default
 // gate, and builds taken as not serial.
-func checkMemory(cfg *config.Config) result {
+func checkMemory(cfg *config.Config, src config.Sources) result {
 	ram, swap, ok := readHostMemory()
 	var floor uint64
 	serial := false
@@ -766,14 +778,15 @@ func checkMemory(cfg *config.Config) result {
 		floor = cfg.Docker.WritePlaneFloorBytes()
 		serial = cfg.Server.BuildsOneAtATime(runtime.NumCPU())
 	}
-	return memoryResult(ram, swap, floor, ok, serial)
+	return memoryResult(ram, swap, floor, ok, serial, src)
 }
 
 // memoryResult maps RAM and swap (bytes) to doctor's line. floor is docker.write_plane_min_mb in
 // bytes, 0 for the default; known: the memory was read; serial: deploys already build one image at
-// a time. Below the gate the write plane is off (dockerexec.WritePlaneGate decides, as in serve);
-// under 2 GiB of RAM + swap the line recommends what is still missing of swap and serial builds.
-func memoryResult(ram, swap, floor uint64, known, serial bool) result {
+// a time; src (nil: not known): where the two keys' values come from. Below the gate the write
+// plane is off (dockerexec.WritePlaneGate decides, as in serve); under 2 GiB of RAM + swap the line
+// recommends what is still missing of swap and serial builds.
+func memoryResult(ram, swap, floor uint64, known, serial bool, src config.Sources) result {
 	const name = "memory"
 	if !known || ram == 0 {
 		return result{name, "skip", "could not read this server's memory", ""}
@@ -785,7 +798,7 @@ func memoryResult(ram, swap, floor uint64, known, serial bool) result {
 			gate = defaultWritePlaneGate
 		}
 		return result{name, "warn", "deploys and builds are disabled below " + strconv.FormatUint(gate>>20, 10) + " MiB of RAM+swap: this server has " + have,
-			swapFix + "; then sudo systemctl restart mooring (or lower docker.write_plane_min_mb in " + config.DefaultPath + " at your own risk)"}
+			swapFix + "; then " + restartCommand + "; or, at your own risk, lower docker.write_plane_min_mb in " + keyWhere(src, "docker.write_plane_min_mb")}
 	}
 	if ram+swap < smallHostMemory {
 		var fix []string
@@ -793,7 +806,7 @@ func memoryResult(ram, swap, floor uint64, known, serial bool) result {
 			fix = append(fix, swapFix)
 		}
 		if !serial {
-			fix = append(fix, "set server.build_concurrency: serial in "+config.DefaultPath+" (one image is built at a time), then sudo systemctl restart mooring")
+			fix = append(fix, keyFix(src, "server.build_concurrency", "set server.build_concurrency: serial (one image is built at a time)"))
 		}
 		if len(fix) > 0 {
 			return result{name, "warn", have + ": image builds can run out of memory on this server", strings.Join(fix, "; ")}
@@ -831,10 +844,18 @@ func s3Where(sc *config.BackupS3) string {
 
 // backupsResult reports whether app data is backed up and whether a copy leaves the server.
 // backups.enabled turns on the scheduled app-data backups; backups.s3, when complete, also gets the
-// daily Mooring-state backup, with backups on or off. The security-log archive is its own line.
-func backupsResult(cfg *config.Config) result {
+// daily Mooring-state backup, with backups on or off. The security-log archive is its own line. src
+// (nil: not known) says where backups.enabled comes from (backups.s3 is config.yaml's only).
+func backupsResult(cfg *config.Config, src config.Sources) result {
 	const name = "backups"
-	const restart = "in " + config.DefaultPath + ", then sudo systemctl restart mooring (docs/backup-and-recovery.md)"
+	const docs = " (docs/backup-and-recovery.md)"
+	const restart = "in " + config.DefaultPath + ", then " + restartCommand + docs
+	enable := keyFix(src, "backups.enabled", "set backups.enabled: true") + docs
+	// enableAndS3 sets both; one sentence when both go in config.yaml.
+	enableAndS3 := "add an S3 bucket as backups.s3 in " + config.DefaultPath + " and " + enable
+	if keyWhere(src, "backups.enabled") == config.DefaultPath {
+		enableAndS3 = "set backups.enabled: true and backups.s3 " + restart
+	}
 	sc := cfg.Backups.S3
 	complete := sc != nil && len(sc.Problems("backups.s3")) == 0
 	switch {
@@ -843,12 +864,12 @@ func backupsResult(cfg *config.Config) result {
 	case cfg.BackupsOn():
 		return result{name, "warn", "backups are kept only on this server: backups.s3 isn't set", "add an S3 bucket as backups.s3 " + restart}
 	case complete:
-		return result{name, "warn", "backups.enabled is false: app data volumes are not backed up (Mooring's own state is uploaded to " + s3Where(sc) + " once a day)",
-			"set backups.enabled: true " + restart}
+		return result{name, "warn", "backups.enabled is false" + setInDashboardNote(src, "backups.enabled") + ": app data volumes are not backed up (Mooring's own state is uploaded to " + s3Where(sc) + " once a day)",
+			enable}
 	case sc != nil:
-		return result{name, "warn", "backups are off and backups.s3 is incomplete: app data volumes and Mooring's own state are not backed up", "set backups.enabled: true and backups.s3 " + restart}
+		return result{name, "warn", "backups are off and backups.s3 is incomplete: app data volumes and Mooring's own state are not backed up", enableAndS3}
 	}
-	return result{name, "warn", "backups are off: app data volumes and Mooring's own state are not backed up", "set backups.enabled: true and backups.s3 " + restart}
+	return result{name, "warn", "backups are off: app data volumes and Mooring's own state are not backed up", enableAndS3}
 }
 
 // --- S3 buckets ---

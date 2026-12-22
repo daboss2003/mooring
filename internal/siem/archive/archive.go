@@ -65,6 +65,8 @@ type Options struct {
 	Alerts    Alerter
 	Log       *slog.Logger
 	Now       func() time.Time
+	// KeepAll: the prune deletes no object for its age (Retention is not applied).
+	KeepAll bool
 	// PreviousKey (optional) is the master key before a rotation: a seal already in the bucket
 	// that authenticates with it still counts as this archiver's own. New seals use Key.
 	PreviousKey []byte
@@ -486,8 +488,11 @@ func (a *Archiver) tempDir(seg store.Segment) (string, error) {
 // prune deletes this server's objects (its Box and every box name the store wrote under, so a
 // renamed server's old objects go too) whose hour ended more than Retention ago and that the
 // bucket last modified before then too (so a host clock running ahead, or an old hour uploaded
-// late, deletes nothing early). It reports whether the listing worked.
+// late, deletes nothing early). It reports whether the listing worked. With KeepAll it deletes nothing.
 func (a *Archiver) prune(ctx context.Context, now time.Time) bool {
+	if a.opt.KeepAll {
+		return true
+	}
 	ours := map[string]bool{a.opt.Box: true}
 	if boxes, err := a.st.Boxes(); err != nil {
 		a.opt.Log.Warn("security-log archive: listing this server's box names; pruning only "+a.opt.Box, "err", err)

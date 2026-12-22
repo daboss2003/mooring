@@ -232,7 +232,7 @@ func TestMergeAndAliasNeverShowTheFile(t *testing.T) {
 			sem.Semantic([]byte(raw), ps, cause, o)
 			if ix, err := NewIndex([]byte(raw)); err == nil {
 				for _, path := range semanticPaths {
-					if _, _, via, ok := ix.lookup(path); ok && via != (Pos{}) {
+					if _, _, via, ok, _ := ix.lookup(path); ok && via != (Pos{}) {
 						through++
 					}
 				}

@@ -104,7 +104,7 @@ func TestCheckCaddyBuild(t *testing.T) {
 		if x, ok := checkCaddyBuild(cfg); ok {
 			t.Fatalf("got %+v", x)
 		}
-		if rep := preflight(false, cfg, false); rep.state("caddy build") != "" {
+		if rep := preflight(false, cfg, nil, false); rep.state("caddy build") != "" {
 			t.Errorf("preflight has a caddy build line: %q", rep.state("caddy build"))
 		}
 	})
@@ -129,7 +129,7 @@ func TestCheckCaddyBuild(t *testing.T) {
 		if !ok || x != want {
 			t.Fatalf("got %+v, %v; want %+v", x, ok, want)
 		}
-		rep := preflight(false, cfg, false)
+		rep := preflight(false, cfg, nil, false)
 		if rep.state("caddy build") != "ok" {
 			t.Errorf("preflight: caddy build = %q", rep.state("caddy build"))
 		}
@@ -152,7 +152,7 @@ func TestCheckCaddyBuild(t *testing.T) {
 			t.Fatalf("got %+v, %v\nwant detail %q\nwant fix    %q", x, ok, wantDetail, wantFix)
 		}
 		noKeyMaterial(t, "the doctor line", x.detail+x.fix, cfg)
-		rep := preflight(false, cfg, false)
+		rep := preflight(false, cfg, nil, false)
 		if rep.state("caddy build") != "fail" || doctorExit(rep) == nil {
 			t.Errorf("preflight: caddy build = %q, exit = %v; want fail and exit 1", rep.state("caddy build"), doctorExit(rep))
 		}

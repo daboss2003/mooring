@@ -143,6 +143,17 @@ func (g *Gate) Config() Config {
 	return g.cfg
 }
 
+// SetLive sets the keys of server.start_gate that apply without a restart: enabled and max_settle
+// (a dashboard save, a SIGHUP). A maxSettle of 0 or less keeps the current one.
+func (g *Gate) SetLive(enabled bool, maxSettle time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.cfg.Enabled = enabled
+	if maxSettle > 0 {
+		g.cfg.MaxSettle = maxSettle
+	}
+}
+
 // Observe folds one monitor observation in. Each observation is applied once (a repeated or older
 // one is ignored), so every caller can Observe the snapshot it holds before asking Admit.
 func (g *Gate) Observe(o Observation) {

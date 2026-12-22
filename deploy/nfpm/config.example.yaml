@@ -6,6 +6,8 @@
 #   mooring gen-key        -> encryption_key
 #   mooring hash-password  -> auth.password_hash
 #   mooring gen-totp       -> auth.totp_secret (optional 2FA)
+#
+# The keys in docs/settings.md can also be set on the dashboard's Settings page; a key set here wins.
 
 bind_addr: "127.0.0.1:9000"          # the dashboard binds loopback; the edge fronts it
 
@@ -32,10 +34,19 @@ edge:
   # Off by default.
   # l4_enabled: true
   # l4_nginx_digest: ""               # optional SHA-256 pin of the nginx binary
+  # DNS provider tokens for wildcard certificates (DNS-01). A dns01 block names one with
+  # credential: "<name>"; the dashboard's Settings page offers these names.
+  # dns01_credentials:
+  #   - name: "cloudflare-main"
+  #     provider: "cloudflare"
+  #     api_token: "<your-api-token>"
 
 # admin:
 #   hostname: "admin.example.com"     # Mooring serves the dashboard here over HTTPS, behind
 #                                     # ip_allowlist (add your IP above). Omit to use an SSH tunnel.
+
+# What the dashboard's Settings page may change: none (default), security or all.
+# settings_lock: security             # security: the keys marked security are read-only there
 
 data_dir: "/var/lib/mooring"
 

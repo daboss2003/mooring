@@ -366,18 +366,18 @@ are opt-in:
 server:
   # Self-update + security check — ON by default; set false to stop it contacting GitHub.
   version_check_enabled: false
-  version_check_interval: 6h       # how often to check (default 6h)
+  version_check_interval: 6h       # how often to check (default 6h, 1h–7d)
 
   # App vulnerability scanning — ON by default; set false on a small server if it's too heavy.
   image_scan_enabled: false
-  image_scan_interval: 24h         # how often to re-scan (default 24h); the host scan uses it too
+  image_scan_interval: 24h         # how often to re-scan (default 24h, 1h–30d); the host scan uses it too
 
   # Host vulnerability scanning (OS packages + the binaries Mooring runs) — ON by default.
   host_scan_enabled: false
 
   # Image-update detection for pull-image services — ON by default; set false to disable.
   image_update_check_enabled: false
-  image_update_interval: 24h       # how often to re-check the registry (default 24h)
+  image_update_interval: 24h       # how often to re-check the registry (default 24h, 1h–30d)
 
   # Automatic Docker build-cache reclamation — ON by default. After each build-deploy Mooring
   # runs `docker builder prune --keep-storage` so the generated multi-stage builds' single-use
@@ -394,5 +394,10 @@ server:
     - name: app-logs
       path: /var/log/myapp
 ```
+
+Every key above except `deb_cache_dir` and `file_roots` can also be changed on the dashboard's
+[Settings page](./settings.md#keys). A change to `build_cache_keep_enabled` or `build_cache_keep`
+applies when it is saved on the Settings page, or on `sudo systemctl reload mooring`. A change to
+the other keys applies at the next restart.
 
 The host monitor, top processes, and disk-usage views need no configuration at all.

@@ -24,7 +24,7 @@ func TestDoctorProbesWhenTheUnitIsNotInstalled(t *testing.T) {
 	}
 	probeDashboardListener = func(string) error { return nil }
 
-	got := readinessChecks(cfg)
+	got := readinessChecks(cfg, nil)
 	lines := map[string]result{}
 	for _, r := range got {
 		lines[r.name] = r

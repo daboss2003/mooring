@@ -212,3 +212,30 @@ func TestMaxRowsCapTrimsOldest(t *testing.T) {
 		t.Errorf("expected the oldest security row archived: %v", err)
 	}
 }
+
+// A paused runner deletes nothing, by age or by the row cap, and writes no archive; SetConfig does
+// not end the pause (serve pauses it for the rest of the process while the stored dashboard settings
+// fail their integrity check).
+func TestPausedPassDeletesNothing(t *testing.T) {
+	db := newDB(t)
+	dir := t.TempDir()
+	old := time.Now().Add(-400 * 24 * time.Hour).Unix()
+	for i := 0; i < 5; i++ {
+		insertEvent(t, db, old+int64(i), "old", "security")
+	}
+	cfg := defaultCfg()
+	cfg.EventsMaxRows = 1
+	r := New(db, quietLog(), dir, cfg)
+	r.Pause()
+	r.SetConfig(cfg)
+	n, err := r.Pass(context.Background())
+	if err != nil || n != 0 {
+		t.Fatalf("paused pass: %d pruned, %v", n, err)
+	}
+	if got := countEvents(t, db); got != 5 {
+		t.Errorf("remaining %d, want all 5", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "events-archive.ndjson")); !os.IsNotExist(err) {
+		t.Errorf("a paused pass wrote the archive: %v", err)
+	}
+}

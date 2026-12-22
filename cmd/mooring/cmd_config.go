@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -166,6 +167,9 @@ type configCheckEnv struct {
 	// serviceView judges the file as the service would, for a caller whose own check can't
 	// (root). nil: serviceView.
 	serviceView func(path string) error
+	// effective is the effective phase: the file with the stored dashboard settings, read
+	// read-only (nil: loadEffectiveReadOnly).
+	effective func(ctx context.Context, path string) (*config.Config, config.Sources, settingsState, []byte, error)
 }
 
 // isServiceUser reports that this process runs as the service's user ("mooring"): the unit's
@@ -186,6 +190,8 @@ type configCheckReport struct {
 	Changed       *configCheckChange `json:"changed,omitempty"`
 	// RejectedEdit is the edit `config edit` kept instead of installing, when there is one.
 	RejectedEdit string `json:"rejected_edit,omitempty"`
+	// Settings is what the stored dashboard settings added to the file (v0.37.0).
+	Settings settingsSummary `json:"settings"`
 }
 
 type configCheckCert struct {
@@ -294,11 +300,97 @@ func runConfigCheck(args []string, env configCheckEnv) error {
 		}
 		return &exitError{code: config.ExitInvalid, err: verr, printed: true}
 	}
-	if *quiet || *errorsOnly {
+
+	// The effective phase (v0.37.0): the file with the newest stored dashboard settings, as the
+	// service starts and reloads with them. They are read read-only.
+	effective := env.effective
+	if effective == nil {
+		effective = loadEffectiveReadOnly
+	}
+	ecfg, src, st, raw, eerr := effective(context.Background(), *path)
+	var withoutSettings error // st.ReadErr: the file alone's refusal, which the settings may lift
+	switch {
+	case eerr != nil && configUnreadable(eerr):
+		return unjudged(eerr) // the file went away (or became unreadable) between the two reads
+	case st.ReadErr != nil && !settingsDenied(st):
+		// Not judged (exit 2, like a file that can't be read): the service would not start or reload
+		// with settings it can't read, so the reload this guards must not go ahead.
+		return unjudged(fmt.Errorf("the dashboard settings can't be read (%s): %s was not checked with them, and mooring will not start or reload until they can be", settingsReadErrText(st.ReadErr), *path))
+	case st.ReadErr != nil:
+		// Intentional: settings this user may not read leave the file phase's verdict, with a note. The
+		// file without them would refuse a file that leaves a key to the dashboard settings
+		// (edge.acme_email, say), and the check that guards a reload (the unit's ExecReload) runs as
+		// the service, which reads them.
+		withoutSettings = eerr
+		ecfg, src, eerr = cfg, nil, nil
+	}
+	var docErr error
+	if errors.Is(eerr, config.ErrDocument) {
+		docErr = eerr
+	}
+	sum := summarizeSettings(st, src, docErr)
+	if eerr != nil {
+		hint := ""
+		if docErr != nil {
+			hint = "the stored dashboard settings can't be used: " + settingsRecoverFix
+		}
+		missing := settingsMissingKeys(eerr, src)
+		switch {
+		case *quiet:
+		case *asJSON:
+			fmt.Fprintf(env.stdout, "%s\n", configCheckRefusalJSON(*path, eerr, hint, sum))
+		default:
+			if st.Tampered {
+				fmt.Fprintf(env.stderr, "warning: %s\n", tamperedCheckNote(st, true, missing))
+			}
+			fmt.Fprintln(env.stderr, strings.TrimRight(refusalText(eerr), "\n"))
+			var fix string
+			switch {
+			case hint != "":
+				fix = settingsRecoverFix
+			case len(missing) > 0 && (!st.Tampered || st.KeyMismatch):
+				// (A tampered store's warning above already says it.)
+				fix = noDBMissingFix(st, eerr, missing)
+			case st.NoDB:
+				fix = noDBFileFix
+			}
+			over := overriddenRefusal(raw, st.doc(), *path, eerr, src)
+			if len(over.keys) > 0 {
+				if fix != "" {
+					fix += "; "
+				}
+				fix += settingsUnsetFix(over.keys)
+			}
+			if fix != "" {
+				fmt.Fprintf(env.stderr, "To fix it: %s\n", fix)
+			}
+			switch {
+			case over.start != nil:
+				// Intentional: still a refusal (exit 78) though the service starts with it. The unit's
+				// ExecReload runs this check, and a reload refuses such a value (owner decision).
+				fmt.Fprintf(env.stderr, "\n%s is refused together with the dashboard settings (%s): mooring starts with them (it logs an error), but will not reload with them.\n", *path, settingsVersionText(st))
+			case st.doc() != nil:
+				fmt.Fprintf(env.stderr, "\n%s is refused together with the dashboard settings (%s): mooring will not start or reload with them.\n", *path, settingsVersionText(st))
+			default:
+				fmt.Fprintf(env.stderr, refusedLine, *path)
+			}
+		}
+		return &exitError{code: config.ExitInvalid, err: eerr, printed: true}
+	}
+	cfg = ecfg
+	if *quiet {
+		return nil
+	}
+	if *errorsOnly {
+		// Intentional: a valid file prints nothing, except stored settings that fail their check. The
+		// service runs without them, and the reload this guards is the moment to say so in the journal.
+		if st.Tampered {
+			fmt.Fprintf(env.stderr, "warning: %s\n", tamperedCheckNote(st, false, nil))
+		}
 		return nil
 	}
 
-	rep := configCheckReport{OK: true, File: *path, Warnings: append([]string{}, cfg.LoadWarnings...), CertHostnames: []configCheckCert{}}
+	rep := configCheckReport{OK: true, File: *path, Warnings: append([]string{}, cfg.LoadWarnings...), CertHostnames: []configCheckCert{}, Settings: sum}
 	for _, n := range cfg.CertHostnames() {
 		rep.CertHostnames = append(rep.CertHostnames, configCheckCert{Host: n.Host, Why: n.Why})
 	}
@@ -313,7 +405,12 @@ func runConfigCheck(args []string, env configCheckEnv) error {
 	// Intentional: an unreadable .last-good is skipped without a word. It is root's (0600), and
 	// this command also runs as the service user (the unit's ExecReload), which can't read it.
 	if raw, rerr := os.ReadFile(lastGoodPath(*path)); rerr == nil {
-		if prev, perr := config.ParseNamed(raw, lastGoodPath(*path)); perr == nil {
+		// The two files are compared with the same settings, so only what the file changed shows.
+		prev, perr := config.ParseNamed(raw, lastGoodPath(*path))
+		if perr == nil && st.ReadErr == nil {
+			prev, _, perr = config.Effective(raw, st.doc(), lastGoodPath(*path))
+		}
+		if perr == nil {
 			reload, restart := config.DiffApply(prev, cfg)
 			rep.Changed = &configCheckChange{Since: lastGoodPath(*path), Reload: nonNil(reload), Restart: nonNil(restart)}
 		} else {
@@ -331,11 +428,30 @@ func runConfigCheck(args []string, env configCheckEnv) error {
 	}
 	w := env.stdout
 	fmt.Fprintf(w, "OK: %s is valid\n", *path)
+	if line := sum.checkLine(); line != "" {
+		fmt.Fprintln(w, line)
+	}
+	switch {
+	case st.Tampered:
+		fmt.Fprintf(w, "warning: %s\n", tamperedCheckNote(st, false, nil))
+	case st.ReadErr != nil:
+		note := "the dashboard settings were not checked (" + settingsReadErrText(st.ReadErr) + "), so this is config.yaml alone"
+		if settingsDenied(st) {
+			note += "; to check it with them: " + checkCommand
+		}
+		fmt.Fprintf(w, "note: %s\n", note)
+		if withoutSettings != nil {
+			fmt.Fprintln(w, "note: without the dashboard settings it is refused:")
+			for _, line := range problemLines(withoutSettings) {
+				fmt.Fprintf(w, "  %s\n", line)
+			}
+		}
+	}
 	for _, x := range rep.Warnings {
 		fmt.Fprintf(w, "warning: %s\n", x)
 	}
 	if rep.RepeatedLabel != "" {
-		fmt.Fprintf(w, "warning: %s\n", repeatedLabelWarning(rep.RepeatedLabel))
+		fmt.Fprintf(w, "warning: %s\n", repeatedLabelText(rep.RepeatedLabel, src))
 	}
 	if len(rep.CertHostnames) > 0 {
 		fmt.Fprintln(w, certHostnamesHeader)
@@ -422,6 +538,28 @@ func refusalJSON(file string, err error, hint string) []byte {
 		return b
 	}
 	b, _ := json.Marshal(plain)
+	return b
+}
+
+// configCheckRefusalJSON is `config check --json`'s form of a config refused in the effective phase:
+// refusalJSON's object with what the stored dashboard settings added ("settings", as a valid file's
+// report has it).
+func configCheckRefusalJSON(file string, err error, hint string, sum settingsSummary) []byte {
+	var out struct {
+		File     string          `json:"file"`
+		Problems json.RawMessage `json:"problems"`
+		More     int             `json:"more,omitempty"`
+		Settings settingsSummary `json:"settings"`
+	}
+	plain := refusalJSON(file, err, hint)
+	if json.Unmarshal(plain, &out) != nil || len(out.Problems) == 0 {
+		return plain
+	}
+	out.Settings = sum
+	b, merr := json.Marshal(out)
+	if merr != nil {
+		return plain
+	}
 	return b
 }
 

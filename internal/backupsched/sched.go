@@ -48,8 +48,11 @@ type Uploader interface {
 
 // Config is the resolved backup policy.
 type Config struct {
-	Interval    time.Duration
-	Retention   int
+	Interval  time.Duration
+	Retention int
+	// KeepAll: backups are made, and none is pruned (Retention is not applied). serve sets it while
+	// the stored dashboard settings fail their integrity check.
+	KeepAll     bool
 	HelperImage string
 	Key         []byte // 32-byte master key
 	EnvFileDir  string // 0700 dir for transient credential env-files (unused for volume tars)
@@ -436,6 +439,9 @@ func (r *Runner) settle(a Alert) {
 // bucket with nothing pointing at it. At most Retention snapshots wait like that; beyond those the
 // oldest are removed here anyway, so a key that may never delete can't fill this server's disk.
 func (r *Runner) pruneRetention(ctx context.Context, project, target string) {
+	if r.cfg.KeepAll {
+		return
+	}
 	all, err := r.cat.List(ctx)
 	if err != nil {
 		return

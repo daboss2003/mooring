@@ -376,6 +376,7 @@ var enumCases = map[string]map[string]enumCase{
 		"compose_validation.mode":     configCase(`compose_validation: {mode: %q}`),
 		"server.build_concurrency":    configCase(`server: {build_concurrency: %q}`),
 		"security_logs.response.mode": configCase(`security_logs: {response: {mode: %q}}`),
+		"settings_lock":               configCase(`settings_lock: %q`),
 	},
 	NameMooring: {
 		"apiVersion": {accept: parseApp, doc: func(_ *testing.T, v string) string {

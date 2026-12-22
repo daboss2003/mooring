@@ -103,7 +103,7 @@ Each state-changing route requires a role. The check runs on the server after au
 
 | Role | Can |
 |---|---|
-| `owner` | Everything, including revealing secrets, deleting apps, backups, setup scripts and revoking API tokens. |
+| `owner` | Everything, including revealing secrets, deleting apps, backups, setup scripts, revoking API tokens, the [dashboard settings](#dashboard-settings) and restarting Mooring from them. |
 | `deployer` | Deploy, roll back, start and stop, edit env, config files, scaling and alert channels. |
 | `viewer` | Read only. |
 
@@ -179,19 +179,43 @@ Sign-ins, lockouts, allowlist and role denials, config reloads, deploys, secret 
 |---|---|
 | Owner and mode | `config.Load` refuses a file that is not owned by root, that is readable or writable by others, or that is writable or executable by the group. |
 | Group | A group-readable file must belong to the group Mooring runs as. The packaged layout is `root:mooring`, mode `0640`, in `/etc/mooring` (`root:mooring`, `0750`). |
-| Refused file stops the service | When the file does not parse, does not validate, has a refused owner or mode, or cannot be read, `mooring serve` exits with status 78. The unit does not restart on 78. |
-| Reload keeps the running config | `systemctl reload mooring` runs `mooring config check` first. A refused file fails the reload and the service keeps the config it has. |
+| Refused file stops the service | When the file does not parse, does not validate (alone, or together with the stored [dashboard settings](#dashboard-settings)), has a refused owner or mode, or cannot be read, `mooring serve` exits with status 78. The unit does not restart on 78. |
+| Reload keeps the running config | `systemctl reload mooring` runs `mooring config check` first. A refused file fails the reload and the service keeps the config it has. So do stored dashboard settings that fail their integrity check or can't be read. |
 | Messages carry no values | Validation errors name the key and what is expected. They never print a value read from the file. |
-| Not written by the dashboard | No dashboard route reads or writes the file. It is read at start and on reload (SIGHUP). |
+| Not written by the dashboard | No dashboard route writes the file. The Settings page reads it, as `config check` does, to show which keys it sets. The service reads it at start and on reload (SIGHUP). |
 | Key must match the database | A value sealed with the master key is stored in the database. When neither `encryption_key` nor `encryption_key_previous` opens it, `mooring serve` exits with status 78. `mooring verify-key` runs the same check. Only `serve` writes it: on a new database, and when a key change completes. |
 
 A missing file exits with status 1 and the unit retries every 2s.
 
-Reload applies `ip_allowlist` (dashboard and edge), `trust_proxy`, `trusted_proxies`, operators and `retention.*`. Every other key needs a restart.
+Reload applies `ip_allowlist` (dashboard and edge), `trust_proxy`, `trusted_proxies`, operators, `retention.*` and the other keys listed under [Reload or restart](./host-file.md#reload-or-restart). Every other key needs a restart.
 
 `mooring config edit` (root, on a terminal) validates the edited copy before it replaces the file and keeps the previous file as `config.yaml.last-good`. See [Editing config.yaml](./config-editing.md).
 
 `MOORING_DEV_INSECURE_PERMS=1` skips the owner and group checks. It is for local development.
+
+## Dashboard settings
+
+The Settings page and `sudo mooring settings` set the `config.yaml` keys listed in
+[Dashboard settings](./settings.md#keys). The values are stored in `mooring.db`. A key set in
+`config.yaml` wins over the stored value.
+
+| Protection | Mechanism |
+|---|---|
+| Owner only | Every Settings route (the page, History, the export, each save, restore and restart) needs the `owner` role. Every state-changing one needs the CSRF check. The **Settings** link is shown to owners only. |
+| What stays in the file | The master key, the operators, `ip_allowlist`, the dashboard's proxy keys, `bind_addr`, the cookie, the dashboard hostname, the GitHub OAuth App, setup scripts, the edge mode, S3 credentials, DNS provider tokens and `settings_lock` are set only in `config.yaml` ([What stays in `config.yaml`](./settings.md#what-stays-in-configyaml)). A stored value for any of them is refused. |
+| References, not credentials | A `dns01` block in the dashboard settings holds only the name of an `edge.dns01_credentials` entry of `config.yaml`. `edge.trusted_proxies` there is `[]` or `[cloudflare]`. No page, export or CLI output shows a DNS token. The page and its export show `alerting.dead_mans_url` as scheme and host only; `sudo mooring settings get` and `export` show it in full. |
+| Two tiers | Each key is `owner` or `security`. A change of a `security` key needs the owner's password and a 2FA code at every save, and is refused for an owner without two-factor sign-in. A wrong password or code counts toward the sign-in lockout and is audited at level `security`. |
+| Checked as at start | A save, a restore and every `mooring settings` write are refused unless `config.yaml` with the new settings passes the checks `mooring serve` runs at start. A dashboard value is also held to the [limits added in v0.37.0](./host-file.md#limits-added-in-v0370), which a value in `config.yaml` breaks only with a warning. A dashboard value that `config.yaml` overrides is checked too. |
+| Moving the dashboard | A save or restore of `edge.base_domain` that moves the dashboard hostname needs the new hostname typed in, then the password and 2FA code, then a DNS check: every address the hostname resolves to must be an address of this server (a network interface other than Docker's, or an address the current dashboard hostname resolves to). Loopback, link-local and unspecified addresses do not count. The DNS check runs only after the password and code passed. |
+| Audit | Each save, restore, reset, adopt and restart is an audit event (`settings_save`, `settings_restore`, `settings_reset`, `settings_adopt`, `settings_restart`) with the version and the changed key paths, never a value. A change of a `security` key, a `mooring settings` write and a restart are at level `security`. |
+| Alert | A change of a `security` key raises `settings_changed` (`warning`), naming the keys, the user and the version. |
+| Signed, append-only versions | Each save stores a new version; the newest 200 are kept. Each version carries an HMAC-SHA256, under a key derived from `encryption_key`, over its number, time, author, source, note and settings. It verifies under `encryption_key` or `encryption_key_previous`. |
+| Integrity failure | When the newest version fails its check, Mooring does not use it and does not fall back to an older version. It runs on `config.yaml` and the defaults, raises `settings_tampered` (`critical`), shows a banner on the Settings page, refuses saves, restores, the export and reloads, and `doctor` fails. A version that fails its check is never restored. A start that finds it failing also runs the alert engine, unless `config.yaml` sets `alerting.enabled: false`, and until the next start deletes no audit event, no scheduled app backup, and no security log or archived security log for its age. |
+| `settings_lock` | Set only in `config.yaml`. `security`: the `security` keys are read-only on the page. `all`: the page changes nothing. The page applies the stricter of the value the service started with and the value in the file now. |
+| Restart Mooring | Needs the owner's password and a 2FA code, is refused while a deploy, an app delete, a fetch, a rollback, an operation on an app or a settings save runs, and is refused unless the service would start as things are: `config.yaml` with the stored settings, the master key against the database, an unfinished key change, and the setup sandbox when `setup.enabled` is set. A second request after an accepted one is answered without a password check. |
+
+`mooring settings` runs as root on the server. It asks for no password and is not limited by
+`settings_lock`. Its writes are audited with the `sudo` caller as `cli:<user>`.
 
 ## Secrets and encryption
 
@@ -212,7 +236,7 @@ Rendered config files, secret files and certificate copies inside an app's run d
 
 A container can create links, FIFOs and device nodes in the folders it mounts from the run dir. Mooring never writes, creates or removes anything in the run dir through a symbolic link: it opens each folder on the path without following links, and writes a file by creating a new one next to it and renaming it into place. A link, FIFO or device in the way fails that app's deploy with a message naming the path. Other apps are not affected. Docker itself follows links in a bind source each time it starts a container; [the start check](#the-start-check) covers that.
 
-Key rotation: put the new key in `encryption_key` and the old key in `encryption_key_previous`, then restart. A value that does not open with the current key is tried with the previous one, and new writes use the current key. At each start with `encryption_key_previous` set, Mooring encrypts every stored value that opens only with the previous key again with the current key, signs again the stored `mooring.yaml` versions and the Caddy build record that verify only under the previous key, and then, in one transaction, stores the key check under the current key and records the change as done. Before the first of these steps it records the change as moving, by a fingerprint of each key (HMAC-SHA256 under the key), never the key. While a change is moving, the service starts only with its two keys, either way round; a start without `encryption_key_previous`, or with another pair, exits with status 78. A stored value or version that neither key opens is left as it is. A key change does not change the secrets themselves: if the old key leaked, change them and deploy each app, and do not roll back to a `mooring.yaml` version made before the change (a version written with the leaked key is signed again too). Backups and security-log archives made before the change need the old key. See [the master key and key rotation](./backup-and-recovery.md#the-master-key-and-key-rotation).
+Key rotation: put the new key in `encryption_key` and the old key in `encryption_key_previous`, then restart. A value that does not open with the current key is tried with the previous one, and new writes use the current key. At each start with `encryption_key_previous` set, Mooring encrypts every stored value that opens only with the previous key again with the current key, signs again the stored `mooring.yaml` versions, the stored dashboard settings versions and the Caddy build record that verify only under the previous key, and then, in one transaction, stores the key check under the current key and records the change as done. Before the first of these steps it records the change as moving, by a fingerprint of each key (HMAC-SHA256 under the key), never the key. While a change is moving, the service starts only with its two keys, either way round; a start without `encryption_key_previous`, or with another pair, exits with status 78. A stored value or version that neither key opens is left as it is. A key change does not change the secrets themselves: if the old key leaked, change them and deploy each app, and do not roll back to a `mooring.yaml` version made before the change (a version written with the leaked key is signed again too). Backups and security-log archives made before the change need the old key. See [the master key and key rotation](./backup-and-recovery.md#the-master-key-and-key-rotation).
 
 Losing `encryption_key` makes every encrypted value and every backup unreadable. Keep a copy of `config.yaml` separate from the database backups. See [Backup and recovery](./backup-and-recovery.md).
 
@@ -488,6 +512,7 @@ Active in the shipped unit:
 | `OOMPolicy` | `continue` |
 | `OOMScoreAdjust` | `-100` |
 | `RestartPreventExitStatus` | `78` |
+| `SuccessExitStatus`, `RestartForceExitStatus` | `75`: the exit of **Restart Mooring** on the Settings page, after which systemd starts the service again |
 
 Facts that follow from the unit:
 
@@ -582,6 +607,8 @@ sha256sum --check --ignore-missing checksums.txt
 - The default argon2id memory cost is 8 MiB, chosen for small servers. Raise it with `mooring hash-password --memory-mib`.
 - Mooring manages one server. There is no failover and no second copy of the control plane.
 - `compose_validation.mode: review` and `MOORING_DEV_INSECURE_PERMS=1` each turn off a check described on this page.
+- The integrity check of the dashboard settings detects a changed version, not a removed one. Someone who can write `mooring.db` can delete the newest versions, and the newest one left that verifies is then in force.
+- `settings_lock` limits the Settings page only. Root on the server changes every dashboard setting with `mooring settings`.
 - Mooring's size and work limits on a `.env` copy and on a compose file follow its own reading and Docker Compose v5.6's (compose-go v2.16.1). Another Compose version can read the file differently. A `docker compose` process that uses too much memory is killed alone, with `OOMPolicy=continue`.
 
 ## Reporting a vulnerability

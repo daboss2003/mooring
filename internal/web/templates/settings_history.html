@@ -1,0 +1,74 @@
+{{template "top" .}}
+{{template "nav" .}}
+<main class="wrap">
+  <h1>Settings</h1>
+  {{template "settings_subnav" "history"}}
+  {{with .Hist}}
+  {{if .Unavailable}}
+  <div class="notice" role="status">{{.Unavailable}}</div>
+  {{else}}
+  <p class="muted">Every save is kept as a version, up to the newest {{.Keep}}. Restoring a version saves its settings again as a new version, with the same checks as a save.</p>
+  {{if .Err}}<div class="error" role="alert" id="settings-error">{{.Err}}</div>{{end}}
+  {{if .Tampered}}<div class="error" role="alert" id="settings-tampered">The stored settings fail their integrity check. Mooring runs on config.yaml and the defaults. See <code>sudo mooring settings verify</code>. Nothing can be saved or restored until it is resolved.</div>{{end}}
+  {{if .Blocked}}<div class="notice notice-warn" role="status">{{.Blocked}}</div>{{end}}
+
+  <section class="panel">
+    <h2><span>Versions</span>
+      {{if and .Rows (not .Tampered)}}<a class="btn btn-sm btn-ghost" href="/settings/export.yaml">Export as YAML</a>{{end}}</h2>
+    {{if .Rows}}
+    <div class="table-scroll"><table class="grid">
+      <thead><tr><th>Version</th><th>Saved</th><th>By</th><th>How</th><th>Changed</th><th></th></tr></thead>
+      <tbody>
+        {{range .Rows}}
+        <tr>
+          <td class="mono">{{.ID}}{{if .Current}} <span class="pill pill-ok">newest</span>{{end}}</td>
+          <td class="mono">{{template "ts" .At}}</td>
+          <td>{{.Actor}}</td>
+          <td>{{.Source}}{{if .Note}}<div class="small muted">{{.Note}}</div>{{end}}</td>
+          <td class="wrap-cell">
+            {{if not .Valid}}<span class="pill pill-down">integrity check failed</span>
+            {{else if .Changed}}<span class="mono small">{{range $i, $p := .Changed}}{{if $i}}, {{end}}{{$p}}{{end}}</span>{{if .Oldest}}<div class="small muted">compared with no settings (the oldest version kept)</div>{{end}}
+            {{else}}<span class="muted small">no change</span>{{end}}
+          </td>
+          <td class="wrap-cell">
+            {{if .CanRestore}}
+            <details class="accordion">
+              <summary>Restore</summary>
+              <form method="post" action="/settings/restore" class="stack" data-confirm="Save the settings of version {{.ID}} as a new version?">
+                <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                <input type="hidden" name="version" value="{{$.Hist.Version}}">
+                <input type="hidden" name="id" value="{{.ID}}">
+                {{if .MoveHost}}
+                <label>This moves the dashboard to {{.MoveHost}} at the next restart. Type that address to confirm
+                  <input type="text" name="confirm_host" autocomplete="off" spellcheck="false" required></label>
+                {{end}}
+                {{if .Security}}
+                  {{if $.Hist.Has2FA}}
+                  <label>Your password <span class="muted small">(it changes a security setting)</span>
+                    <input type="password" name="password" autocomplete="current-password" required></label>
+                  <label>2FA code
+                    <input type="text" name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]*" maxlength="8" required></label>
+                  <div><button type="submit" class="btn btn-sm btn-primary">Restore version {{.ID}}</button></div>
+                  {{else}}
+                  <p class="muted small">It changes a security setting: set up two-factor sign-in to restore it.</p>
+                  {{end}}
+                {{else}}
+                <div><button type="submit" class="btn btn-sm btn-primary">Restore version {{.ID}}</button></div>
+                {{end}}
+              </form>
+            </details>
+            {{else if .SameAsNow}}<span class="muted small">same as now</span>
+            {{else if .RestoreWhy}}<span class="muted small">{{.RestoreWhy}}</span>{{end}}
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table></div>
+    {{else}}
+    <p class="muted">No settings have been saved from the dashboard yet. Each save on the Settings page is kept here as a version you can restore.</p>
+    {{end}}
+  </section>
+  {{end}}
+  {{end}}
+</main>
+{{template "bottom" .}}

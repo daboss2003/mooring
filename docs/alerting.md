@@ -32,6 +32,9 @@ Channels and rules are set in the dashboard, not in `config.yaml` or `mooring.ya
 `alerting` keys are under [Quiet hours](#quiet-hours) and
 [Intervals and the heartbeat](#intervals-and-the-heartbeat).
 
+The `alerting` keys can also be set in the **Alerts** section of the dashboard's Settings page
+([Dashboard settings](./settings.md)). A change applies at the next restart.
+
 ## Add a channel
 
 Needs the `deployer` or `owner` role.
@@ -183,6 +186,13 @@ Backups (see [Backup and recovery](./backup-and-recovery.md)):
 Each row is alerted once per outage, with the first reason of the outage. A failed request to S3
 is the bucket's alert (the first row), not one alert per volume:
 [S3 bucket alerts](#s3-bucket-alerts).
+
+Dashboard settings (see [Dashboard settings](./settings.md)):
+
+| Kind | Level | Raised when | Resolves |
+|---|---|---|---|
+| `settings_changed` | `warning` | A save or restore on the Settings page, or a `mooring settings` command, changed a [security key](./settings.md#security-keys). Names the keys, the user and the version: `Security settings changed in the dashboard by <user>: <keys> (version N)` (`restored from version M` in place of `changed` after a restore), or ``security settings changed by cli:<user> with `mooring settings <command>` (version N): <keys>``. A `restore` or `reset` over a version this version of Mooring can't read sends ``security settings may have changed by cli:<user> with `mooring settings <command>` (version M replaces version N, which can't be read)`` when it names no key; while the newest version fails its [integrity check](./settings.md#integrity-check), it ends ``(version M replaces version T; compared with no settings: version N can't be read)``, T being the version that fails. Once per version. | No. |
+| `settings_tampered` | `critical` | At a start or a reload, the newest stored settings version fails its integrity check. Mooring runs on `config.yaml` and the defaults. Once while it lasts. A start that finds it runs the alert engine also when `alerting.enabled` is off, unless `config.yaml` sets `alerting.enabled: false`, so this alert is sent. See [Integrity check](./settings.md#integrity-check). | Yes: at a start that finds a newest version that verifies (`The newest dashboard settings verify again; Mooring runs on them.`), and at a reload that applies one or a dashboard save or restore that then changes a key a reload applies (`The newest dashboard settings verify again; a config reload applied them. Settings that apply at a restart take effect at the next restart.`, followed by `Until then audit retention, app backup pruning and security-log retention stay paused.` when the process started while they failed). `sudo mooring settings restore` and `reset` do not resolve it. |
 
 Security monitoring:
 
@@ -351,13 +361,14 @@ alerting:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `eval_interval` | `30s` | How often custom rules are evaluated. |
-| `notify_min_interval` | `5s` | Shortest time between two messages. |
-| `dead_mans_url` | none | URL Mooring requests as a heartbeat. Empty means no heartbeat. |
-| `dead_mans_interval` | `5m` | Time between two heartbeat requests. |
+| `eval_interval` | `30s` | How often custom rules are evaluated. At most `1h`. |
+| `notify_min_interval` | `5s` | Shortest time between two messages. At most `1h`. |
+| `dead_mans_url` | none | URL Mooring requests as a heartbeat: `http://` or `https://` in printable ASCII characters (an international domain name in its `xn--` form), without a user name or password. Empty means no heartbeat. |
+| `dead_mans_interval` | `5m` | Time between two heartbeat requests. At most `24h`. |
 
 The heartbeat is a `GET` request to `dead_mans_url` at start and then every `dead_mans_interval`,
-while `alerting.enabled` is `true`. Point it at a service that alerts when the requests stop (for
+while the alert engine runs: with `alerting.enabled: true`, and after a start that found the stored
+[dashboard settings](./settings.md#integrity-check) failing their integrity check. Point it at a service that alerts when the requests stop (for
 example a check at [healthchecks.io](https://healthchecks.io)). That service then reports when
 Mooring or the server is down.
 

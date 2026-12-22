@@ -126,6 +126,9 @@ type tmplData struct {
 	// CanAdmin is the session's role allowing admin actions (the owner): the shell's owner-only
 	// links. render sets it from the request's session; a handler's value is ignored.
 	CanAdmin bool
+
+	// SettingsRefresh: the page reloads /settings after 10 s (the Restart Mooring page).
+	SettingsRefresh bool
 }
 
 type eventRow struct {
@@ -379,7 +382,7 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, dat
 		data.EdgeMode = string(s.cfg.Edge.Mode)
 	}
 	if data.IdleTimeoutMs == 0 {
-		data.IdleTimeoutMs = s.cfg.Session.IdleTimeout.D().Milliseconds()
+		data.IdleTimeoutMs = s.Live().Session.IdleTimeout.D().Milliseconds()
 	}
 	if data.UpdateBanner == nil {
 		data.UpdateBanner = s.updateBanner()

@@ -181,7 +181,7 @@ func (s *Server) checkCatchAlls(ctx context.Context) {
 		apex := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(rt.Hostname)), "*.")
 		// The reconciler's consent test: a catch-all whose namespace lost dns01 or consent isn't rendered
 		// (its names fall back to the default 404), so there is no certificate to watch.
-		if bd, ok := s.cfg.BaseDomainByApex(apex); ok && bd.DNS01 != nil && bd.CatchAll {
+		if bd, ok := s.cfg.BaseDomainByApex(apex); ok && bd.DNS01 != nil && s.catchAllConsent(apex) {
 			active[apex] = bd.DNS01.Provider
 		}
 	}

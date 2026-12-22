@@ -83,17 +83,21 @@ func TestConfigCheckValid(t *testing.T) {
 	}
 }
 
-// The load warnings and the certificate hostnames are printed for a valid file.
+// The load warnings and the certificate hostnames are printed for a valid file. They are the
+// effective config's (config.yaml with the dashboard settings, v0.37.0).
 func TestConfigCheckWarningsAndHostnames(t *testing.T) {
 	path, _ := cliHost(t)
-	load := func(p string) (*config.Config, error) {
-		cfg, err := config.Load(p)
+	effective := func(ctx context.Context, p string) (*config.Config, config.Sources, settingsState, []byte, error) {
+		cfg, src, st, raw, err := loadEffectiveReadOnly(ctx, p)
 		if err == nil {
 			cfg.LoadWarnings = append(cfg.LoadWarnings, "alerting.quiet_start_hour is out of range")
 		}
-		return cfg, err
+		return cfg, src, st, raw, err
 	}
-	code, out, _ := runCheck(t, load, "--config", path)
+	var outb, errb bytes.Buffer
+	err := runConfigCheck([]string{"--config", path}, configCheckEnv{stdout: &outb, stderr: &errb, load: config.Load, serviceUser: func() bool { return false },
+		serviceView: func(string) error { return nil }, effective: effective})
+	code, out := exitStatus("config", err, &errb), outb.String()
 	if code != 0 || !strings.Contains(out, "warning: alerting.quiet_start_hour is out of range\n") {
 		t.Errorf("exit %d, the load warning must be printed:\n%s", code, out)
 	}

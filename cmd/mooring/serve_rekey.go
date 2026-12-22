@@ -14,6 +14,7 @@ import (
 	"github.com/daboss2003/mooring/internal/edge"
 	"github.com/daboss2003/mooring/internal/rekey"
 	"github.com/daboss2003/mooring/internal/secret"
+	"github.com/daboss2003/mooring/internal/settingsstore"
 	"github.com/daboss2003/mooring/internal/store"
 )
 
@@ -95,10 +96,11 @@ func serveKeyStart(ctx context.Context, cfg *config.Config, db *store.DB, log *s
 // rekeySteps are the parts of the key-change pass, in the order runRekey runs them. Each can be
 // stopped and run again at any point.
 type rekeySteps struct {
-	values      func(ctx context.Context) (rekey.Result, error)            // encrypted values
-	definitions func(ctx context.Context) (definition.ResignCounts, error) // stored mooring.yaml versions
-	caddyRecord func(ctx context.Context) error                            // the Caddy build record
-	finish      func() error                                               // the key check and the record "done", in one transaction
+	values      func(ctx context.Context) (rekey.Result, error)               // encrypted values
+	definitions func(ctx context.Context) (definition.ResignCounts, error)    // stored mooring.yaml versions
+	settings    func(ctx context.Context) (settingsstore.ResignCounts, error) // stored dashboard settings versions
+	caddyRecord func(ctx context.Context) error                               // the Caddy build record
+	finish      func() error                                                  // the key check and the record "done", in one transaction
 }
 
 // processIsRoot reports whether the service runs as root (a var: tests stand in for root).
@@ -121,6 +123,13 @@ var serveRekeySteps = func(cfg *config.Config, db *store.DB, cipher *secret.Ciph
 		values: func(ctx context.Context) (rekey.Result, error) { return rekey.Columns(ctx, db, cipher) },
 		definitions: func(ctx context.Context) (definition.ResignCounts, error) {
 			return definition.NewStore(db, key).ResignFrom(ctx, prev)
+		},
+		settings: func(ctx context.Context) (settingsstore.ResignCounts, error) {
+			s, err := settingsstore.New(db, key, prev)
+			if err != nil {
+				return settingsstore.ResignCounts{}, err
+			}
+			return s.ResignFrom(ctx, prev)
 		},
 		caddyRecord: func(ctx context.Context) error {
 			// Intentional: as root the record is not written (a record root writes is root's 0600 file,
@@ -147,11 +156,12 @@ var serveRekeySteps = func(cfg *config.Config, db *store.DB, cipher *secret.Ciph
 }
 
 // runRekey moves what the database and the Caddy build record hold under encryption_key_previous to
-// encryption_key: encrypted values are sealed again, stored mooring.yaml versions and the record
-// signed again when they verify under the previous key. Every step runs even when an earlier one
-// failed (they are independent); the key check and the record "done" are stored last, and only when
-// every step succeeded. It logs one line with the counts and reports whether the pass completed.
-// Values and versions under neither key are counted and left as they are; no value is logged.
+// encryption_key: encrypted values are sealed again, stored mooring.yaml versions, stored dashboard
+// settings versions and the record signed again when they verify under the previous key. Every step
+// runs even when an earlier one failed (they are independent); the key check and the record "done" are
+// stored last, and only when every step succeeded. It logs one line with the counts and reports whether
+// the pass completed. Values and versions under neither key are counted and left as they are; no value
+// is logged.
 func runRekey(ctx context.Context, s rekeySteps, log *slog.Logger) bool {
 	var failed []string
 	values, err := s.values(ctx)
@@ -162,6 +172,10 @@ func runRekey(ctx context.Context, s rekeySteps, log *slog.Logger) bool {
 	if err != nil {
 		failed = append(failed, "stored mooring.yaml versions: "+err.Error())
 	}
+	settings, err := s.settings(ctx)
+	if err != nil {
+		failed = append(failed, "stored dashboard settings: "+err.Error())
+	}
 	if err := s.caddyRecord(ctx); err != nil {
 		failed = append(failed, "Caddy build record: "+err.Error())
 	}
@@ -171,7 +185,8 @@ func runRekey(ctx context.Context, s rekeySteps, log *slog.Logger) bool {
 		}
 	}
 	counts := []any{"values_rekeyed", values.Rekeyed(), "values_unreadable", values.Unreadable(),
-		"versions_resigned", versions.Resigned, "versions_invalid", versions.Invalid}
+		"versions_resigned", versions.Resigned, "versions_invalid", versions.Invalid,
+		"settings_resigned", settings.Resigned, "settings_invalid", settings.Invalid}
 	if values.Unreadable() > 0 {
 		log.Warn("key change: stored values that open with neither encryption_key nor encryption_key_previous are left as they are",
 			unreadableByTable(values)...)
@@ -179,6 +194,10 @@ func runRekey(ctx context.Context, s rekeySteps, log *slog.Logger) bool {
 	if versions.Invalid > 0 {
 		log.Warn("key change: stored mooring.yaml versions that verify under neither encryption_key nor encryption_key_previous are left as they are, and stay refused",
 			"count", versions.Invalid)
+	}
+	if settings.Invalid > 0 {
+		log.Warn("key change: stored dashboard settings versions that verify under neither encryption_key nor encryption_key_previous are left as they are, and stay refused",
+			"count", settings.Invalid)
 	}
 	if len(failed) > 0 {
 		log.Error("key change: moving the data to encryption_key did not finish; encryption_key_previous is still needed, and the next start tries again",

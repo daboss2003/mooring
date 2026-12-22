@@ -8,7 +8,10 @@ import (
 	"time"
 )
 
-type fakePruner struct{ imagePrunes, cachePrunes int }
+type fakePruner struct {
+	imagePrunes, cachePrunes int
+	keep                     string // the keep size of the last cache prune
+}
 
 func (f *fakePruner) PruneImagesHeld(ctx context.Context, onLine func(string)) error {
 	f.imagePrunes++
@@ -19,6 +22,7 @@ func (f *fakePruner) PruneImagesHeld(ctx context.Context, onLine func(string)) e
 }
 func (f *fakePruner) PruneBuildCacheHeld(ctx context.Context, keep string, onLine func(string)) error {
 	f.cachePrunes++
+	f.keep = keep
 	return nil
 }
 
@@ -133,4 +137,36 @@ func TestAlertHonestWhenNothingReclaimed(t *testing.T) {
 	if strings.Contains(strings.ToLower(title), "reclaimed") {
 		t.Errorf("must not claim reclamation when nothing was reclaimed, got %q", title)
 	}
+}
+
+func TestSetBuildCacheAppliesToTheNextCheck(t *testing.T) {
+	p := &fakePruner{}
+	r := New(sampler(80, 100, true), p, &fakeSem{free: true}, 75, time.Hour, "5GB", true, nil, nil)
+	r.SetBuildCache(false, "5GB")
+	r.Check(context.Background())
+	if p.imagePrunes != 1 || p.cachePrunes != 0 {
+		t.Fatalf("build cache turned off: got %d image / %d cache prunes, want 1/0", p.imagePrunes, p.cachePrunes)
+	}
+	r.SetBuildCache(true, "2GB")
+	r.Check(context.Background())
+	if p.cachePrunes != 1 || p.keep != "2GB" {
+		t.Fatalf("build cache on with keep 2GB: got %d cache prunes keeping %q", p.cachePrunes, p.keep)
+	}
+}
+
+func TestSetBuildCacheWhileChecking(t *testing.T) {
+	// A non-nil alert: the alert text names the build cache, so it reads the setting too.
+	r := New(sampler(80, 100, true), &fakePruner{}, &fakeSem{free: true}, 75, time.Hour, "5GB", true,
+		func(level, title, detail string) {}, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			r.SetBuildCache(i%2 == 0, "1GB")
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		r.Check(context.Background())
+	}
+	<-done
 }

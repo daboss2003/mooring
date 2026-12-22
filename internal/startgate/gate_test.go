@@ -352,3 +352,35 @@ func TestWaitStopsWaitingForOtherStartsAfterMaxWait(t *testing.T) {
 		t.Fatalf("after max_wait other starts no longer hold it: %+v", d)
 	}
 }
+
+func TestSetLiveAppliesToTheNextDecision(t *testing.T) {
+	g := testGate()
+	g.Observe(obs(t0, 10, running("a", "api", "starting", t0, 90)))
+	at := t0.Add(90 * time.Second)
+	if d := g.Admit(at, AdmitOpts{}); d.OK {
+		t.Fatal("a starting container must hold starts back within max_settle (3m)")
+	}
+	g.SetLive(true, time.Minute)
+	if d := g.Admit(at, AdmitOpts{}); !d.OK {
+		t.Fatalf("max_settle lowered to 1m: a 90s-old start must no longer hold: %+v", d)
+	}
+	g.SetLive(true, 3*time.Minute)
+	if d := g.Admit(at, AdmitOpts{}); d.OK {
+		t.Fatal("max_settle raised back to 3m: the start holds again")
+	}
+	g.SetLive(false, 3*time.Minute)
+	if d := g.Admit(at, AdmitOpts{}); !d.OK {
+		t.Fatalf("disabled: %+v", d)
+	}
+	if c := g.Config(); c.Enabled || c.MaxSettle != 3*time.Minute || c.CPUBusyPct != 85 {
+		t.Errorf("Config after SetLive = %+v; only enabled and max_settle may change", c)
+	}
+}
+
+func TestSetLiveIgnoresANonPositiveMaxSettle(t *testing.T) {
+	g := testGate()
+	g.SetLive(true, 0)
+	if c := g.Config(); c.MaxSettle != 3*time.Minute {
+		t.Errorf("max_settle %s after SetLive(true, 0); want the previous 3m", c.MaxSettle)
+	}
+}

@@ -318,7 +318,7 @@ At deploy:
 
 ```text
 hostname "shop.example.com" is already in use by app "other" — pick a different one
-subdomain "admin" needs edge.base_domain set in config.yaml (e.g. base_domain: mooring.example.com)
+subdomain "admin" needs edge.base_domain set in config.yaml or the dashboard settings (e.g. base_domain: mooring.example.com)
 ```
 
 ## Env vars and secrets
@@ -648,7 +648,7 @@ Rules:
 Common refusal, at deploy:
 
 ```text
-spec.edge.base_domain "staging" is not a namespace declared in config.yaml edge.base_domains
+spec.edge.base_domain "staging" is not a namespace declared in edge.base_domains (config.yaml or the dashboard settings)
 ```
 
 ## What happens on a deploy

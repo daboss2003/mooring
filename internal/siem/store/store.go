@@ -37,6 +37,9 @@ type Options struct {
 	// ArchiveConfigured reports that an off-host archive uploads the sealed segments. When false,
 	// Prune removes segments at HotRetention whether or not they were archived.
 	ArchiveConfigured bool
+	// KeepAged: Prune removes no segment for its age (HotRetention, the unarchived grace); the disk
+	// cap (MaxDiskBytes) and the disk-pressure check still remove segments.
+	KeepAged bool
 	// DiskUsage reports the used and total bytes of the filesystem Dir is on (ok=false: unknown,
 	// the previous state is kept). At or above DiskThresholdPct percent, archived segments are
 	// removed (oldest first) and, if that isn't enough, Append refuses events with ErrDiskPressure.

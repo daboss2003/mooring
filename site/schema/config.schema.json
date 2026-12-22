@@ -122,6 +122,27 @@
             },
             "api_token": {
               "type": ["string", "number", "boolean", "null"]
+            },
+            "credential": {
+              "type": ["string", "number", "boolean", "null"]
+            }
+          }
+        },
+        "dns01_credentials": {
+          "type": ["array", "null"],
+          "items": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": ["string", "number", "boolean", "null"]
+              },
+              "provider": {
+                "type": ["string", "number", "boolean", "null"]
+              },
+              "api_token": {
+                "type": ["string", "number", "boolean", "null"]
+              }
             }
           }
         },
@@ -149,6 +170,9 @@
                     "type": ["string", "number", "boolean", "null"]
                   },
                   "api_token": {
+                    "type": ["string", "number", "boolean", "null"]
+                  },
+                  "credential": {
                     "type": ["string", "number", "boolean", "null"]
                   }
                 }
@@ -1092,6 +1116,17 @@
     },
     "data_dir": {
       "type": ["string", "number", "boolean", "null"]
+    },
+    "settings_lock": {
+      "type": ["string", "null"],
+      "anyOf": [
+        {
+          "enum": ["none", "security", "all", null]
+        },
+        {
+          "maxLength": 0
+        }
+      ]
     },
     "protected_projects": {
       "type": ["array", "null"],

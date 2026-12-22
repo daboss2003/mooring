@@ -426,7 +426,10 @@ services one at a time, with their own limits: `deploy_wait`, `service_settle` a
 `rollout_budget`. See [Paced starts](./gitops.md#paced-starts). The containers they start are
 recorded, so automatic starts wait for them.
 
-Set the keys under `server.start_gate` in `config.yaml` and restart Mooring:
+Set the keys under `server.start_gate` in `config.yaml`, or on the dashboard's
+[Settings page](./settings.md#keys). A change to `enabled`, `max_settle`, `deploy_wait`,
+`service_settle` or `rollout_budget` applies when it is saved on the Settings page, or on
+`sudo systemctl reload mooring`. A change to the other keys applies at the next restart.
 
 | Key | Default | Range | Meaning |
 |---|---|---|---|

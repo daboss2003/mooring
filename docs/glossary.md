@@ -19,6 +19,7 @@ The terms these pages use, in alphabetical order. Each entry links to the page t
 | Copy | One running container of a service. A service with `replicas: 3` has three copies. |
 | Dashboard | Mooring's web interface. By default it is reached through an SSH tunnel. See [Install Mooring](./installation.md). |
 | Dashboard hostname | A hostname at which the edge serves the dashboard over HTTPS, to the addresses in the allowlist (`admin.hostname`). See [Domains and HTTPS](./edge-and-tls.md). |
+| Dashboard settings | Values of `config.yaml` keys set on the dashboard's Settings page or with `sudo mooring settings`. A key set in `config.yaml` wins. See [Dashboard settings](./settings.md). |
 | Deploy | Building or pulling the images of one commit, starting the services, and switching the routes to them. See [Deploy from Git](./gitops.md). |
 | Detection | A match of a security rule on the security logs. See [Security detections](./security-detections.md). |
 | DNS-01 | A way to prove control of a domain to the certificate authority through a DNS record. It is needed for wildcard certificates. See [Edge certificates](./edge-certificates.md). |

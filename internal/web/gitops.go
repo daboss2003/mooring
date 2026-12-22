@@ -1238,7 +1238,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	declared := declaredServiceSet(def)
 	upJob := target
 	upJob.EnvFile = envFile
-	paced := !atOnce && s.startGate != nil && s.cfg.Server.StartGateSettings().Enabled
+	paced := !atOnce && s.startGate != nil && s.startGateSettings().Enabled
 	// spec.release: a failed build or job puts back the previous release's compose and images (release.go).
 	if release := s.releaseToRun(cfg.PreviewOf, def, onLine); release != nil {
 		rel = &releaseRun{slug: slug, dir: rd, def: def, rel: release, base: upJob, env: env, paced: paced, prev: &releasePrev{},
@@ -1259,7 +1259,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		// On a small host (server.build_concurrency), build one service at a time: several images
 		// building at once starve the running apps of CPU.
 		groups := [][]string{svcs}
-		if ncpu := runtime.NumCPU(); len(svcs) > 1 && s.cfg.Server.BuildsOneAtATime(ncpu) {
+		if ncpu := runtime.NumCPU(); len(svcs) > 1 && s.buildsOneAtATime(ncpu) {
 			groups = make([][]string, len(svcs))
 			for i, sv := range svcs {
 				groups[i] = []string{sv}
@@ -1502,7 +1502,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	for _, p := range problems {
 		excused[p.Service] = true
 	}
-	if verr := s.verifyEdgeTargetsExcept(ctx, slug, s.cfg.Edge.ApplyProbeWindow.D(), psIDs, onLine, excused); verr != nil {
+	if verr := s.verifyEdgeTargetsExcept(ctx, slug, s.applyProbeWindow(), psIDs, onLine, excused); verr != nil {
 		return nil, failed(verr)
 	}
 	outcome := "ok"
@@ -1519,8 +1519,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	// (a unique `COPY --chown=<uid> --from=build /app /app` per deploy) don't accumulate on the host.
 	// Only when we actually built; best-effort (never fails the deploy); LRU-keeps recent
 	// cache warm. The app is already up, so this only extends the deploy log briefly.
-	if defHasBuild(def) && s.cfg.Server.BuildCacheGCOn() {
-		keep := s.cfg.Server.BuildCacheKeepSize()
+	if gcOn, keep := s.buildCacheKeep(); defHasBuild(def) && gcOn {
 		onLine("$ docker builder prune (reclaiming build cache, keeping " + keep + " of recent)")
 		pctx, pcancel := context.WithTimeout(bg, 15*time.Minute)
 		if perr := s.runner.PruneBuildCache(pctx, keep, onLine); perr != nil {

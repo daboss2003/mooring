@@ -65,14 +65,10 @@ func cmdDoctor(args []string) error {
 		fmt.Println("mooring doctor: host checks run on Linux only.")
 		return nil
 	}
-	cfg, cfgErr := config.Load(*configPath)
-	if cfgErr != nil {
-		cfg = nil
-	}
-	rep := preflight(*l4, cfg, true)
-	if x, ok := doctorConfigResult(*configPath, cfgErr); ok {
-		rep.add(x)
-	} else if x, ok := doctorServiceViewResult(*configPath, serviceView(*configPath)); ok {
+	// The effective config: config.yaml with the stored dashboard settings, read-only.
+	cfg, src, lines := doctorLoad(context.Background(), *configPath)
+	rep := preflight(*l4, cfg, src, true)
+	for _, x := range lines {
 		rep.add(x)
 	}
 	rep.print(os.Stdout)
@@ -125,16 +121,6 @@ func doctorExit(rep report) error {
 	return nil
 }
 
-// loadDoctorConfig best-effort loads the config for the runtime checks. A failure is
-// non-fatal: the checks fall back to documented defaults and the caller surfaces a warn.
-func loadDoctorConfig(path string) (*config.Config, string) {
-	cfg, err := config.Load(path)
-	if err != nil {
-		return nil, "could not load " + path + " (" + err.Error() + ")"
-	}
-	return cfg, ""
-}
-
 func cmdSetup(args []string) error {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	yes := fs.Bool("yes", false, "apply the changes (default: print the plan only)")
@@ -157,14 +143,15 @@ func cmdSetup(args []string) error {
 	}
 
 	// setup can run before config.yaml exists, so the config is best-effort: without it no
-	// DNS plugin build is planned.
-	cfg, cfgWarn := loadDoctorConfig(*configPath)
+	// DNS plugin build is planned. With a database it is the effective config (the dashboard
+	// settings too), read-only.
+	cfg, src, cfgLines := loadSetupConfig(context.Background(), *configPath)
 	mode := setupEdgeModeOf(cfg, cfg != nil || configFileExists(*configPath))
 	// setup runs at onboarding (before config/service start), so skip the runtime-state
 	// checks (run dir / egress / socket-proxy / daemon match) — they need a running service.
-	rep := preflight(*l4, cfg, false)
-	if cfgWarn != "" {
-		rep.add(result{"config", "warn", cfgWarn, "pass --config so the plan covers the Caddy build that edge.dns01 / edge.trusted_proxies / catch_all need"})
+	rep := preflight(*l4, cfg, src, false)
+	for _, x := range cfgLines {
+		rep.add(x)
 	}
 	if x, ok := setupEdgeNote(mode); ok {
 		rep.add(x)
@@ -865,11 +852,12 @@ func (r report) print(w io.Writer) {
 	}
 }
 
-// preflight runs the checks. cfg may be nil (config not loaded → defaults used).
-// runtimeChecks adds the checks that need a configured + running service (run dir,
-// egress, socket-proxy, daemon match); setup skips them since it runs before the
-// service starts.
-func preflight(l4 bool, cfg *config.Config, runtimeChecks bool) report {
+// preflight runs the checks. cfg is the effective config, and may be nil (config not loaded →
+// defaults used); src (nil: not known) says where each of its Movable keys' values comes from, for
+// the fixes that name where to change one. runtimeChecks adds the checks that need a configured +
+// running service (run dir, egress, socket-proxy, daemon match); setup skips them since it runs
+// before the service starts.
+func preflight(l4 bool, cfg *config.Config, src config.Sources, runtimeChecks bool) report {
 	managed := cfg == nil || cfg.Edge.Mode == config.EdgeManaged // default mode is managed
 	var r report
 	r.add(checkCaddy(cfg))
@@ -896,14 +884,14 @@ func preflight(l4 bool, cfg *config.Config, runtimeChecks bool) report {
 	r.add(checkStateDirs(cfg, managed))
 	if cfg != nil {
 		r.add(checkTOTP(cfg))
-		for _, x := range configWarnings(cfg) {
+		for _, x := range configWarnings(cfg, src) {
 			r.add(x)
 		}
 	}
 	if runtimeChecks { // doctor only: setup runs before the service starts
-		r.results = append(r.results, readinessChecks(cfg)...)
+		r.results = append(r.results, readinessChecks(cfg, src)...)
 	}
-	for _, x := range securityLogChecks(cfg, runtimeChecks) {
+	for _, x := range securityLogChecks(cfg, src, runtimeChecks) {
 		r.add(x)
 	}
 	if l4 {
@@ -1046,7 +1034,7 @@ func checkCaddy(cfg *config.Config) result {
 		switch {
 		case bin == owned:
 			fix = "sudo mooring setup --yes (installs a current Caddy as " + owned + ")"
-			warnFix = "if config.yaml sets one of those: " + fix
+			warnFix = "if config.yaml or the dashboard settings set one of those: " + fix
 		case cfg != nil && cfg.Edge.Mode == config.EdgeExternal:
 			fix, warnFix = "", ""
 		}
@@ -1055,7 +1043,7 @@ func checkCaddy(cfg *config.Config) result {
 		}
 		why := "nothing configured needs it"
 		if cfg == nil {
-			why = "config.yaml unreadable, so not known whether anything needs it"
+			why = "the config didn't load, so not known whether anything needs it"
 		}
 		return result{"caddy", "warn", detail + " — " + why + " (" + caddyMinSettings + " need " + edge.MinCaddyVersion.String() + "+)", warnFix}
 	}
@@ -1136,7 +1124,7 @@ func checkDNSPlugins(cfg *config.Config) []result {
 		name := "dns plugin " + p
 		if _, ok := edge.DNSProviderModule(p); !ok {
 			out = append(out, result{name, "fail", "unknown DNS provider " + strconv.Quote(p) + " — supported: " + strings.Join(edge.KnownDNSProviders(), ", "),
-				"set dns01.provider in config.yaml to a supported provider"})
+				"set a supported provider in " + config.DefaultPath + ": dns01.provider, or the provider of the edge.dns01_credentials entry the dns01 names"})
 			continue
 		}
 		id := edge.DNSModuleID(p)
@@ -1351,19 +1339,40 @@ func checkEgress() result {
 	return result{"egress", "ok", "egress locked down with a non-loopback allow-set", ""}
 }
 
-// configWarnings reports each config.yaml value Mooring corrected instead of refusing to boot
-// (config.LoadWarnings, e.g. out-of-range quiet hours turned off) as a warn. Security logs without an
-// archive are the security archive line instead (checkSecurityArchive).
-func configWarnings(cfg *config.Config) []result {
+// configWarnings reports each value of the effective config Mooring corrected instead of refusing to
+// boot (config.LoadWarnings, e.g. out-of-range quiet hours turned off) as a warn. The fix names where
+// the key the warning starts with is changed (src; nil: not known), config.yaml for quiet hours out
+// of range. Security logs without an archive are the security archive line instead
+// (checkSecurityArchive).
+func configWarnings(cfg *config.Config, src config.Sources) []result {
 	var out []result
 	for _, w := range cfg.LoadWarnings {
 		if strings.HasPrefix(w, config.WarnSecurityLogsNoArchive) {
 			continue
 		}
-		out = append(out, result{"config", "warn", w, "fix it in " + config.DefaultPath + ", then sudo systemctl restart mooring"})
+		fix := "fix it in " + config.DefaultPath + ", then " + restartCommand
+		key, _, _ := strings.Cut(w, " ")
+		key = strings.TrimSuffix(key, ":") // "<key>: …" (the v0.37.0 range warnings) or "<key> …"
+		switch _, movable := config.MovableByPath(key); {
+		case strings.HasPrefix(w, quietHoursRangeWarning):
+			// Intentional: config.yaml, whatever src says. A dashboard quiet hour out of range is
+			// refused, never warned about, so the bad hour of this warning is config.yaml's, also when
+			// the other one comes from the dashboard settings.
+			fix = keyFix(config.Sources{quietStartKey: {Kind: config.SourceFile}}, quietStartKey, "fix it")
+		case movable:
+			fix = keyFix(src, key, "fix it")
+		}
+		out = append(out, result{"config", "warn", w, fix})
 	}
 	return out
 }
+
+// quietHoursRangeWarning starts config's warning about quiet hours out of range, which names both
+// keys (the two apply alike).
+const (
+	quietHoursRangeWarning = "alerting.quiet_start_hour / quiet_end_hour must be"
+	quietStartKey          = "alerting.quiet_start_hour"
+)
 
 // checkTOTP reports the login's two-factor posture from the config (read-only). A
 // disabled state is a warn — login is password-only — with the exact enable steps.
@@ -1502,14 +1511,14 @@ var journalDirs = []string{"/var/log/journal", "/run/log/journal"}
 // securityLogChecks are doctor's security-log lines. cfg nil (config.yaml not loaded): the defaults,
 // without the archive line. None when security logs are off; with host logs off, only the archive and
 // the memory cap. runtime adds the running service's groups to the adm check.
-func securityLogChecks(cfg *config.Config, runtime bool) []result {
+func securityLogChecks(cfg *config.Config, src config.Sources, runtime bool) []result {
 	if cfg != nil && !cfg.SecurityLogs.On() {
 		return nil
 	}
 	var out []result
 	if cfg == nil || cfg.SecurityLogs.HostLogs.On() {
 		out = append(out, checkAdmGroup(runtime))
-		out = append(out, checkHostLogs(cfg)...)
+		out = append(out, checkHostLogs(cfg, src)...)
 	}
 	if cfg != nil {
 		out = append(out, checkSecurityArchive(cfg))
@@ -1606,8 +1615,9 @@ func serviceGroups() (uint32, map[uint32]bool, bool) {
 }
 
 // checkHostLogs reports, for each host log security logs follow, whether the mooring service can read
-// it. Nothing without a mooring user (the adm line says so).
-func checkHostLogs(cfg *config.Config) []result {
+// it. Nothing without a mooring user (the adm line says so). src (nil: not known) says where
+// security_logs.host_logs.journal comes from.
+func checkHostLogs(cfg *config.Config, src config.Sources) []result {
 	var h config.SecurityLogsHost
 	if cfg != nil {
 		h = cfg.SecurityLogs.HostLogs
@@ -1622,8 +1632,12 @@ func checkHostLogs(cfg *config.Config) []result {
 	case follow.AuthLog != "":
 		out = append(out, checkHostLogFile("auth log", follow.AuthLog, uid, groups, true))
 	case !follow.Journal:
+		journal := "remove host_logs.journal: false"
+		if keyWhere(src, "security_logs.host_logs.journal") != config.DefaultPath {
+			journal = keyFix(src, "security_logs.host_logs.journal", "set security_logs.host_logs.journal: true")
+		}
 		out = append(out, result{"auth log", "warn", "no auth log file, and the journal isn't read: security logs collect no sshd/sudo/su events",
-			"set security_logs.host_logs.auth_log in " + config.DefaultPath + ", or remove host_logs.journal: false"})
+			"set security_logs.host_logs.auth_log in " + config.DefaultPath + ", or " + journal})
 	}
 	if follow.Fail2BanLog != "" {
 		out = append(out, checkHostLogFile("fail2ban log", follow.Fail2BanLog, uid, groups, false))

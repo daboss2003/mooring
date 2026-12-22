@@ -39,6 +39,7 @@ type Runner struct {
 	log         *slog.Logger
 	archivePath string
 	cfg         atomic.Pointer[Config]
+	paused      atomic.Bool
 }
 
 // New builds a Runner. archiveDir is where the security-row NDJSON archive lives
@@ -53,6 +54,11 @@ func New(db *store.DB, log *slog.Logger, archiveDir string, cfg Config) *Runner 
 func (r *Runner) SetConfig(cfg Config) { r.cfg.Store(&cfg) }
 
 func (r *Runner) config() Config { return *r.cfg.Load() }
+
+// Pause makes every later pass delete nothing, for the life of the Runner. serve pauses retention
+// while the stored dashboard settings fail their integrity check: the policy it then runs on may be
+// the defaults instead of the operator's.
+func (r *Runner) Pause() { r.paused.Store(true) }
 
 // Run executes one pass shortly after start, then every Interval, until ctx is
 // cancelled. A pass error is logged and paged (security level) but never panics.
@@ -95,6 +101,9 @@ func (r *Runner) runPass(ctx context.Context) {
 // Pass runs one full retention pass over the events table and returns the number
 // of rows pruned. Exported for tests + on-demand invocation.
 func (r *Runner) Pass(ctx context.Context) (int, error) {
+	if r.paused.Load() {
+		return 0, nil
+	}
 	cfg := r.config()
 	total := 0
 

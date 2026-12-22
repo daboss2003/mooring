@@ -45,7 +45,7 @@ func TestDoctorDashboardIsNotProbedWhileTheServiceIsStopped(t *testing.T) {
 		probed := 0
 		probeDashboardEdge = func(h string) edgeProbe { probed++; return otherServer(h) }
 		probeDashboardListener = func(string) error { probed++; return nil }
-		got := readinessChecks(cfg)
+		got := readinessChecks(cfg, nil)
 		var dash *result
 		for i := range got {
 			if got[i].state == "fail" {

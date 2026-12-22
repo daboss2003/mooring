@@ -344,7 +344,8 @@ var plainValues = map[string]string{
 	"admin.subdomain": "admin", "admin.listen": `"127.0.0.1:2019"`, "admin.edge_listen": `"127.0.0.1:9100"`,
 	"cookie.prefix": `"__Secure-"`, "cookie.base_path": "/mooring", "docker.proxy_addr": `"127.0.0.1:2375"`,
 	"caddy_editor.mode": "strict", "compose_validation.mode": "strict", "server.build_concurrency": "auto",
-	"security_logs.response.mode": "recommend",
+	"security_logs.response.mode": "recommend", "edge.dns01_credentials.name": "cf", "edge.dns01_credentials.provider": "cloudflare",
+	"settings_lock": "security",
 }
 
 // The markers. A number read from the file must not be printed either: every number is numberMarker
@@ -427,7 +428,7 @@ func markedYAML(t reflect.Type, prefix, indent string, plain map[string]string, 
 
 // credentialKeys are the keys whose values are secrets (each must hold a marker in both configs).
 var credentialKeys = []string{"encryption_key", "encryption_key_previous", "auth.password_hash", "auth.totp_secret",
-	"users.password_hash", "users.totp_secret", "edge.dns01.api_token", "edge.base_domains.dns01.api_token",
+	"users.password_hash", "users.totp_secret", "edge.dns01.api_token", "edge.base_domains.dns01.api_token", "edge.dns01_credentials.api_token",
 	"github.client_secret", "alerting.dead_mans_url", "backups.s3.access_key_id", "backups.s3.secret_access_key",
 	"security_logs.archive.s3.access_key_id", "security_logs.archive.s3.secret_access_key"}
 

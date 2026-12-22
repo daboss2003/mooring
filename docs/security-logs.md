@@ -300,6 +300,8 @@ Each segment is uploaded as two objects, with one `PutObject` request each:
 - Once a day, Mooring deletes this server's objects whose hour and last-modified time in the
   bucket are both older than `security_logs.archive.retention` (default `365d`, minimum `1d`).
   After a hostname change it also deletes the expired objects of the server's earlier box names.
+  After a start on [dashboard settings that fail their integrity check](./settings.md#integrity-check),
+  it deletes none until the next start.
 
 ### Protect the archive
 
@@ -736,6 +738,9 @@ Retention and disk use:
 - `security_logs.hot_retention` (default `14d`): a segment is removed this long after its hour
   ends. With `security_logs.archive.s3` set, a segment not yet uploaded is kept up to 7 more days,
   then removed and recorded as a `siem.dropped` event.
+- After a start on [dashboard settings that fail their integrity check](./settings.md#integrity-check),
+  no segment and no archived object is removed for its age until the next start.
+  `security_logs.hot_max_disk_mb` and the disk threshold still apply.
 - `security_logs.hot_max_disk_mb` (default `10240`) caps the segments and the data in
   `security.db` together. Over it, the oldest uploaded segments are removed first, then the oldest
   segments not uploaded, each recorded as a `siem.dropped` event (`reason` `disk cap`). The newest

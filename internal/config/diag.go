@@ -35,17 +35,30 @@ const ExitInvalid = 78
 // treat it as "run with sudo", not as a refused file.
 var ErrOtherGroup = errors.New("the config file belongs to another group")
 
-// ParseNamed is Parse with the file's name for its messages ("/etc/mooring/config.yaml").
+// ParseNamed is Parse with the file's name for its messages ("/etc/mooring/config.yaml"). It is the
+// file phase (v0.37.0): a key config.yaml leaves to the dashboard settings is not required, and a
+// rule that needs one is left to Effective (see effective.go).
 func ParseNamed(raw []byte, file string) (*Config, error) {
 	c := &Config{}
 	if err := yamlStrict(raw, c); err != nil {
 		return nil, explain(raw, file, nil, fmt.Errorf("config: parse: %w", err))
 	}
 	applyDefaults(c)
-	if ps := c.Problems(); len(ps) > 0 {
+	if ps := c.problems(fileSetsOf(raw)); len(ps) > 0 {
 		return nil, explain(raw, file, ps, refusal(ps))
 	}
 	return c, nil
+}
+
+// fileSetsOf reports which keys raw (a config.yaml that decodes) writes, from its node tree: a key
+// written with an empty or zero value is set too. It returns nil — every key counts as set — for a
+// file too large to examine (over yamldiag.MaxInput).
+func fileSetsOf(raw []byte) func(path string) bool {
+	ix, err := yamldiag.NewIndex(raw)
+	if err != nil {
+		return nil
+	}
+	return ix.Has
 }
 
 // explain turns a refusal (cause: the strict decode's error, or the validation's with its problems)
@@ -208,14 +221,23 @@ var reloadKeys = map[string]bool{
 }
 
 // ApplyMode says how a change of the top-level or dotted key path ("ip_allowlist",
-// "edge.base_domains") takes effect: ApplyReload only for what a reload really re-reads.
+// "edge.base_domains") takes effect: ApplyReload only for what a reload really re-reads — the keys
+// above, and a dashboard setting applied live (SettingLive: a reload applies the effective config's
+// live keys). SettingRevokeLive is restart: turning it off applies at a reload, turning it on needs
+// a restart.
 func ApplyMode(keyPath string) string {
+	keyPath = strings.TrimSpace(keyPath)
 	top := keyPath
 	if i := strings.IndexAny(top, ".["); i >= 0 {
 		top = top[:i]
 	}
-	if reloadKeys[strings.TrimSpace(top)] {
+	if reloadKeys[top] {
 		return ApplyReload
+	}
+	if mk, ok := movableOf(keyPath); ok {
+		if k, _ := MovableByPath(mk); k.Apply == SettingLive {
+			return ApplyReload
+		}
 	}
 	return ApplyRestart
 }
@@ -223,9 +245,28 @@ func ApplyMode(keyPath string) string {
 // diffOneLevelDown are the top-level keys DiffApply reports by sub-key ("edge.acme_email").
 var diffOneLevelDown = map[string]bool{"edge": true, "server": true, "security_logs": true, "alerting": true}
 
+// diffDown reports whether DiffApply lists the keys under the block at path one by one: the blocks
+// above, and one that holds a dashboard setting a reload applies (session, server.start_gate) but
+// isn't applied whole by a reload.
+func diffDown(path string) bool {
+	if diffOneLevelDown[path] {
+		return true
+	}
+	if ApplyMode(path) == ApplyReload {
+		return false
+	}
+	for _, k := range Movable {
+		if k.Apply == SettingLive && strings.HasPrefix(k.Path, path+".") {
+			return true
+		}
+	}
+	return false
+}
+
 // DiffApply compares two loaded configs and lists the changed top-level keys by how they take
 // effect (each sorted; a key appears once). Keys under edge, server, security_logs and alerting are
-// listed one level down ("edge.base_domains").
+// listed one level down ("edge.base_domains"), and so are the keys of a block that holds a setting a
+// reload applies ("session.idle_timeout", "server.start_gate.max_settle").
 func DiffApply(old, updated *Config) (reload, restart []string) {
 	if old == nil {
 		old = &Config{}
@@ -252,8 +293,8 @@ func diffFields(a, b reflect.Value, prefix string, changed *[]string) {
 		if key == "" || reflect.DeepEqual(a.Field(i).Interface(), b.Field(i).Interface()) {
 			continue
 		}
-		if prefix == "" && diffOneLevelDown[key] && a.Field(i).Kind() == reflect.Struct {
-			diffFields(a.Field(i), b.Field(i), key+".", changed)
+		if a.Field(i).Kind() == reflect.Struct && diffDown(prefix+key) {
+			diffFields(a.Field(i), b.Field(i), prefix+key+".", changed)
 			continue
 		}
 		*changed = append(*changed, prefix+key)

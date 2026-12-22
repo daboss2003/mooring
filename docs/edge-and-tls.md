@@ -138,6 +138,9 @@ one wildcard DNS record serves every app.
    ```
 
 3. Restart: `sudo systemctl restart mooring`.
+
+   `edge.base_domain` can also be set on the dashboard's Settings page
+   ([Dashboard settings](./settings.md)); it applies at the next restart.
 4. Use `subdomain` in the app's `mooring.yaml`:
 
    ```yaml
@@ -173,8 +176,8 @@ one wildcard DNS record serves every app.
 - The deploy log line `⚠ the wildcard record for *.apps.example.com isn't resolving yet …` means the
   DNS record is missing. The deploy continues; the certificate cannot be issued until the record
   exists.
-- A deploy fails with `subdomain "shop" needs edge.base_domain set in config.yaml …` when no base
-  domain is set.
+- A deploy fails with `subdomain "shop" needs edge.base_domain set in config.yaml or the dashboard settings …`
+  when no base domain is set.
 - Without `dns01`, each subdomain gets its own certificate. With `dns01`, the base domain gets one
   wildcard certificate ([Wildcard certificates with DNS-01](./edge-certificates.md#wildcard-certificates-with-dns-01)).
 - A cert binding takes `subdomain` the same way.
@@ -224,9 +227,12 @@ The route's hostname is `shop.staging.example.com`.
   below another.
 - A single route or cert binding can select another base domain with its own `base_domain` key,
   which is valid only together with `subdomain`.
-- A name that is not in `config.yaml` fails the deploy:
-  `subdomain "shop" uses base_domain namespace "staging", which is not declared in config.yaml edge.base_domains`.
+- A name that is not in `edge.base_domains` fails the deploy:
+  `subdomain "shop" uses base_domain namespace "staging", which is not declared in edge.base_domains (config.yaml or the dashboard settings)`.
 - Each entry can have its own `dns01` and `catch_all` ([Edge certificates](./edge-certificates.md)).
+- `edge.base_domains` can also be set on the Settings page, as YAML, with `dns01` written as
+  `{credential: NAME}` ([Dashboard settings](./settings.md#dns-01-credentials)). A change applies at
+  the next restart; a catch-all turned off applies at once.
 
 ## Several paths on one hostname
 
@@ -318,6 +324,9 @@ webhook sender has no URL it can reach.
 
 - With `edge.base_domain` set, `admin.subdomain: admin` is the short form for
   `admin.<base_domain>`. Set `hostname` or `subdomain`, not both.
+- With `admin.subdomain`, a change of `edge.base_domain` on the Settings page moves the dashboard
+  at the next restart. The page asks for the new hostname to be typed in and checks that it
+  resolves to this server ([Moving the dashboard's base domain](./settings.md#moving-the-dashboards-base-domain)).
 - The dashboard hostname cannot be a base domain itself (`apps.example.com`); use a hostname below
   it.
 - `ip_allowlist` cannot contain an entry that admits every address (`0.0.0.0/0`, `::/0`) while a
@@ -552,18 +561,23 @@ dashboard hostname, and stop once it has one.
 
 ## Configuration keys
 
-Keys in `config.yaml`. All are read when Mooring starts; change them with
-`sudo mooring config edit` and `sudo systemctl restart mooring`.
+Keys in `config.yaml`. They are read when Mooring starts; change them with
+`sudo mooring config edit` and `sudo systemctl restart mooring`. `edge.apply_probe_window` and a
+catch-all turned off (`edge.catch_all`, `edge.base_domains`) also apply on
+`sudo systemctl reload mooring`. `edge.acme_email`, `edge.acme_ca`, `edge.base_domain`,
+`edge.base_domains`, `edge.dns01`, `edge.catch_all`, `edge.trusted_proxies`, `edge.l4_enabled` and
+`edge.apply_probe_window` can also be set on the Settings page ([Dashboard settings](./settings.md)).
 
 | Key | Default | Meaning |
 |---|---|---|
 | `edge.mode` | `managed` | `managed` or `external` ([Managed and external mode](#managed-and-external-mode)). |
-| `edge.acme_email` | none | ACME contact. Required with `managed`. |
-| `edge.acme_ca` | none | ACME directory URL of the issuer. Required with `managed`. |
-| `edge.apply_probe_window` | `20s` | How long a deploy waits for the edge to serve every route of the app. |
+| `edge.acme_email` | none | ACME contact. Required with `managed`, in `config.yaml` or the dashboard settings. |
+| `edge.acme_ca` | none | ACME directory URL of the issuer, `https://`. Required with `managed`, in `config.yaml` or the dashboard settings. |
+| `edge.apply_probe_window` | `20s` | How long a deploy waits for the edge to serve every route of the app. `0s`–`30m`. |
 | `edge.base_domain` | none | Default base domain for `subdomain`. |
 | `edge.base_domains` | none | Named base domains: `name`, `domain`, `dns01`, `catch_all`. |
-| `edge.dns01` | none | `provider` and `api_token` for the wildcard certificate of `edge.base_domain`. |
+| `edge.dns01` | none | `credential`, or `provider` and `api_token`, for the wildcard certificate of `edge.base_domain`. |
+| `edge.dns01_credentials` | none | Named DNS provider tokens: `name`, `provider`, `api_token`. A `dns01` block refers to one with `credential`. |
 | `edge.catch_all` | `false` | Allows one catch-all route on `edge.base_domain`. Requires `edge.dns01`. |
 | `edge.cas` | none | Additional ACME issuers: `name`, `directory_url`, `email`, `trusted_root`. |
 | `edge.trusted_proxies` | none | Proxies in front of the edge. Requires Caddy 2.11 or later. |
@@ -579,6 +593,6 @@ Where each is described:
 
 | Keys | Page |
 |---|---|
-| `edge.acme_*`, `edge.dns01`, `edge.catch_all`, `edge.cas` | [Edge certificates](./edge-certificates.md) |
+| `edge.acme_*`, `edge.dns01`, `edge.dns01_credentials`, `edge.catch_all`, `edge.cas` | [Edge certificates](./edge-certificates.md) |
 | `edge.trusted_proxies`, `edge.client_ip_header`, `edge.l4_*` | [Proxies and load balancing](./edge-proxies-and-load-balancing.md) |
 | Every key of `config.yaml` | [`config.yaml` reference](./host-file.md) |

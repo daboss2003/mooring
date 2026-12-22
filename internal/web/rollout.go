@@ -90,7 +90,7 @@ var (
 // progress to o.OnLine. It returns the problems it reported; the error is non-nil only when ctx
 // ended or o.Lock refused, and then the remaining steps didn't run.
 func (s *Server) runRollout(ctx context.Context, steps []rolloutStep, o rolloutOpts) ([]rolloutProblem, error) {
-	r := &rolloutRun{s: s, o: o, onLine: o.OnLine, set: s.cfg.Server.StartGateSettings(), began: time.Now()}
+	r := &rolloutRun{s: s, o: o, onLine: o.OnLine, set: s.startGateSettings(), began: time.Now()}
 	if r.onLine == nil {
 		r.onLine = func(string) {}
 	}
@@ -681,7 +681,7 @@ func restartPolicy(p string) bool {
 func (s *Server) deployTimeout() time.Duration {
 	budget := 45 * time.Minute // server.start_gate.rollout_budget's default
 	if s.cfg != nil {
-		budget = s.cfg.Server.StartGateSettings().RolloutBudget
+		budget = s.startGateSettings().RolloutBudget
 	}
 	return gitDeployTimeout + budget + 10*time.Minute
 }

@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daboss2003/mooring/internal/crypto"
@@ -44,7 +45,8 @@ type Session struct {
 // Manager owns session lifecycle against the DB.
 type Manager struct {
 	db       *store.DB
-	idle     time.Duration
+	idle     atomic.Int64 // the idle timeout (a time.Duration); SetIdleTimeout changes it while requests run
+	idleMu   sync.Mutex   // one SetIdleTimeout at a time
 	absolute time.Duration
 	bootWall time.Time     // wall clock at process start
 	bootMono time.Duration // monotonic reading at process start
@@ -58,11 +60,11 @@ type Manager struct {
 func New(db *store.DB, idle, absolute time.Duration) *Manager {
 	m := &Manager{
 		db:       db,
-		idle:     idle,
 		absolute: absolute,
 		bootWall: time.Now(),
 		bootMono: monoNow(),
 	}
+	m.idle.Store(int64(idle))
 	persisted := m.readHighWater()
 	now := m.bootWall.Unix()
 	m.hw = persisted
@@ -72,6 +74,31 @@ func New(db *store.DB, idle, absolute time.Duration) *Manager {
 	m.hwPersisted = persisted
 	return m
 }
+
+// SetIdleTimeout changes the idle timeout of every session from the next request on: a session idle
+// for d or longer is then gone. Raising it first deletes the sessions already idle for the old
+// timeout or longer, so a session that had idled out stays gone; if that delete fails the timeout is
+// left as it was and the error is returned. A d of zero or less is ignored. Safe for concurrent use;
+// it runs a statement, so never call it while a query's rows are open.
+func (m *Manager) SetIdleTimeout(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	m.idleMu.Lock()
+	defer m.idleMu.Unlock()
+	if old := time.Duration(m.idle.Load()); d > old {
+		// The same expiry as lookup: gone once now - last_seen >= the timeout.
+		cut := m.effectiveNow().Add(-old).Unix()
+		if _, err := m.db.ExecContext(ctx, `DELETE FROM sessions WHERE last_seen_at <= ?`, cut); err != nil {
+			return err
+		}
+	}
+	m.idle.Store(int64(d))
+	return nil
+}
+
+// IdleTimeout returns the idle timeout in force.
+func (m *Manager) IdleTimeout() time.Duration { return time.Duration(m.idle.Load()) }
 
 func hashID(raw string) []byte {
 	h := sha256.Sum256([]byte(raw))
@@ -114,6 +141,9 @@ func (m *Manager) lookup(ctx context.Context, rawID string, refresh bool) (*Sess
 	if rawID == "" {
 		return nil, ErrNotFound
 	}
+	// Read before the row: a SetIdleTimeout raise deletes the idled-out rows before it stores the new
+	// timeout, so a row read after that delete never meets the timeout from before it.
+	idle := m.IdleTimeout()
 	var (
 		username            string
 		createdAt, lastSeen int64
@@ -135,7 +165,7 @@ func (m *Manager) lookup(ctx context.Context, rawID string, refresh bool) (*Sess
 		_ = m.deleteByHash(ctx, hashID(rawID))
 		return nil, ErrNotFound
 	}
-	if now.Sub(time.Unix(lastSeen, 0)) >= m.idle {
+	if now.Sub(time.Unix(lastSeen, 0)) >= idle {
 		_ = m.deleteByHash(ctx, hashID(rawID))
 		return nil, ErrNotFound
 	}
@@ -179,7 +209,7 @@ func (m *Manager) ActivePeers(ctx context.Context) ([]netip.Addr, error) {
 	// The same expiry as lookup: valid while now < absolute_exp and now - last_seen < idle.
 	rows, err := m.db.QueryContext(ctx,
 		`SELECT DISTINCT peer_ip FROM sessions WHERE absolute_exp > ? AND last_seen_at > ?`,
-		now.Unix(), now.Add(-m.idle).Unix())
+		now.Unix(), now.Add(-m.IdleTimeout()).Unix())
 	if err != nil {
 		return nil, err
 	}

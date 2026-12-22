@@ -1,0 +1,11 @@
+{{template "top" .}}
+{{template "nav" .}}
+<main class="wrap">
+  <h1>Restarting Mooring</h1>
+  <section class="panel" role="status">
+    <p>Mooring is restarting. This page opens the settings again in about 10 seconds.</p>
+    <p class="muted small">If the dashboard doesn't come back, check the service on the server: <code>sudo systemctl status mooring</code>.</p>
+    <a class="btn btn-ghost btn-sm" href="/settings">Open the settings now</a>
+  </section>
+</main>
+{{template "bottom" .}}

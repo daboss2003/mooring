@@ -139,3 +139,19 @@ type busySem struct{}
 
 func (busySem) TryAcquire() bool { return false }
 func (busySem) Release()         {}
+
+// KeepAll: backups are still made, and none is pruned (serve sets it while the stored dashboard
+// settings fail their integrity check).
+func TestKeepAllPrunesNothing(t *testing.T) {
+	cat, dir := testCatalog(t)
+	run := &fakeRunner{volumes: "v1\n", tar: []byte("x")}
+	cfg := Config{Interval: time.Hour, Retention: 2, KeepAll: true, HelperImage: "b", Key: make([]byte, 32), EnvFileDir: dir}
+	r := New(run, fakeSem{}, cat, func() []string { return []string{"shop"} }, nil, cfg, nil, nil)
+	for i := 0; i < 4; i++ {
+		r.BackupAll(context.Background())
+	}
+	recs, _ := cat.List(context.Background())
+	if len(recs) != 4 {
+		t.Fatalf("KeepAll must keep every backup, got %d of 4", len(recs))
+	}
+}

@@ -12,7 +12,7 @@ See also: [Alerts](./alerting.md) · [`config.yaml` reference](./host-file.md) �
 
 | Backup | Contents | Taken |
 |---|---|---|
-| Mooring state | Mooring's database: every app's settings, definitions, routes and secrets (the secrets stay encrypted). | When you click **Back up state now**, and daily when `backups.s3` is set. |
+| Mooring state | Mooring's database: every app's settings, definitions, routes and secrets (the secrets stay encrypted), and the stored [dashboard settings](./settings.md). | When you click **Back up state now**, and daily when `backups.s3` is set. |
 | App data volume | The contents of one Docker volume of an app. | On a schedule, when `backups.enabled` is `true`. |
 
 - Every backup is one encrypted `.mbk` file under `<data_dir>/backups/`, encrypted with
@@ -20,7 +20,8 @@ See also: [Alerts](./alerting.md) · [`config.yaml` reference](./host-file.md) �
 - A backup can only be restored with the key it was made with, as `encryption_key` or
   `encryption_key_previous` ([the master key](#the-master-key-and-key-rotation)). Keep that key in
   a place that is not the server and not the bucket.
-- `config.yaml` is not part of any backup.
+- `config.yaml` is not part of any backup. The dashboard settings are: a restore of a
+  Mooring-state backup brings back the dashboard settings as they were when the backup was made.
 - A Mooring-state backup holds the whole of Mooring's state. One app cannot be restored from it
   separately.
 - Redeploying an app from its `mooring.yaml` recreates the app with empty volumes. Its data comes
@@ -70,6 +71,9 @@ Needs the `owner` role.
 - The database that was there is kept next to it as `mooring.db.pre-restore-<time>`.
 - The restore does not bring back app data volumes; see
   [Restore a data volume](#restore-a-data-volume).
+- The restored database holds the [dashboard settings](./settings.md) of the backup. A key the new
+  server's `config.yaml` sets wins over them. `sudo mooring config check` before step 4 checks the
+  two together; `sudo mooring settings list` shows them.
 
 ## Set up the S3 bucket
 
@@ -362,8 +366,8 @@ downloads.
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled` | `false` | Turn scheduled volume backups on. |
-| `schedule` | `24h` | Time between two runs. At least `1h`. |
-| `retention` | `7` | Backups kept per volume. Older ones are deleted, in the bucket first, then on the server. |
+| `schedule` | `24h` | Time between two runs. `1h`–`31d`. |
+| `retention` | `7` | Backups kept per volume. Older ones are deleted, in the bucket first, then on the server. While Mooring runs after a start that found the stored [dashboard settings](./settings.md#integrity-check) failing their integrity check, no backup is deleted. |
 | `helper_image` | `busybox:1.36` | Image (with `tar`) of the container that reads or writes a volume. |
 | `s3` | none | See [Set up the S3 bucket](#set-up-the-s3-bucket). |
 
@@ -427,6 +431,7 @@ is an optional second key of the same form: the key used before a key change.
 |---|---|
 | Values Mooring stores encrypted (secrets, credentials) | Written with `encryption_key`. Read with `encryption_key`, then with `encryption_key_previous` when it is set. |
 | Stored `mooring.yaml` versions | Each carries an HMAC keyed from `encryption_key`. A version whose HMAC does not verify under `encryption_key` is not used for a deploy or a rollback. |
+| Stored [dashboard settings](./settings.md) versions | Each carries an HMAC keyed from `encryption_key`. A version that verifies under `encryption_key` or `encryption_key_previous` is valid. When the newest one verifies under neither, Mooring runs on `config.yaml` and the defaults ([Integrity check](./settings.md#integrity-check)). |
 | The Caddy build record (`<data_dir>/bin/caddy.sums`) | An HMAC keyed from `encryption_key`. A record that verifies with `encryption_key_previous` is accepted. |
 | The key check | A known value sealed with the master key and stored in the database. `serve`, `verify-key`, `token` and `secret import` check it. Only `serve` writes it: on a new database, and when a key change completes. |
 | The key-change record | The settings row `key_change`: which change of `encryption_key` the database is in or last completed (`moving` or `done`). It names the two keys by a fingerprint (HMAC-SHA256 under the key), never by the key. Only `serve` writes it. |
@@ -463,7 +468,7 @@ is an optional second key of the same form: the key used before a key change.
    ```
 
    ```text
-   level=INFO msg="key change: the move to encryption_key is complete" values_rekeyed=42 values_unreadable=0 versions_resigned=12 versions_invalid=0
+   level=INFO msg="key change: the move to encryption_key is complete" values_rekeyed=42 values_unreadable=0 versions_resigned=12 versions_invalid=0 settings_resigned=3 settings_invalid=0
    level=INFO msg="key change: encryption_key_previous is no longer needed by the database; remove it from config.yaml, and keep a copy offline while backups or security-log archives made with it are kept"
    ```
 
@@ -480,21 +485,24 @@ At every start with `encryption_key_previous` set, before anything else uses the
    `encryption_key_previous`.
 3. Signs again with `encryption_key` every stored `mooring.yaml` version that verifies only under
    `encryption_key_previous`. The version's content does not change.
-4. Writes the Caddy build record again with `encryption_key` when it verifies only under
+4. Signs again with `encryption_key` every stored dashboard settings version that verifies only
+   under `encryption_key_previous`. The settings do not change.
+5. Writes the Caddy build record again with `encryption_key` when it verifies only under
    `encryption_key_previous`. While the service runs as root, a record that exists fails this
    step: `the Caddy build record can't be signed again while the service runs as root; start it as
    its service user`.
-5. When steps 2 to 4 succeeded, stores the key check under `encryption_key` and records the change
+6. When steps 2 to 5 succeeded, stores the key check under `encryption_key` and records the change
    as `done`, in one transaction.
 
 | Start log line | Meaning |
 |---|---|
-| `INFO key change: the move to encryption_key is complete` | Steps 1 to 5 succeeded. `values_rekeyed` and `versions_resigned` count what was moved at this start: `0` when nothing was left. |
+| `INFO key change: the move to encryption_key is complete` | Steps 1 to 6 succeeded. `values_rekeyed`, `versions_resigned` and `settings_resigned` count what was moved at this start: `0` when nothing was left. |
 | `INFO key change: encryption_key_previous is no longer needed by the database; …` | The change is recorded as `done`. Remove `encryption_key_previous` from `config.yaml`. |
 | `WARN key change: stored values that open with neither encryption_key nor encryption_key_previous are left as they are` with `<table>=<count>` | Values neither key opens, counted by database table (`env_blobs`, `app_git`, `alert_channels`, …). The key change completes. |
 | `WARN key change: stored mooring.yaml versions that verify under neither encryption_key nor encryption_key_previous are left as they are, and stay refused` with `count` | A rollback to those versions stays refused. Deploy the app to store a new version. The key change completes. |
+| `WARN key change: stored dashboard settings versions that verify under neither encryption_key nor encryption_key_previous are left as they are, and stay refused` with `count` | Those versions can't be restored. When the newest is one of them, see [Integrity check](./settings.md#integrity-check). The key change completes. |
 | `ERROR key change: moving the data to encryption_key did not finish; …` with `err` | A step failed; `err` names it. The service starts and reads with both keys. The change stays `moving`, and the next start runs the steps again. |
-| `INFO edge: the Caddy build record was made with encryption_key_previous; wrote it again with encryption_key` | Step 4 rewrote the record. |
+| `INFO edge: the Caddy build record was made with encryption_key_previous; wrote it again with encryption_key` | Step 5 rewrote the record. |
 
 - The steps run at every start while `encryption_key_previous` is set. A stop or a crash during
   them loses nothing: the next start does the rest.

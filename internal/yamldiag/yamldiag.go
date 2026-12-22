@@ -129,10 +129,12 @@ func NewIndex(raw []byte) (*Index, error) { return newIndex(raw) }
 func (ix *Index) Pos(path string) (Pos, bool) { return ix.pos(path) }
 
 // Has reports whether path is written in the file (also with an empty or zero value), directly or
-// through an alias or a merge.
+// through an alias or a merge. A key is read as the decoder reads it (an alias key as its anchor's
+// key, a !!binary key decoded). Intentional: a path under a mapping that holds a key the decoder
+// can't read counts as written — the file is refused anyway, and nothing may pass for unset.
 func (ix *Index) Has(path string) bool {
-	_, _, _, ok := ix.lookup(path)
-	return ok
+	_, _, _, ok, unsure := ix.lookup(path)
+	return ok || unsure
 }
 
 // Semantic adds validation problems (each with a Path and a Msg, Kind KindSemantic) to d, filling

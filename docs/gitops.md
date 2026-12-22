@@ -119,7 +119,8 @@ to set them. A deploy fails when no language can be detected.
 | Auto-deploy | Deploys a fetched commit without a click. | A webhook call, when **Auto-deploy on webhook** is on and the update is a fast-forward. |
 
 - The background check fetches every connected repository every 2 minutes. Set `git.poll_interval`
-  in `config.yaml` to change it; `0` turns it off. The background check never deploys.
+  in `config.yaml` or on the [Settings page](./settings.md) to change it, at most `24h`; `0` turns
+  it off. The background check never deploys.
 - A fetch that finds the deployed commit is no longer in the branch's history (a force-push) shows
   **History was rewritten on the remote**. It can be deployed from the dashboard only.
 - Setup scripts (`spec.setup`) never run during a deploy. An owner runs one from the app's
@@ -595,7 +596,9 @@ What is kept: the repository at its remote, the GitHub connection, and Mooring's
 holds the whole of Mooring's state, not one app.
 
 - A wrong password or code answers `password or 2FA code incorrect — app not deleted` and counts
-  towards the sign-in lockout.
+  towards the sign-in lockout. A 2FA code this session just used in a re-authentication refused
+  after the check answers `This 2FA code was already used. Enter the next code. App not deleted.`
+  and is not counted.
 - Delete is unavailable while Mooring cannot run Docker commands; the page says why.
 - Delete waits up to 45 seconds for a fetch, deploy or certificate renewal that is running. Then
   it answers `409` with

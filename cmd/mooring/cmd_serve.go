@@ -59,6 +59,7 @@ import (
 	"github.com/daboss2003/mooring/internal/scale"
 	"github.com/daboss2003/mooring/internal/selfheal"
 	"github.com/daboss2003/mooring/internal/servicelog"
+	"github.com/daboss2003/mooring/internal/settingsstore"
 	"github.com/daboss2003/mooring/internal/setupstore"
 	"github.com/daboss2003/mooring/internal/siem"
 	"github.com/daboss2003/mooring/internal/socketproxy"
@@ -86,28 +87,81 @@ func cmdServe(args []string) error {
 	baseLogHandler := slog.NewTextHandler(serveLogOut, &slog.HandlerOptions{Level: slog.LevelInfo})
 	log := slog.New(baseLogHandler)
 
-	cfg, err := config.Load(*configPath)
+	// The file phase: config.yaml alone. Until the database is open only keys that config.yaml alone
+	// sets are read (data_dir, the keys, edge.mode, admin.listen, setup): every other key may come from
+	// the dashboard settings, which the effective config below merges in.
+	fileCfg, fileRaw, err := loadFileAndRaw(*configPath)
 	if err != nil {
 		// fail-closed: refuse to boot, with one line. A file that is refused, or that the service
 		// may not read, exits with the status the unit doesn't restart on
-		// (RestartPreventExitStatus): restarting can't fix a file. Only that and the two start-up
+		// (RestartPreventExitStatus): restarting can't fix a file. Only that and the start-up
 		// refusals below (refuseStart) use it. A file that isn't there exits 1 and is retried
 		// (configStartExit), like a Docker or database failure.
 		logConfigRefused(log, *configPath, err)
 		return &exitError{code: configStartExit(err), err: err, printed: true}
-	}
-	for _, w := range cfg.LoadWarnings {
-		log.Warn("config: " + w)
 	}
 
 	// Capture Mooring's own WARN/ERROR operational events (deploys, builds, scans, backups, git
 	// fetches, scale decisions) for the dashboard Activity tab — deduped, ~24h retention, backed by a
 	// JSONL file separate from the SQLite DB (never holds raw log volume in memory). Rewrap the logger
 	// so everything from here on is teed into the store as well as journald.
-	eventStore := eventlog.New(filepath.Join(cfg.DataDir, "events.jsonl"))
+	eventStore := eventlog.New(filepath.Join(fileCfg.DataDir, "events.jsonl"))
 	log = slog.New(eventlog.NewHandler(baseLogHandler, eventStore))
 	// Per-route edge error log (4xx/5xx), fed by the edge access-log stream when the edge is managed.
-	edgeErrStore := edgeerr.New(filepath.Join(cfg.DataDir, "edge-errors.jsonl"))
+	edgeErrStore := edgeerr.New(filepath.Join(fileCfg.DataDir, "edge-errors.jsonl"))
+
+	// Fail-closed: probe that the sandbox actually lets us write the dirs we need,
+	// BEFORE the first deploy/edge-start EROFS's lazily. A missing ReadWritePaths
+	// entry (e.g. a changed data_dir, or no RuntimeDirectory) becomes a clear boot
+	// error naming the path, not a mysterious "deploy hangs / edge crash-loops".
+	// Intentional (owner decision): exit 1, which the unit restarts on, not 78. The directory may
+	// be on a volume that attaches after the service starts; the retry every 2s picks it up.
+	if err := checkWritablePaths(fileCfg, log); err != nil {
+		return failStart(log, "a required directory is missing or not writable; not starting", err,
+			"make it writable by the service user and list it in the unit's ReadWritePaths (a non-default data_dir must be added there); "+unitRetryNote)
+	}
+
+	db, err := store.Open(filepath.Join(fileCfg.DataDir, "mooring.db"))
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	// Fail-closed key/DB sentinel check (plan §5.1; review #21): if a key-check
+	// sentinel exists, a configured key MUST open it, else refuse to boot rather
+	// than seal future writes under a key that can't read existing rows. With
+	// encryption_key_previous set, the key-change pass runs here, before anything
+	// else uses the database. The cipher is the master cipher for secrets at rest.
+	// Intentional: context.Background(), not the signal context made below: a stop
+	// during the pass ends the process, and the next start does the pass again.
+	cipher, err := serveKeyStart(context.Background(), fileCfg, db, log)
+	if err != nil {
+		return err
+	}
+	alertStore := alertstore.New(db, cipher)
+
+	// The effective config: config.yaml with the newest stored dashboard settings for every key the file
+	// doesn't set (config.yaml wins per key). Read after the key-change pass, which signed the stored
+	// versions again. From here on everything reads cfg.
+	settings, err := startServeSettings(context.Background(), *configPath, fileRaw, fileCfg, db, infraAlertsOf(alertStore), log)
+	if err != nil {
+		return err
+	}
+	cfg := settings.cfg
+	for _, w := range cfg.LoadWarnings {
+		log.Warn("config: " + w)
+	}
+
+	// Setup sandbox (M9, Mode 3 — OFF by default, hard-gated). Fail-closed boot precondition: if
+	// setup is enabled the host MUST provide a working sandbox (plan §5.1) or we refuse to boot.
+	// Checked here, before anything is started.
+	if cfg.Setup.Enabled {
+		if ok, why := sandboxAvailable(); !ok {
+			return refuseStart(log, "setup.enabled is set but this host has no working sandbox; not starting", errors.New(why),
+				"install what the sandbox needs, or set setup.enabled: false in config.yaml, then: "+restartCommand)
+		}
+	}
+
 	// Retained per-service log capture (ON by default): per-service segment files under
 	// <data_dir>/service-logs, since it persists the app's own stdout/stderr to disk. nil (feature off)
 	// makes the Logs page show how to turn it on. The pre-segment single file is imported once.
@@ -141,46 +195,12 @@ func cmdServe(args []string) error {
 		servicelog.Purge(serviceLogDir, legacyServiceLogPath)
 	}
 
-	// Fail-closed: probe that the sandbox actually lets us write the dirs we need,
-	// BEFORE the first deploy/edge-start EROFS's lazily. A missing ReadWritePaths
-	// entry (e.g. a changed data_dir, or no RuntimeDirectory) becomes a clear boot
-	// error naming the path, not a mysterious "deploy hangs / edge crash-loops".
-	// Intentional (owner decision): exit 1, which the unit restarts on, not 78. The directory may
-	// be on a volume that attaches after the service starts; the retry every 2s picks it up.
-	if err := checkWritablePaths(cfg, log); err != nil {
-		return failStart(log, "a required directory is missing or not writable; not starting", err,
-			"make it writable by the service user and list it in the unit's ReadWritePaths (a non-default data_dir must be added there); "+unitRetryNote)
-	}
-
-	db, err := store.Open(filepath.Join(cfg.DataDir, "mooring.db"))
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	// Fail-closed key/DB sentinel check (plan §5.1; review #21): if a key-check
-	// sentinel exists, a configured key MUST open it, else refuse to boot rather
-	// than seal future writes under a key that can't read existing rows. With
-	// encryption_key_previous set, the key-change pass runs here, before anything
-	// else uses the database. The cipher is the master cipher for secrets at rest.
-	// Intentional: context.Background(), not the signal context made below: a stop
-	// during the pass ends the process, and the next start does the pass again.
-	cipher, err := serveKeyStart(context.Background(), cfg, db, log)
-	if err != nil {
-		return err
-	}
-	// Setup sandbox (M9, Mode 3 — OFF by default, hard-gated). Fail-closed boot precondition: if
-	// setup is enabled the host MUST provide a working sandbox (plan §5.1) or we refuse to boot.
-	// Checked here, before anything is started.
-	if cfg.Setup.Enabled {
-		if ok, why := sandboxAvailable(); !ok {
-			return refuseStart(log, "setup.enabled is set but this host has no working sandbox; not starting", errors.New(why),
-				"install what the sandbox needs, or set setup.enabled: false in config.yaml, then: "+restartCommand)
-		}
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// The dashboard's Restart Mooring button ends serve through this, the way SIGTERM does, while the
+	// signals stay watched.
+	ctx, cancelServe := context.WithCancel(sigCtx)
+	defer cancelServe()
 	clampMemoryLimit(log, os.ReadFile) // GOMEMLIMIT never above the service's memory cap
 
 	// Read plane (M2/M3): poll Docker via the loopback socket-proxy, sample host,
@@ -261,11 +281,7 @@ func cmdServe(args []string) error {
 	// exactly like the edge — it must never be a target. This must not depend on the
 	// operator remembering to list it, so seed it BEFORE the web server and the
 	// self-heal watcher read cfg.ProtectedProjects (review finding).
-	protectManagedProxy(cfg)
-	// Reserve the managed-ntfy project name so it can never become an operator app or a
-	// lifecycle/self-heal target. The container itself is only run when the operator
-	// configures a Mooring-hosted ntfy alert channel.
-	protectProject(cfg, ntfy.Project)
+	protectServeProjects(cfg)
 
 	if !cfg.Docker.ExternalProxy {
 		wg.Add(1)
@@ -307,12 +323,19 @@ func cmdServe(args []string) error {
 	// never wedge the disk, while NEVER silently dropping a security row. Joined
 	// before the deferred db.Close() (review #8).
 	retentionRunner := retention.New(db, log, cfg.DataDir, toRetentionConfig(cfg))
+	settings.pauseRetention(retentionRunner, log) // while the stored settings fail their check
 	wg.Add(1)
 	go func() { defer wg.Done(); retentionRunner.Run(ctx) }()
+	// The live keys after start-up (SIGHUP, a dashboard save) reach the retention runner and the
+	// dashboard's live config through live, one change at a time; a dashboard save that applies them
+	// closes an open settings_tampered alert, as a reload does. live.web is set once the dashboard
+	// exists.
+	live := newServeLive(retentionRunner.SetConfig, infraAlertsOf(alertStore), settings.tampered, log)
 
-	// Alert engine (M10, plan §8): read-and-notify only. Runs only when enabled;
+	// Alert engine (M10, plan §8): read-and-notify only. Runs only when enabled (or while the stored
+	// settings fail their check and config.yaml doesn't set alerting.enabled: settings.alertEngineOn);
 	// the evaluator + notifier + heartbeat are joined before the deferred db.Close.
-	alertStore := alertstore.New(db, cipher)
+	// (alertStore is opened right after the key start: the settings step raises its alert there.)
 
 	// Security logs (docs/security-logs.md; on by default): app output, the edge access log, Mooring's
 	// audit events and the host's auth logs, redacted, kept on this host and archived to S3. Started
@@ -336,7 +359,8 @@ func cmdServe(args []string) error {
 	if responder != nil {
 		defer responder.Close()
 	}
-	secLogs := openSecurityLogs(ctx, cfg, alertStore, db, log, withResponder(cfg, responder)...)
+	// While the stored settings fail their check nothing is removed for its age (settings.keepSecurityLogs).
+	secLogs := openSecurityLogsKeeping(ctx, cfg, alertStore, db, log, settings.keepSecurityLogs(log), withResponder(cfg, responder)...)
 	defer secLogs.close()
 	late.secLogs.Store(secLogs)
 	respondAudit.SetSink(secLogs.auditSink())
@@ -521,12 +545,13 @@ func cmdServe(args []string) error {
 			},
 			log,
 		)
+		live.onLive(func(c *config.Config) { gc.SetBuildCache(c.Server.BuildCacheGCOn(), c.Server.BuildCacheKeepSize()) })
 		wg.Add(1)
 		go func() { defer wg.Done(); gc.Run(ctx) }()
 		log.Info("disk-pressure auto-reclaim enabled", "threshold_pct", cfg.Server.DiskGCThresholdPct())
 	}
 
-	if cfg.Alerting.Enabled {
+	if settings.alertEngineOn(log) {
 		// The "open in dashboard" link in notifications is derived from admin.hostname
 		// (we already know where the dashboard lives) — no separate admin_url.
 		adminURL := ""
@@ -618,7 +643,7 @@ func cmdServe(args []string) error {
 			}
 			alertCb := backupAlertFn(backupAlerts)
 			bsCfg := backupsched.Config{
-				Interval: cfg.BackupSchedule(), Retention: cfg.BackupRetention(),
+				Interval: cfg.BackupSchedule(), Retention: cfg.BackupRetention(), KeepAll: settings.keepAllBackups(log),
 				HelperImage: cfg.BackupHelperImage(), Key: key,
 				EnvFileDir: filepath.Join(cfg.DataDir, "backups", ".creds"), S3Prefix: s3prefix,
 			}
@@ -801,11 +826,9 @@ func cmdServe(args []string) error {
 				bootCfg.Store(&cfg)
 			}, log))
 			// Caddy logs the error of a refused /load, which can carry a dns01 token (a provider module
-			// echoes one it finds malformed): keep the tokens out of the journal.
-			var tokens []string
-			for _, w := range wildcards {
-				tokens = append(tokens, w.DNS01Token)
-			}
+			// echoes one it finds malformed): keep the tokens out of the journal, every named credential's
+			// too.
+			tokens := edgeRedactTokens(cfg, wildcards)
 			sup.Stderr = edge.NewNoticeFilter(edge.NewRedactWriter(os.Stderr, tokens))
 			// A Caddy that would replace the running one — a downloaded build (install loop, refresh) or a
 			// package-replaced binary (stale watcher) — must pass caddyBuildCheck. tokens: redacted from the
@@ -962,13 +985,16 @@ func cmdServe(args []string) error {
 			edgeRecon.SetAccessLog(func() bool {
 				return secLogs.running() || scalingStore.HasEdgeMetric() || cfg.Server.RouteErrorLogOn()
 			})
-			// Re-check catch-all consent every reconcile (reads live config like the access-log hook):
-			// if the operator revokes `catch_all` or drops dns01 on a namespace, its stored catch-all is
-			// dropped at the next cycle instead of serving until the app redeploys.
-			edgeRecon.SetCatchAllConsent(func(apex string) bool {
-				bd, ok := cfg.BaseDomainByApex(apex)
-				return ok && bd.DNS01 != nil && bd.CatchAll
-			})
+			// Re-check catch-all consent every reconcile against the live config (a dashboard save or a
+			// SIGHUP): if the operator revokes `catch_all` or drops dns01 on a namespace, its stored
+			// catch-all is dropped at the next cycle instead of serving until the app redeploys. Until the
+			// dashboard exists the live config is the one serve started with.
+			edgeRecon.SetCatchAllConsent(catchAllConsent(cfg, func() *config.Config {
+				if s := guardSrv.Load(); s != nil {
+					return s.Live()
+				}
+				return cfg
+			}))
 			// Keep the host→service attribution index fresh (a deploy/route edit changes it); same
 			// 15s cadence as the edge pool refresh.
 			wg.Add(1)
@@ -1106,6 +1132,9 @@ func cmdServe(args []string) error {
 		go func() { defer wg.Done(); staleWatch.Run(ctx) }()
 	}
 
+	// The Restart Mooring button: checks what the start checks, on config.yaml as it is now and this
+	// database, then ends serve with exit status settingsstore.ExitRestart, which the unit restarts on.
+	restarter := &serveRestart{path: *configPath, db: db, cancel: cancelServe, log: log}
 	srv, err := web.New(cfg, web.Deps{
 		DB:           db,
 		ConfigPath:   *configPath,
@@ -1156,10 +1185,22 @@ func cmdServe(args []string) error {
 		Blocks:            blockService(blocker),
 		Feeds:             secLogs.feedStatus(),
 		AuditSink:         secLogs.auditSink(),
+
+		// The dashboard settings: what the service started on, the Restart Mooring button and the live
+		// keys' way to the rest of serve.
+		Settings: web.SettingsDeps{
+			Store:     settings.store,
+			Sources:   settings.sources,
+			Tampered:  settings.tampered,
+			Restart:   restarter.Restart,
+			ApplyLive: live.ApplyLive,
+		},
 	})
 	if err != nil {
 		return err
 	}
+	// Before the dashboard serves anything (srv.Run below): live changes reach its live config.
+	live.web = srv
 	// Env files a previous run left (a crash, an OOM kill) hold apps' variables. Nothing can run compose
 	// through srv before it is handed out just below, so none of these files is in use.
 	srv.SweepEnvFiles()
@@ -1300,6 +1341,10 @@ func cmdServe(args []string) error {
 	startGate := startgate.New(startgate.Config{
 		Enabled: gs.Enabled, CPUBusyPct: gs.CPUBusyPct, SettleGrace: gs.SettleGrace, CPUSettlePct: gs.CPUSettlePct,
 		MaxSettle: gs.MaxSettle, MaxWait: gs.MaxWait, NumCPU: runtime.NumCPU(),
+	})
+	live.onLive(func(c *config.Config) {
+		ls := c.Server.StartGateSettings()
+		startGate.SetLive(ls.Enabled, ls.MaxSettle)
 	})
 	observeStarts := func(snap *monitor.Snapshot) { startGate.Observe(web.StartObservation(snap, protected)) }
 	srv.SetStartGate(startGate)
@@ -1560,8 +1605,10 @@ func cmdServe(args []string) error {
 		go func() { defer wg.Done(); srv.RunCertRenewWatcher(ctx, time.Hour) }()
 	}
 
-	// SIGHUP hot-reloads the allowlist (the dashboard's and the edge's) + auth (plan §5.1), never
-	// keys/bind. The channel is watched since serve began (above).
+	// SIGHUP hot-reloads the allowlist (the dashboard's and the edge's) + auth (plan §5.1) and the live
+	// keys of the effective config (config.yaml + the stored dashboard settings, so a `mooring settings`
+	// change applies on `systemctl reload`), never keys/bind. The channel is watched since serve began
+	// (above).
 	go func() {
 		for {
 			select {
@@ -1569,10 +1616,18 @@ func cmdServe(args []string) error {
 				return
 			case <-hup:
 				reloadConfig(ctx, configReload{
-					path: *configPath, load: config.Load, reload: srv.ReloadWith, rejected: srv.ReloadRejected, log: log,
+					path: *configPath, reload: srv.ReloadWith, rejected: srv.ReloadRejected, live: live, log: log,
+					load: func(c context.Context, path string) (*config.Config, settingsState, error) {
+						newCfg, _, st, _, lerr := loadEffectiveWith(c, path, settings.store)
+						if newCfg != nil {
+							protectServeProjects(newCfg) // as at start
+						}
+						return newCfg, st, lerr
+					},
+					tampered: func(v *settingsstore.Version) { raiseSettingsTampered(infraAlertsOf(alertStore), v, log) },
+					verified: live.verified,
 					apply: func(newCfg *config.Config) {
-						// Tier-1 retention policy (plan §16.1 SIGHUP-reloadable).
-						retentionRunner.SetConfig(toRetentionConfig(newCfg))
+						// Tier-1 retention policy (plan §16.1 SIGHUP-reloadable), set with the live config.
 						log.Info("retention policy reloaded")
 						// The edge gates the dashboard's hostname with the same list: without this a
 						// reloaded ip_allowlist admitted an address at the dashboard and not at the edge.
@@ -1601,12 +1656,18 @@ func cmdServe(args []string) error {
 	// Cancel ctx (idempotent if a signal already did) so the poller exits, then
 	// join it before the deferred db.Close() runs (review #8).
 	stop()
+	cancelServe()
 	wg.Wait()
-	if runErr != nil {
-		return fmt.Errorf("server: %w", runErr)
-	}
-	log.Info("mooring stopped")
-	return nil
+	return serveExit(log, runErr, restarter.requested.Load())
+}
+
+// protectServeProjects protects the compose projects Mooring runs itself: the managed socket-proxy
+// (protectManagedProxy) and the managed-ntfy project name, reserved so it can never become an operator
+// app or a lifecycle/self-heal target (the container is only run when the operator configures a
+// Mooring-hosted ntfy alert channel).
+func protectServeProjects(cfg *config.Config) {
+	protectManagedProxy(cfg)
+	protectProject(cfg, ntfy.Project)
 }
 
 // protectManagedProxy seeds the managed socket-proxy's compose project into the
@@ -1730,36 +1791,6 @@ func refuseStart(log *slog.Logger, msg string, cause error, hint string) error {
 func failStart(log *slog.Logger, msg string, cause error, hint string) error {
 	log.Error(msg, "detail", cause.Error(), "hint", hint)
 	return &exitError{code: 1, err: cause, printed: true}
-}
-
-// configReload is one SIGHUP reload: load reads the file at path once, reload swaps the dashboard's
-// allowlist and auth to that config (web.Server.ReloadWith) and apply sets the rest from the same
-// config (the retention policy and the edge's allowlist). rejected records a file that did not load.
-type configReload struct {
-	path     string
-	load     func(path string) (*config.Config, error)
-	reload   func(ctx context.Context, cfg *config.Config) error
-	rejected func(ctx context.Context)
-	apply    func(cfg *config.Config)
-	log      *slog.Logger
-}
-
-// reloadConfig runs a reload from one read of the file, so the dashboard and the edge cannot end up
-// on different allowlists. A file that does not load, or a config the dashboard refuses, changes
-// nothing anywhere.
-func reloadConfig(ctx context.Context, r configReload) {
-	cfg, err := r.load(r.path)
-	if err != nil {
-		r.rejected(ctx)
-		r.log.Error("config reload rejected; keeping previous", "err", err)
-		return
-	}
-	if err := r.reload(ctx, cfg); err != nil {
-		r.log.Error("config reload: the dashboard refused the config; nothing was applied (the dashboard, the edge's ip_allowlist and the retention policy keep the previous settings)", "err", err)
-		return
-	}
-	r.log.Info("config reloaded (allowlist + auth)")
-	r.apply(cfg)
 }
 
 // logCursorsFile is where the log capture keeps each container's last captured line.

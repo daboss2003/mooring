@@ -139,7 +139,8 @@ func TestEdgeBaseDomainsValidatedAndResolved(t *testing.T) {
 	// catch_all (operator consent for a `subdomain: "*"` route) requires dns01 on that namespace —
 	// the catch-all is served by the namespace's wildcard certificate.
 	mustReject(t, validYAML(t, "  base_domains:\n    - name: a\n      domain: \"a.example.com\"\n      catch_all: true\n"), "catch_all requires dns01")
-	mustReject(t, validYAML(t, "  base_domain: \"example.com\"\n  catch_all: true\n"), "edge.catch_all requires edge.dns01")
+	// (v0.37.0: without edge.dns01 in config.yaml, the dashboard settings may set it — the effective config refuses.)
+	mustRefuseEffective(t, validYAML(t, "  base_domain: \"example.com\"\n  catch_all: true\n"), "", "edge.catch_all requires edge.dns01")
 	// dns01 + catch_all is valid and the consent flag is carried on resolve.
 	okCA, err := Parse([]byte(validYAML(t, "  base_domains:\n    - name: shop\n      domain: \"shop.example.com\"\n      dns01:\n        provider: cloudflare\n        api_token: \"tok\"\n      catch_all: true\n")))
 	if err != nil {
@@ -324,6 +325,8 @@ func TestNonLoopbackBindRefused(t *testing.T) {
 `)+"\nbind_addr: \"0.0.0.0:9000\"\n", "bind_addr")
 }
 
+// The ACME contact is required in the effective config; config.yaml may leave it to the dashboard
+// settings (v0.37.0), so the file phase accepts its absence.
 func TestManagedRequiresACMEEmail(t *testing.T) {
 	y := `
 bind_addr: "127.0.0.1:9000"
@@ -337,7 +340,10 @@ edge:
   mode: "managed"
   acme_ca: "https://acme.example/directory"
 `
-	mustReject(t, y, "edge.acme_email")
+	if _, err := Parse([]byte(y)); err != nil {
+		t.Errorf("the file phase refused: %v", err)
+	}
+	mustRefuseEffective(t, y, "", "edge.acme_email")
 }
 
 func TestBadKeyLengthRefused(t *testing.T) {
@@ -685,7 +691,7 @@ func TestEdgeTrustedProxies(t *testing.T) {
 	for _, entry := range []string{"fastly", "Cloudflare", `"10.0.0.0/33"`, `"fe80::1%eth0"`, `""`, `"10.0.0.0/8,10.1.0.0/16"`} {
 		mustReject(t, validYAML(t, "  trusted_proxies: ["+entry+"]\n"), "edge.trusted_proxies[0]")
 	}
-	mustReject(t, validYAML(t, "  client_ip_header: CF-Connecting-IP\n"), "edge.client_ip_header is set but edge.trusted_proxies is empty")
+	mustRefuseEffective(t, validYAML(t, "  client_ip_header: CF-Connecting-IP\n"), "", "edge.client_ip_header is set but edge.trusted_proxies is empty")
 	for _, h := range []string{"Host", "host", "Forwarded", "Cookie", `"X Forwarded For"`, "X_Forwarded_For", "-Bad", strings.Repeat("A", 65)} {
 		mustReject(t, validYAML(t, "  trusted_proxies: [\"198.51.100.0/24\"]\n  client_ip_header: "+h+"\n"), "edge.client_ip_header")
 	}

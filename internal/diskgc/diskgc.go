@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -40,8 +41,9 @@ type Runner struct {
 	sem          Sem
 	threshold    float64 // percent
 	interval     time.Duration
-	keep         string // build-cache keep size (e.g. "5GB")
-	buildCacheGC bool   // honor server.build_cache_keep_enabled (skip the cache prune when off)
+	cacheMu      sync.Mutex // guards keep and buildCacheGC (SetBuildCache)
+	keep         string     // build-cache keep size (e.g. "5GB")
+	buildCacheGC bool       // honor server.build_cache_keep_enabled (skip the cache prune when off)
 	alert        func(level, title, detail string)
 	log          *slog.Logger
 	lastAlert    time.Time
@@ -51,6 +53,20 @@ type Runner struct {
 // the operator's build_cache_keep_enabled:false opt-out); the dangling-image prune always runs.
 func New(sample Sampler, prune Pruner, sem Sem, thresholdPct int, interval time.Duration, keep string, buildCacheGC bool, alert func(level, title, detail string), log *slog.Logger) *Runner {
 	return &Runner{sample: sample, prune: prune, sem: sem, threshold: float64(thresholdPct), interval: interval, keep: keep, buildCacheGC: buildCacheGC, alert: alert, log: log}
+}
+
+// SetBuildCache sets server.build_cache_keep_enabled and server.build_cache_keep for the next check
+// (they apply without a restart: a dashboard save, a SIGHUP).
+func (r *Runner) SetBuildCache(on bool, keep string) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	r.buildCacheGC, r.keep = on, keep
+}
+
+func (r *Runner) buildCache() (on bool, keep string) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	return r.buildCacheGC, r.keep
 }
 
 const minInterval = 5 * time.Minute
@@ -102,7 +118,8 @@ func (r *Runner) Check(ctx context.Context) bool {
 			r.log.Info("diskgc", "line", l)
 		}
 	}
-	reclaimed := false // did at least one prune actually run (so the alert doesn't falsely claim success)?
+	cacheOn, keep := r.buildCache() // one read: the prune and the alert text agree
+	reclaimed := false              // did at least one prune actually run (so the alert doesn't falsely claim success)?
 	if err := r.prune.PruneImagesHeld(ctx, onLine); err != nil {
 		if r.log != nil {
 			r.log.Warn("diskgc: image prune", "err", err)
@@ -112,8 +129,8 @@ func (r *Runner) Check(ctx context.Context) bool {
 	}
 	// Honor the operator's build-cache opt-out (server.build_cache_keep_enabled:false); the
 	// dangling-image prune above always runs.
-	if r.buildCacheGC {
-		if err := r.prune.PruneBuildCacheHeld(ctx, r.keep, onLine); err != nil {
+	if cacheOn {
+		if err := r.prune.PruneBuildCacheHeld(ctx, keep, onLine); err != nil {
 			if r.log != nil {
 				r.log.Warn("diskgc: build-cache prune", "err", err)
 			}
@@ -121,14 +138,14 @@ func (r *Runner) Check(ctx context.Context) bool {
 			reclaimed = true
 		}
 	}
-	r.notify(pct, lines, reclaimed)
+	r.notify(pct, lines, reclaimed, cacheOn)
 	return true
 }
 
 // notify alerts the operator, at most once per 6h (so a persistently-full disk doesn't spam).
 // The wording reflects whether reclamation actually ran — it never falsely claims success (e.g.
 // when the write plane is disabled and both prunes no-op).
-func (r *Runner) notify(pct float64, lines []string, reclaimed bool) {
+func (r *Runner) notify(pct float64, lines []string, reclaimed, cacheOn bool) {
 	if r.alert == nil {
 		return
 	}
@@ -140,7 +157,7 @@ func (r *Runner) notify(pct float64, lines []string, reclaimed bool) {
 	var detail string
 	if reclaimed {
 		detail = fmt.Sprintf("Disk reached %.0f%%. Reclaimed dangling docker images%s. %sIf disk stays high, the cause is app data or logs, not old deploys.",
-			pct, buildCacheNote(r.buildCacheGC), reclaimedLine(lines))
+			pct, buildCacheNote(cacheOn), reclaimedLine(lines))
 		r.alert("warning", "Disk pressure — reclaimed docker garbage", detail)
 		return
 	}

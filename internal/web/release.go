@@ -524,7 +524,7 @@ func (s *Server) startReleaseDeps(ctx context.Context, r releaseRun, deps []stri
 	}
 	// Intentional: no --force-recreate for a dependency whose managed files changed — it isn't running, so the
 	// start mounts its current files anyway.
-	steps := deployRolloutSteps(r.def, deps, nil, nil, r.base, s.cfg.Server.StartGateSettings())
+	steps := deployRolloutSteps(r.def, deps, nil, nil, r.base, s.startGateSettings())
 	bg := context.Background()
 	problems, err := s.runRollout(ctx, steps, rolloutOpts{
 		App:      r.slug,

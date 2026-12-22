@@ -15,10 +15,14 @@ See also: [Checking and editing `config.yaml`](./config-editing.md) · [Command-
 | Owner and mode | `root:mooring`, `0640`. |
 | Read by | The service at start, and again on a reload for the keys marked `reload`. |
 | Written by | You. The dashboard does not write it. |
+| Dashboard settings | The keys listed in [Dashboard settings](./settings.md#keys) can also be set on the dashboard's Settings page or with `sudo mooring settings`. A key set in this file wins over the dashboard value. |
 
 Mooring refuses the file when it is not owned by root, is writable or executable by its group, is
 accessible by others, or is group-readable with a group that is neither `root` nor the service's.
 The service cannot read a file with mode `0600`.
+
+In a file larger than 1 MiB every key counts as set: no dashboard setting is applied, and the
+Settings page shows every key as set in this file.
 
 | Task | Command | Details |
 |---|---|---|
@@ -28,7 +32,8 @@ The service cannot read a file with mode `0600`.
 | Apply a change | `sudo systemctl reload mooring` or `sudo systemctl restart mooring` | [Reload or restart](#reload-or-restart) |
 
 An unknown key, a key written twice and a value of the wrong type are refused. So is every value
-outside the limits in the tables below, unless the table says it is corrected.
+outside the limits in the tables below, unless the table says it is corrected or the limit is in
+[Limits added in v0.37.0](#limits-added-in-v0370).
 
 ## Smallest valid file
 
@@ -48,6 +53,10 @@ edge:
   acme_ca: "https://acme-v02.api.letsencrypt.org/directory"
 ```
 
+`edge.acme_email` and `edge.acme_ca` can be set in the [dashboard settings](./settings.md)
+instead. On a new server set them here: the dashboard and `mooring settings set` are available only
+after the service has started once.
+
 ## Reading the tables
 
 | Column | Meaning |
@@ -56,8 +65,47 @@ edge:
 | Default | The value used when the key is absent. `none` means unset; `required` means the file is refused without it. |
 | Applies on | `reload`: `sudo systemctl reload mooring` applies a change. `restart`: only `sudo systemctl restart mooring` does. |
 
+A change made on the Settings page to a key marked `reload` applies at once, except `ip_allowlist`,
+`trust_proxy`, `trusted_proxies`, `auth` and `users`, which are set only in this file.
+
 A `duration` is a number and a unit, `s`, `m` or `h` (`90s`, `10m`, `1h30m`), or whole days
 (`30d`). Days cannot be combined with another unit. A `bool` is `true` or `false` without quotes.
+
+## Limits added in v0.37.0
+
+These limits are not refused in this file. A value in `config.yaml` that breaks one starts the
+service with a `WARN config: …` line, also printed by `mooring config check` and `mooring doctor`:
+
+- a duration out of range is used at the nearest limit: `<rule>; using <limit>`, for example
+  `monitor.poll_interval: must be at most 10m; using 10m`. A negative `edge.apply_probe_window`
+  uses the default instead: `edge.apply_probe_window: must be between 0s and 30m; using 20s`;
+- an email address or URL is used as it is: `<rule>; the value in config.yaml is used as it is`.
+
+The same value in the [dashboard settings](./settings.md#limits) is refused:
+`<rule> (<key> is set in the dashboard settings)`.
+
+| Key | Rule |
+|---|---|
+| `session.idle_timeout` | `session.idle_timeout: must be between 1m and 7d` |
+| `session.absolute_timeout` | `session.absolute_timeout: must be between 1m and 90d` |
+| `monitor.poll_interval` | `monitor.poll_interval: must be at most 10m` |
+| `monitor.metrics_retention` | `monitor.metrics_retention: must be between 1h and 365d` |
+| `git.poll_interval` | `git.poll_interval: must be at most 24h (0 turns polling off)` |
+| `edge.apply_probe_window` | `edge.apply_probe_window: must be between 0s and 30m` |
+| `edge.acme_email` | `edge.acme_email: must be an email address such as ops@example.com, with no spaces, at most 254 characters` |
+| `edge.acme_ca` | `edge.acme_ca: must be an https:// URL (the ACME directory) of printable ASCII characters (an international domain name in its xn-- form), with no spaces, user name or password in it, and a port from 1 to 65535 if it has one` |
+| `alerting.eval_interval` | `alerting.eval_interval: must be at most 1h` |
+| `alerting.notify_min_interval` | `alerting.notify_min_interval: must be at most 1h` |
+| `alerting.dead_mans_url` | `alerting.dead_mans_url: must be an http:// or https:// URL of printable ASCII characters (an international domain name in its xn-- form), with no spaces, user name or password in it` |
+| `alerting.dead_mans_interval` | `alerting.dead_mans_interval: must be at most 24h` |
+| `server.version_check_interval` | `server.version_check_interval: must be at most 7d` |
+| `server.image_scan_interval` | `server.image_scan_interval: must be at most 30d` |
+| `server.image_update_interval` | `server.image_update_interval: must be at most 30d` |
+| `backups.schedule` | `backups.schedule: must be at most 31d` |
+| `retention.interval` | `retention.interval: must be at most 7d` |
+
+`0` breaks none of these rules: it keeps the key's default, and for `git.poll_interval` turns
+polling off.
 
 ## Top-level keys
 
@@ -71,6 +119,7 @@ A `duration` is a number and a unit, `s`, `m` or `h` (`90s`, `10m`, `1h30m`), or
 | `trusted_proxies` | list of strings | none | IP addresses and CIDRs, `/24` or narrower (IPv6: `/120`). None may overlap `ip_allowlist`. Refused with `trust_proxy: false`. | The proxy in front of the dashboard with `edge.mode: external`. | reload |
 | `data_dir` | string | `/var/lib/mooring` | An absolute path other than `/`, which the service can write. A trailing slash is ignored. | Database, git clones, compose files, backups and logs. App run directories are in `<data_dir>-apps`. A changed path must be added to the unit's `ReadWritePaths`. | restart |
 | `protected_projects` | list of strings | none | Compose project names. | Projects Mooring refuses to deploy, start, stop or scale. Mooring adds its own projects. | restart |
+| `settings_lock` | string | `none` | `none`, `security` or `all`. | What the dashboard's Settings page may change: `security` makes the security keys read-only there, `all` every key ([`settings_lock`](./settings.md#settings_lock)). `sudo mooring settings` is not limited by it. | restart; a stricter value holds on the Settings page at once |
 
 An `ip_allowlist` entry without a prefix length is that one address. An IPv4-mapped IPv6 address
 (`::ffff:198.51.100.7`) is the IPv4 address. Spaces around an entry are ignored. The dashboard and
@@ -106,15 +155,17 @@ The edge is the Caddy that Mooring runs for HTTPS. Tasks and background:
 | Key | Type | Default | Allowed values | Meaning | Applies on |
 |---|---|---|---|---|---|
 | `edge.mode` | string | `managed` | `managed` or `external`. `external` needs `trust_proxy: true` and `trusted_proxies`. | `managed`: Mooring runs the edge. `external`: Mooring runs no edge ([Managed and external mode](./edge-and-tls.md#managed-and-external-mode)). | restart |
-| `edge.acme_email` | string | required with `managed` | An email address. | Contact of the ACME account. | restart |
-| `edge.acme_ca` | string | required with `managed` | An ACME directory URL. | The issuer of the edge's certificates. | restart |
+| `edge.acme_email` | string | required with `managed`, here or in the dashboard settings | An email address such as `ops@example.com`, without spaces, at most 254 characters. | Contact of the ACME account. | restart |
+| `edge.acme_ca` | string | required with `managed`, here or in the dashboard settings | An `https://` URL of an ACME directory in printable ASCII characters (an international domain name in its `xn--` form), without spaces or a user name and password. A port, if any, from `1` to `65535`. | The issuer of the edge's certificates. | restart |
 | `edge.cas` | list | none | See [Additional issuers](#additional-issuers). | ACME issuers a route or cert binding selects by name. | restart |
 | `edge.base_domain` | string | none | A lowercase domain name with at least two labels, no wildcard. | Default base domain for the `subdomain` key of routes. | restart |
-| `edge.dns01.provider` | string | none | A DNS provider name: lowercase letters, digits, `.`, `_`, `-`. | DNS provider for the wildcard certificate of `edge.base_domain`. Needs `edge.base_domain`. | restart |
-| `edge.dns01.api_token` | string | required with `edge.dns01` | The provider's API token. | Credential for DNS-01. | restart |
-| `edge.catch_all` | bool | `false` | `true` needs `edge.dns01`. | Allows one catch-all route on `edge.base_domain` ([Catch-all routes](./edge-certificates.md#catch-all-routes)). | restart |
-| `edge.base_domains` | list | none | See [Named base domains](#named-base-domains). | Further base domains, selected by name. | restart |
-| `edge.apply_probe_window` | duration | `20s` | — | How long a deploy waits for the edge to serve every route of the app. | restart |
+| `edge.dns01.credential` | string | none | The `name` of an `edge.dns01_credentials` entry. Not together with `provider` and `api_token`. | The DNS provider and token for the wildcard certificate of `edge.base_domain`. Needs `edge.base_domain`. | restart |
+| `edge.dns01.provider` | string | none | A DNS provider name: lowercase letters, digits, `.`, `_`, `-`. | DNS provider for the wildcard certificate of `edge.base_domain`, without `credential`. Needs `edge.base_domain`. | restart |
+| `edge.dns01.api_token` | string | required with `edge.dns01.provider` | The provider's API token. | Credential for DNS-01. | restart |
+| `edge.dns01_credentials` | list | none | See [DNS-01 credentials](#dns-01-credentials). | Named DNS provider tokens that `dns01` blocks refer to with `credential`. | restart |
+| `edge.catch_all` | bool | `false` | `true` needs `edge.dns01`. | Allows one catch-all route on `edge.base_domain` ([Catch-all routes](./edge-certificates.md#catch-all-routes)). | restart; turning it off: reload |
+| `edge.base_domains` | list | none | See [Named base domains](#named-base-domains). | Further base domains, selected by name. | restart; turning a catch-all off: reload |
+| `edge.apply_probe_window` | duration | `20s` | `0s`–`30m` | How long a deploy waits for the edge to serve every route of the app. | reload |
 | `edge.l4_enabled` | bool | `false` | — | Starts the [L4 load balancer](./edge-proxies-and-load-balancing.md#the-l4-load-balancer). | restart |
 | `edge.l4_nginx_digest` | string | none | A SHA-256 digest. | Expected digest of the `nginx` binary ([The nginx digest pin](./edge-proxies-and-load-balancing.md#the-nginx-digest-pin)). | restart |
 | `edge.trusted_proxies` | list of strings | none | CIDRs, IP addresses and the preset `cloudflare`. No entry that covers every address. `managed` only. | Proxies in front of the edge. See [Proxy keys](#proxy-keys). | restart |
@@ -144,9 +195,36 @@ Each entry of `edge.base_domains` ([Named base domains](./edge-and-tls.md#named-
 |---|---|---|---|---|---|
 | `edge.base_domains[].name` | string | required | A lowercase letter, then up to 30 lowercase letters, digits or `-`. Unique. | Name an app gives as `base_domain`. | restart |
 | `edge.base_domains[].domain` | string | required | A lowercase domain name with at least two labels, no wildcard. Not equal to, above or below another base domain. | The domain. | restart |
-| `edge.base_domains[].dns01.provider` | string | none | As `edge.dns01.provider`. | DNS provider for this domain's wildcard certificate. | restart |
-| `edge.base_domains[].dns01.api_token` | string | required with `dns01` | The provider's API token. | Credential for DNS-01. | restart |
-| `edge.base_domains[].catch_all` | bool | `false` | `true` needs `dns01` in the same entry. | Allows one catch-all route on this domain. | restart |
+| `edge.base_domains[].dns01.credential` | string | none | As `edge.dns01.credential`. | The DNS provider and token for this domain's wildcard certificate. | restart |
+| `edge.base_domains[].dns01.provider` | string | none | As `edge.dns01.provider`. | DNS provider for this domain's wildcard certificate, without `credential`. | restart |
+| `edge.base_domains[].dns01.api_token` | string | required with `dns01.provider` | The provider's API token. | Credential for DNS-01. | restart |
+| `edge.base_domains[].catch_all` | bool | `false` | `true` needs `dns01` in the same entry. | Allows one catch-all route on this domain. | restart; turning it off: reload |
+
+### DNS-01 credentials
+
+Each entry of `edge.dns01_credentials`. A `dns01` block names one with `credential`; the
+dashboard settings can only refer to a credential by its name
+([DNS-01 credentials](./settings.md#dns-01-credentials)).
+
+| Key | Type | Default | Allowed values | Meaning | Applies on |
+|---|---|---|---|---|---|
+| `edge.dns01_credentials[].name` | string | required | A lowercase letter, then up to 30 lowercase letters, digits or `-`. Unique. | Name a `dns01` block gives as `credential`. | restart |
+| `edge.dns01_credentials[].provider` | string | required | As `edge.dns01.provider`. | The DNS provider. | restart |
+| `edge.dns01_credentials[].api_token` | string | required | The provider's API token. | Credential for DNS-01. | restart |
+
+```yaml
+edge:
+  base_domain: "apps.example.com"
+  dns01:
+    credential: "cloudflare-main"
+  dns01_credentials:
+    - name: "cloudflare-main"
+      provider: "cloudflare"
+      api_token: "<your-api-token>"
+```
+
+A `dns01` block that sets `credential` and also `provider` or `api_token` is refused. So is a
+`credential` that names no entry.
 
 ## Admin
 
@@ -166,8 +244,8 @@ Without `admin.hostname` and `admin.subdomain` the dashboard is reached through 
 
 | Key | Type | Default | Allowed values | Meaning | Applies on |
 |---|---|---|---|---|---|
-| `session.idle_timeout` | duration | `10m` | — | A session ends after this long without a request. An open, focused dashboard keeps its session alive. | restart |
-| `session.absolute_timeout` | duration | `12h` | — | A session ends this long after sign-in. | restart |
+| `session.idle_timeout` | duration | `10m` | `1m`–`7d` | A session ends after this long without a request. An open, focused dashboard keeps its session alive. | reload |
+| `session.absolute_timeout` | duration | `12h` | `1m`–`90d` | A session ends this long after sign-in. | restart |
 
 ## Cookie
 
@@ -188,14 +266,14 @@ Without `admin.hostname` and `admin.subdomain` the dashboard is reached through 
 
 | Key | Type | Default | Allowed values | Meaning | Applies on |
 |---|---|---|---|---|---|
-| `monitor.poll_interval` | duration | `10s` | Positive. | How often host and container metrics are read. | restart |
-| `monitor.metrics_retention` | duration | `168h` | — | How long metrics are kept. | restart |
+| `monitor.poll_interval` | duration | `10s` | Positive, at most `10m`. | How often host and container metrics are read. | restart |
+| `monitor.metrics_retention` | duration | `168h` | `1h`–`365d` | How long metrics are kept. | restart |
 
 ## Git
 
 | Key | Type | Default | Allowed values | Meaning | Applies on |
 |---|---|---|---|---|---|
-| `git.poll_interval` | duration | `2m` | `0` or a negative duration turns polling off. | How often connected repositories are fetched ([Fetch, deploy and auto-deploy](./gitops.md#fetch-deploy-and-auto-deploy)). | restart |
+| `git.poll_interval` | duration | `2m` | At most `24h`. `0` or a negative duration turns polling off. | How often connected repositories are fetched ([Fetch, deploy and auto-deploy](./gitops.md#fetch-deploy-and-auto-deploy)). | restart |
 
 ## GitHub
 
@@ -236,7 +314,7 @@ Retention of the audit log.
 
 | Key | Type | Default | Allowed values | Meaning | Applies on |
 |---|---|---|---|---|---|
-| `retention.interval` | duration | `6h` | `1m` or more | How often old audit rows are removed. | reload |
+| `retention.interval` | duration | `6h` | `1m`–`7d` | How often old audit rows are removed. | reload |
 | `retention.events_max_age` | duration | `8760h` | `24h` or more | Audit rows older than this are removed. | reload |
 | `retention.events_max_rows` | int | `200000` | `1000` or more | Most audit rows kept; the oldest go first. | reload |
 | `retention.archive_max_mb` | int | `64` | `1` or more | Size at which the archive file of removed security rows is rotated, in MiB. | reload |
@@ -248,15 +326,16 @@ Channels and rules are set in the dashboard ([Alerts](./alerting.md)).
 | Key | Type | Default | Allowed values | Meaning | Applies on |
 |---|---|---|---|---|---|
 | `alerting.enabled` | bool | `false` | — | Turns the alert engine on. | restart |
-| `alerting.eval_interval` | duration | `30s` | Positive. | How often rules are evaluated. | restart |
-| `alerting.notify_min_interval` | duration | `5s` | Positive. | Shortest time between two notifications sent. | restart |
+| `alerting.eval_interval` | duration | `30s` | Positive, at most `1h`. | How often rules are evaluated. | restart |
+| `alerting.notify_min_interval` | duration | `5s` | Positive, at most `1h`. | Shortest time between two notifications sent. | restart |
 | `alerting.quiet_start_hour` | int | `-1` | `0`–`23`, or `-1` for none. | Hour quiet hours start ([Quiet hours](./alerting.md#quiet-hours)). | restart |
 | `alerting.quiet_end_hour` | int | `-1` | `0`–`23`, or `-1` for none. | Hour quiet hours end. | restart |
-| `alerting.dead_mans_url` | string | none | A URL. | Requested every `dead_mans_interval` while Mooring runs. | restart |
-| `alerting.dead_mans_interval` | duration | `5m` | Positive. | Time between two requests of `dead_mans_url`. | restart |
+| `alerting.dead_mans_url` | string | none | An `http://` or `https://` URL in printable ASCII characters (an international domain name in its `xn--` form), without spaces or a user name and password. | Requested every `dead_mans_interval` while Mooring runs. | restart |
+| `alerting.dead_mans_interval` | duration | `5m` | Positive, at most `24h`. | Time between two requests of `dead_mans_url`. | restart |
 
-A quiet hour outside its range is not refused: quiet hours are off, and Mooring logs a `config:`
-warning at start. `0` for both hours also means no quiet hours.
+A quiet hour outside its range is not refused in this file: quiet hours are off, and Mooring logs a
+`config:` warning at start. In the dashboard settings it is refused. `0` for both hours also means
+no quiet hours.
 
 ## Server
 
@@ -269,12 +348,12 @@ Settings of the [Server tab](./server-tab.md), log capture, disk clean-up and bu
 | `server.file_roots[].path` | string | required | An absolute path. | The directory. | restart |
 | `server.deb_cache_dir` | string | none | An absolute path. | Directory of downloaded `.deb` files the Server tab may clean up. | restart |
 | `server.version_check_enabled` | bool | `true` | — | Checks GitHub for new Mooring releases and advisories. | restart |
-| `server.version_check_interval` | duration | `6h` | Below `1h` is raised to `1h`. | Time between two checks. | restart |
+| `server.version_check_interval` | duration | `6h` | At most `7d`. Below `1h` is raised to `1h`. | Time between two checks. | restart |
 | `server.image_scan_enabled` | bool | `true` | — | Scans the apps' images for known vulnerabilities. | restart |
-| `server.image_scan_interval` | duration | `24h` | Below `1h` is raised to `1h`. | Time between two scans. The host scan uses it too. | restart |
+| `server.image_scan_interval` | duration | `24h` | At most `30d`. Below `1h` is raised to `1h`. | Time between two scans. The host scan uses it too. | restart |
 | `server.host_scan_enabled` | bool | `true` | — | Scans the server's packages and the binaries Mooring runs. | restart |
 | `server.image_update_check_enabled` | bool | `true` | — | Checks registries for newer images of services that pull an image. | restart |
-| `server.image_update_interval` | duration | `24h` | Below `1h` is raised to `1h`. | Time between two checks. | restart |
+| `server.image_update_interval` | duration | `24h` | At most `30d`. Below `1h` is raised to `1h`. | Time between two checks. | restart |
 | `server.disk_gc_enabled` | bool | `true` | — | Removes dangling images and build cache when the disk fills up. | restart |
 | `server.disk_gc_threshold` | int | `75` | `50`–`95`; a value outside is moved to the nearest limit. | Disk use in percent at which the clean-up runs. | restart |
 | `server.route_error_log_enabled` | bool | `true` | — | Records 4xx and 5xx responses per route ([Errors](./errors.md)). | restart |
@@ -282,9 +361,9 @@ Settings of the [Server tab](./server-tab.md), log capture, disk clean-up and bu
 | `server.service_log_max_retain` | duration | `30d` | `1h`–`365d` | Longest `logs.retain` a service gets. | restart |
 | `server.service_log_max_lines` | int | `200000` | `100`–`10000000` | Most `logs.max_lines` a service gets. | restart |
 | `server.service_log_max_disk_mb` | int | `2048` | `64`–`102400` | Disk for all captured logs, in MiB. The oldest files go first. | restart |
-| `server.build_cache_keep_enabled` | bool | `true` | — | Trims the build cache after a deploy that built an image. | restart |
-| `server.build_cache_keep` | string | `5GB` | A size such as `2GB` or `512MB`, without a space. Any other text means `5GB`. | Build cache kept. | restart |
-| `server.build_concurrency` | string | `auto` | `auto`, `serial` or `parallel`. | `serial`: a deploy builds one image at a time. `parallel`: all at once. `auto`: `serial` on a server with 1 or 2 CPUs. | restart |
+| `server.build_cache_keep_enabled` | bool | `true` | — | Trims the build cache after a deploy that built an image. | reload |
+| `server.build_cache_keep` | string | `5GB` | A size such as `2GB` or `512MB`, without a space. Any other text means `5GB`. | Build cache kept. | reload |
+| `server.build_concurrency` | string | `auto` | `auto`, `serial` or `parallel`. | `serial`: a deploy builds one image at a time. `parallel`: all at once. `auto`: `serial` on a server with 1 or 2 CPUs. | reload |
 
 Log capture: [Service trends and logs](./service-trends-and-logs.md).
 
@@ -294,15 +373,15 @@ Pacing of container starts ([Start pacing](./scaling-and-self-healing.md#start-p
 
 | Key | Type | Default | Allowed values | Meaning | Applies on |
 |---|---|---|---|---|---|
-| `server.start_gate.enabled` | bool | `true` | — | Turns pacing on. | restart |
+| `server.start_gate.enabled` | bool | `true` | — | Turns pacing on. | reload |
 | `server.start_gate.cpu_busy_pct` | int | `85` | `10`–`100` | Host CPU use in percent at which automatic starts wait. | restart |
 | `server.start_gate.settle_grace` | duration | `30s` | `0s`–`10m`, not above `max_settle`. | Shortest start-up time of a container without a healthcheck. | restart |
 | `server.start_gate.cpu_settle_pct` | int | `50` | `1`–`1000` | Percent of one core below which such a container has settled. | restart |
-| `server.start_gate.max_settle` | duration | `3m` | `10s`–`30m` | Longest one start holds others back. | restart |
+| `server.start_gate.max_settle` | duration | `3m` | `10s`–`30m` | Longest one start holds others back. | reload |
 | `server.start_gate.max_wait` | duration | `10m` | `1m`–`2h` | Longest an automatic action waits for CPU. | restart |
-| `server.start_gate.deploy_wait` | duration | `2m` | `0s`–`30m`; `0s` means no wait. | Deploys and operator actions: total wait for CPU or other starts. | restart |
-| `server.start_gate.service_settle` | duration | `15m` | `30s`–`1h` | Deploys and operator actions: longest wait for one service to become healthy. | restart |
-| `server.start_gate.rollout_budget` | duration | `45m` | `1m`–`3h` | Deploys and operator actions: total pacing, after which the rest start unpaced. | restart |
+| `server.start_gate.deploy_wait` | duration | `2m` | `0s`–`30m`; `0s` means no wait. | Deploys and operator actions: total wait for CPU or other starts. | reload |
+| `server.start_gate.service_settle` | duration | `15m` | `30s`–`1h` | Deploys and operator actions: longest wait for one service to become healthy. | reload |
+| `server.start_gate.rollout_budget` | duration | `45m` | `1m`–`3h` | Deploys and operator actions: total pacing, after which the rest start unpaced. | reload |
 
 ## Backups
 
@@ -311,7 +390,7 @@ Scheduled backups of app data ([Backups and recovery](./backup-and-recovery.md))
 | Key | Type | Default | Allowed values | Meaning | Applies on |
 |---|---|---|---|---|---|
 | `backups.enabled` | bool | `false` | — | Turns scheduled backups of app volumes on. | restart |
-| `backups.schedule` | duration | `24h` | Below `1h` is raised to `1h`. | Time between two backup runs. | restart |
+| `backups.schedule` | duration | `24h` | At most `31d`. Below `1h` is raised to `1h`. | Time between two backup runs. | restart |
 | `backups.retention` | int | `7` | `0` or less means `7`. | Backups kept per volume. | restart |
 | `backups.helper_image` | string | `busybox:1.36` | An image reference (`name:tag`, or `name@sha256:…` to pin it) of an image with `tar`. | Image of the container that reads and writes volumes. | restart |
 | `backups.s3.bucket` | string | required with `backups.s3` | — | Bucket name. The bucket must exist. | restart |
@@ -397,11 +476,16 @@ connecting address against `ip_allowlist`. Details:
 | Changed keys | Apply with |
 |---|---|
 | `ip_allowlist`, `trust_proxy`, `trusted_proxies`, `auth`, `users`, `retention` | `sudo systemctl reload mooring` |
+| `session.idle_timeout`, `edge.apply_probe_window`, `server.build_cache_keep_enabled`, `server.build_cache_keep`, `server.build_concurrency`, `server.start_gate.enabled`, `server.start_gate.deploy_wait`, `server.start_gate.service_settle`, `server.start_gate.rollout_budget`, `server.start_gate.max_settle`, and a catch-all turned off in `edge.catch_all` or `edge.base_domains` | `sudo systemctl reload mooring` |
 | Every other key | `sudo systemctl restart mooring` |
 
-A restart applies everything. `mooring config check` (run as root) and `mooring config edit` print
-which of the two a change needs. A reload checks the file first and changes nothing when the file
-is refused ([Apply a change: reload or restart](./config-editing.md#apply-a-change-reload-or-restart)).
+A restart applies everything. A reload reads the file and the newest
+[dashboard settings](./settings.md) together. It checks them first and changes nothing when the
+file is refused, or when the stored dashboard settings fail their integrity check or can't be read
+([Apply a change: reload or restart](./config-editing.md#apply-a-change-reload-or-restart)).
+`mooring config check` (run as root) and `mooring config edit` print which of the two a change
+needs: `reload` for the keys of the second row, except `edge.catch_all` and `edge.base_domains`,
+which they list as `restart`.
 
 ## What is not in this file
 
@@ -411,6 +495,7 @@ is refused ([Apply a change: reload or restart](./config-editing.md#apply-a-chan
 | Secret values and env values of an app | The dashboard, or `mooring secret import` ([Command-line reference](./cli.md#mooring-secret-import)). |
 | Alert channels and rules | The dashboard ([Alerts](./alerting.md)). |
 | API tokens | `mooring token mint` ([Command-line reference](./cli.md#mooring-token-mint)). |
+| Dashboard settings: the keys of this file set on the Settings page or with `mooring settings` | `mooring.db` ([Dashboard settings](./settings.md)). A key set in this file wins. |
 
 A definition file with `kind: Host` is not a server configuration. `mooring validate` parses it and
 checks it; Mooring does not read it when it runs, and it has no effect
@@ -471,6 +556,8 @@ with `#` are off; the values in angle brackets are placeholders.
 #   mooring gen-key        -> encryption_key
 #   mooring hash-password  -> auth.password_hash
 #   mooring gen-totp       -> auth.totp_secret (optional 2FA)
+#
+# The keys in docs/settings.md can also be set on the dashboard's Settings page; a key set here wins.
 
 bind_addr: "127.0.0.1:9000"          # the dashboard binds loopback; the edge fronts it
 
@@ -497,10 +584,19 @@ edge:
   # Off by default.
   # l4_enabled: true
   # l4_nginx_digest: ""               # optional SHA-256 pin of the nginx binary
+  # DNS provider tokens for wildcard certificates (DNS-01). A dns01 block names one with
+  # credential: "<name>"; the dashboard's Settings page offers these names.
+  # dns01_credentials:
+  #   - name: "cloudflare-main"
+  #     provider: "cloudflare"
+  #     api_token: "<your-api-token>"
 
 # admin:
 #   hostname: "admin.example.com"     # Mooring serves the dashboard here over HTTPS, behind
 #                                     # ip_allowlist (add your IP above). Omit to use an SSH tunnel.
+
+# What the dashboard's Settings page may change: none (default), security or all.
+# settings_lock: security             # security: the keys marked security are read-only there
 
 data_dir: "/var/lib/mooring"
 

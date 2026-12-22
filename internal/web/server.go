@@ -49,6 +49,7 @@ import (
 	"github.com/daboss2003/mooring/internal/selfheal"
 	"github.com/daboss2003/mooring/internal/servicelog"
 	"github.com/daboss2003/mooring/internal/session"
+	"github.com/daboss2003/mooring/internal/settingsstore"
 	"github.com/daboss2003/mooring/internal/setupstore"
 	"github.com/daboss2003/mooring/internal/siem"
 	"github.com/daboss2003/mooring/internal/siem/query"
@@ -165,6 +166,27 @@ type Deps struct {
 	Blocks blocklist.Service
 	// AuditSink, when set, also receives every audit event this server records (security logs).
 	AuditSink func(time.Time, audit.Event)
+	// Settings are the dashboard settings (v0.37.0). Settings.Store nil: the Settings page says they
+	// aren't available.
+	Settings SettingsDeps
+}
+
+// SettingsDeps is what serve gives the Settings page (v0.37.0). CONTRACT (frozen by the main thread).
+type SettingsDeps struct {
+	Store *settingsstore.Store
+	// Sources is where each running Movable value came from when the service started.
+	Sources config.Sources
+	// Tampered: the newest stored version failed its integrity check at start, so the service runs on
+	// config.yaml and the defaults alone (banner; saves refused until it is resolved with the CLI).
+	Tampered bool
+	// Restart stops the service so that systemd starts it again (exit status settingsstore.ExitRestart).
+	// It first checks the effective config (config.yaml + the newest stored settings) and returns an
+	// error, doing nothing, if the service would not start with it. nil: no Restart button.
+	Restart func(ctx context.Context, actor string) error
+	// ApplyLive receives the new effective config after a save or restore that changed a key whose
+	// Apply is SettingLive or SettingRevokeLive, for the parts outside web (the retention runner, the
+	// catch-all closure). nil: nothing outside web is told.
+	ApplyLive func(cfg *config.Config)
 }
 
 // Server holds everything the request pipeline needs. Construct with New.
@@ -270,6 +292,14 @@ type Server struct {
 	blocks          blocklist.Service                 // edge block list (nil when the edge isn't Mooring's)
 	securityExports chan struct{}                     // concurrency cap on security-log exports
 	secParse        func(string) (query.Query, error) // test seam: replaces query.Parse on the Security logs page
+
+	live     atomic.Pointer[config.Config] // the effective config's live keys (v0.37.0); see Live
+	settings SettingsDeps                  // the dashboard settings (v0.37.0)
+
+	settingsMu         sync.Mutex                                                   // one settings save or restore at a time (settings_save.go)
+	settingsRestart    settingsRestartState                                         // the Restart Mooring button (settings_restart.go)
+	settingsResolve    func(ctx context.Context, host string) ([]netip.Addr, error) // test seam: the base_domain move's DNS lookup
+	settingsLocalAddrs func() ([]netip.Addr, error)                                 // test seam: this server's interface addresses
 }
 
 // New builds a Server from a validated config and its dependencies.
@@ -377,6 +407,8 @@ func New(cfg *config.Config, d Deps) (*Server, error) {
 	auditUsersSinceLastRun(context.Background(), s.audit,
 		func(k string) string { return s.getSetting(context.Background(), k) },
 		func(k, v string) error { return s.setSetting(context.Background(), k, v) }, s.security())
+	s.live.Store(cfg)
+	s.settings = d.Settings
 	return s, nil
 }
 
@@ -847,6 +879,15 @@ func (s *Server) fullMux() *http.ServeMux {
 	mux.HandleFunc("GET /settings/backups/download", s.requirePerm("admin", s.handleBackupDownload))
 	mux.HandleFunc("POST /settings/backups/create", capBody(loginBodyLimit, s.requirePerm("admin", s.requireCSRF(s.handleBackupCreate))))
 	mux.HandleFunc("POST /settings/backups/delete", capBody(loginBodyLimit, s.requirePerm("admin", s.requireCSRF(s.handleBackupDelete))))
+
+	// Dashboard settings (v0.37.0): owner only. A section's save may carry edge.base_domains, so its
+	// body may be as large as a settings document.
+	mux.HandleFunc("GET /settings", s.requirePerm("admin", s.withCSRFToken(s.handleSettings)))
+	mux.HandleFunc("GET /settings/history", s.requirePerm("admin", s.withCSRFToken(s.handleSettingsHistory)))
+	mux.HandleFunc("GET /settings/export.yaml", s.requirePerm("admin", s.handleSettingsExport))
+	mux.HandleFunc("POST /settings/restore", capBody(loginBodyLimit, s.requirePerm("admin", s.requireCSRF(s.handleSettingsRestore))))
+	mux.HandleFunc("POST /settings/restart", capBody(loginBodyLimit, s.requirePerm("admin", s.requireCSRF(s.handleSettingsRestart))))
+	mux.HandleFunc("POST /settings/{section}", capBody(config.MaxDocumentBytes+loginBodyLimit, s.requirePerm("admin", s.requireCSRF(s.handleSettingsSave))))
 
 	s.registerAPIRoutes(mux)
 	return mux

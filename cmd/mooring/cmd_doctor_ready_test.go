@@ -174,7 +174,7 @@ func TestCheckServiceStateReads(t *testing.T) {
 func TestHostnameResults(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Edge.Mode = config.EdgeManaged
-	if got := hostnameResults(cfg); len(got) != 0 {
+	if got := hostnameResults(cfg, nil); len(got) != 0 {
 		t.Errorf("no hostname in the config: %+v, want no line", got)
 	}
 	cfg.Admin.Hostname = "admin.example.com"
@@ -183,7 +183,7 @@ func TestHostnameResults(t *testing.T) {
 	want := []result{{"hostnames", "ok", "Certificates are requested for (plus one per app route with its own hostname):\n" +
 		"  admin.example.com   the dashboard (admin.hostname)\n" +
 		"  *.apps.example.com  edge.base_domain (DNS-01 wildcard)", ""}}
-	if got := hostnameResults(cfg); !reflect.DeepEqual(got, want) {
+	if got := hostnameResults(cfg, nil); !reflect.DeepEqual(got, want) {
 		t.Errorf("hostnames:\n got  %+v\n want %+v", got, want)
 	}
 
@@ -191,7 +191,7 @@ func TestHostnameResults(t *testing.T) {
 	rep.Edge.Mode = config.EdgeManaged
 	rep.Edge.BaseDomain = "dns.example.com"
 	rep.Admin.Subdomain = "dns"
-	got := hostnameResults(rep)
+	got := hostnameResults(rep, nil)
 	wantRep := result{"hostnames", "warn", "the dashboard hostname is dns.dns.example.com: admin.subdomain repeats the first label of edge.base_domain (if that is not meant, set edge.base_domain to the domain without it)", ""}
 	if len(got) != 2 || got[0].state != "ok" || got[1] != wantRep {
 		t.Errorf("repeated label:\n got  %+v\n want the list, then %+v", got, wantRep)
@@ -202,7 +202,7 @@ func TestHostnameResults(t *testing.T) {
 	ext.Edge.Mode = config.EdgeExternal
 	ext.Edge.BaseDomain = "dns.example.com"
 	ext.Admin.Subdomain = "dns"
-	if got := hostnameResults(ext); len(got) != 0 {
+	if got := hostnameResults(ext, nil); len(got) != 0 {
 		t.Errorf("edge.mode external: %+v, want no line", got)
 	}
 }
@@ -311,9 +311,32 @@ func TestDNSRecordResult(t *testing.T) {
 			result{"dns record", "warn", h + " resolves to 127.0.1.1 on this server, a loopback address (an /etc/hosts entry): doctor can't see its public DNS record",
 				"check the public record from another machine: dig +short " + h}},
 	} {
-		got := dnsRecordResult(h, tc.dashboard, tc.ans, local, cdn, tc.preset, tc.dns01)
+		// The table's config.yaml sets edge.trusted_proxies (the fix names it alone).
+		got := dnsRecordResult(h, tc.dashboard, tc.ans, local, cdn, tc.preset, tc.dns01, config.Sources{"edge.trusted_proxies": {Kind: config.SourceFile}})
 		if got != tc.want {
 			t.Errorf("%s:\n got  %+v\n want %+v", tc.name, got, tc.want)
+		}
+	}
+
+	// Where edge.trusted_proxies is changed follows where its value comes from (v0.37.0).
+	viaCDN := dnsAnswer{addrs: addrs("104.16.1.1")}
+	for _, c := range []struct {
+		name   string
+		src    config.Sources
+		preset bool
+		want   string
+	}{
+		{"neither sets it", config.Sources{"edge.trusted_proxies": {Kind: config.SourceDefault}}, false,
+			"add cloudflare to edge.trusted_proxies in /etc/mooring/config.yaml or the dashboard settings (Settings page / sudo mooring settings set), then sudo systemctl restart mooring: without it"},
+		{"not known", nil, false,
+			"add cloudflare to edge.trusted_proxies in /etc/mooring/config.yaml or the dashboard settings (Settings page / sudo mooring settings set), then sudo systemctl restart mooring: without it"},
+		{"the dashboard sets it", config.Sources{"edge.trusted_proxies": {Kind: config.SourceDashboard}}, false,
+			"add cloudflare to edge.trusted_proxies in the dashboard settings, where it is set now (Settings page / sudo mooring settings set), then sudo systemctl restart mooring: without it"},
+		{"the dashboard's preset", config.Sources{"edge.trusted_proxies": {Kind: config.SourceDashboard}}, true,
+			"edge.trusted_proxies (set in the dashboard settings) lists cloudflare, so apps get the client address from CF-Connecting-IP. "},
+	} {
+		if got := dnsRecordResult(h, false, viaCDN, local, cdn, c.preset, false, c.src); got.state != "warn" || !strings.HasPrefix(got.fix, c.want) {
+			t.Errorf("%s: %+v\nwant the fix to start with %q", c.name, got, c.want)
 		}
 	}
 }
@@ -337,12 +360,12 @@ func TestCheckDNSRecords(t *testing.T) {
 	cfg.Edge.Mode = config.EdgeManaged
 	cfg.Edge.BaseDomain = "apps.example.com"
 	cfg.Edge.DNS01 = &config.EdgeDNS01{Provider: "cloudflare", APIToken: "x"}
-	if got := checkDNSRecords(cfg); len(got) != 0 || len(asked) != 0 {
+	if got := checkDNSRecords(cfg, nil); len(got) != 0 || len(asked) != 0 {
 		t.Errorf("a base domain alone has no single name: %+v, looked up %v", got, asked)
 	}
 	cfg.Admin.Subdomain = "admin"
 	cfg.Edge.TrustedProxies = []string{"198.51.100.0/24", " cloudflare "}
-	got := checkDNSRecords(cfg)
+	got := checkDNSRecords(cfg, nil)
 	if len(got) != 1 || !reflect.DeepEqual(asked, []string{"admin.apps.example.com"}) {
 		t.Fatalf("lines %+v, looked up %v; want one line for the dashboard hostname", got, asked)
 	}
@@ -352,17 +375,17 @@ func TestCheckDNSRecords(t *testing.T) {
 
 	// The interface addresses decide "this server": loopback and link-local never do.
 	lookupHostAddrs = func(string) ([]netip.Addr, error) { return addrs("203.0.113.10"), nil }
-	if got := checkDNSRecords(cfg); len(got) != 1 || got[0].state != "ok" {
+	if got := checkDNSRecords(cfg, nil); len(got) != 1 || got[0].state != "ok" {
 		t.Errorf("an interface address: %+v, want ok", got)
 	}
 	lookupHostAddrs = func(string) ([]netip.Addr, error) { return addrs("fe80::1"), nil }
-	if got := checkDNSRecords(cfg); len(got) != 1 || got[0].state != "warn" {
+	if got := checkDNSRecords(cfg, nil); len(got) != 1 || got[0].state != "warn" {
 		t.Errorf("a link-local interface address is not this server's public address: %+v", got)
 	}
 
 	interfaceAddrs = func() ([]net.Addr, error) { return nil, errors.New("no netlink") }
 	want := []result{{"dns record", "skip", "could not read this server's network interfaces, so DNS records were not compared", ""}}
-	if got := checkDNSRecords(cfg); !reflect.DeepEqual(got, want) {
+	if got := checkDNSRecords(cfg, nil); !reflect.DeepEqual(got, want) {
 		t.Errorf("unreadable interfaces: %+v, want %+v", got, want)
 	}
 
@@ -382,7 +405,7 @@ func TestCheckDNSRecords(t *testing.T) {
 		t.Fatal("the external fixture has no dashboard hostname")
 	}
 	asked = nil
-	if got := checkDNSRecords(ext); len(got) != 0 || len(asked) != 0 {
+	if got := checkDNSRecords(ext, nil); len(got) != 0 || len(asked) != 0 {
 		t.Errorf("edge.mode external: %+v, looked up %v; want no line and no lookup", got, asked)
 	}
 }
@@ -796,7 +819,11 @@ func TestCheckDashboard(t *testing.T) {
 func TestMemoryResult(t *testing.T) {
 	const mib = uint64(1) << 20
 	const swapFix = "add swap: sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile && echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab"
-	const serialFix = "set server.build_concurrency: serial in /etc/mooring/config.yaml (one image is built at a time), then sudo systemctl restart mooring"
+	// Neither config.yaml nor the dashboard settings set the two keys (or it isn't known): either place.
+	const serialFix = "set server.build_concurrency: serial (one image is built at a time) in /etc/mooring/config.yaml or the dashboard settings (Settings page / sudo mooring settings set), then sudo systemctl reload mooring"
+	const gateFix = swapFix + "; then sudo systemctl restart mooring; or, at your own risk, lower docker.write_plane_min_mb in /etc/mooring/config.yaml or the dashboard settings (Settings page / sudo mooring settings set)"
+	inFile := config.Sources{"server.build_concurrency": {Kind: config.SourceFile, Line: 9}, "docker.write_plane_min_mb": {Kind: config.SourceFile, Line: 12}}
+	inDashboard := config.Sources{"server.build_concurrency": {Kind: config.SourceDashboard}, "docker.write_plane_min_mb": {Kind: config.SourceDashboard}}
 	for _, tc := range []struct {
 		name      string
 		ram, swap uint64
@@ -804,32 +831,47 @@ func TestMemoryResult(t *testing.T) {
 		known     bool
 		serial    bool
 		want      result
+		src       config.Sources
 	}{
-		{"unknown", 0, 0, 0, false, false, result{"memory", "skip", "could not read this server's memory", ""}},
-		{"zero RAM is unknown", 0, 0, 0, true, false, result{"memory", "skip", "could not read this server's memory", ""}},
+		{"unknown", 0, 0, 0, false, false, result{"memory", "skip", "could not read this server's memory", ""}, nil},
+		{"zero RAM is unknown", 0, 0, 0, true, false, result{"memory", "skip", "could not read this server's memory", ""}, nil},
 		{"one byte under the gate", 900*mib - 1, 0, 0, true, false,
 			result{"memory", "warn", "deploys and builds are disabled below 900 MiB of RAM+swap: this server has 899 MiB of RAM and 0 MiB of swap",
-				swapFix + "; then sudo systemctl restart mooring (or lower docker.write_plane_min_mb in /etc/mooring/config.yaml at your own risk)"}},
+				gateFix}, nil},
 		{"at the gate", 900 * mib, 0, 0, true, false,
-			result{"memory", "warn", "900 MiB of RAM and 0 MiB of swap: image builds can run out of memory on this server", swapFix + "; " + serialFix}},
+			result{"memory", "warn", "900 MiB of RAM and 0 MiB of swap: image builds can run out of memory on this server", swapFix + "; " + serialFix}, nil},
 		{"swap counts toward the gate", 512 * mib, 388 * mib, 0, true, true,
-			result{"memory", "ok", "512 MiB of RAM and 388 MiB of swap", ""}},
+			result{"memory", "ok", "512 MiB of RAM and 388 MiB of swap", ""}, nil},
 		{"RAM and swap under the gate", 512 * mib, 387 * mib, 0, true, true,
 			result{"memory", "warn", "deploys and builds are disabled below 900 MiB of RAM+swap: this server has 512 MiB of RAM and 387 MiB of swap",
-				swapFix + "; then sudo systemctl restart mooring (or lower docker.write_plane_min_mb in /etc/mooring/config.yaml at your own risk)"}},
+				gateFix}, nil},
 		{"a lowered gate", 512 * mib, 0, 400 * mib, true, true,
-			result{"memory", "warn", "512 MiB of RAM and 0 MiB of swap: image builds can run out of memory on this server", swapFix}},
+			result{"memory", "warn", "512 MiB of RAM and 0 MiB of swap: image builds can run out of memory on this server", swapFix}, nil},
 		{"a raised gate", 1500 * mib, 0, 1600 * mib, true, true,
 			result{"memory", "warn", "deploys and builds are disabled below 1600 MiB of RAM+swap: this server has 1500 MiB of RAM and 0 MiB of swap",
-				swapFix + "; then sudo systemctl restart mooring (or lower docker.write_plane_min_mb in /etc/mooring/config.yaml at your own risk)"}},
+				gateFix}, nil},
 		{"small, swap present, parallel builds", 1024 * mib, 512 * mib, 0, true, false,
-			result{"memory", "warn", "1024 MiB of RAM and 512 MiB of swap: image builds can run out of memory on this server", serialFix}},
+			result{"memory", "warn", "1024 MiB of RAM and 512 MiB of swap: image builds can run out of memory on this server", serialFix}, nil},
 		{"one byte under 2 GiB", 2048*mib - 1, 0, 0, true, true,
-			result{"memory", "warn", "2047 MiB of RAM and 0 MiB of swap: image builds can run out of memory on this server", swapFix}},
-		{"2 GiB", 2048 * mib, 0, 0, true, false, result{"memory", "ok", "2048 MiB of RAM and 0 MiB of swap", ""}},
-		{"2 GiB with swap", 1024 * mib, 1024 * mib, 0, true, false, result{"memory", "ok", "1024 MiB of RAM and 1024 MiB of swap", ""}},
+			result{"memory", "warn", "2047 MiB of RAM and 0 MiB of swap: image builds can run out of memory on this server", swapFix}, nil},
+		{"2 GiB", 2048 * mib, 0, 0, true, false, result{"memory", "ok", "2048 MiB of RAM and 0 MiB of swap", ""}, nil},
+		{"2 GiB with swap", 1024 * mib, 1024 * mib, 0, true, false, result{"memory", "ok", "1024 MiB of RAM and 1024 MiB of swap", ""}, nil},
+		// Where the keys are changed follows where their values come from (v0.37.0).
+		{"keys in config.yaml: the gate", 512 * mib, 0, 1600 * mib, true, true,
+			result{"memory", "warn", "deploys and builds are disabled below 1600 MiB of RAM+swap: this server has 512 MiB of RAM and 0 MiB of swap",
+				swapFix + "; then sudo systemctl restart mooring; or, at your own risk, lower docker.write_plane_min_mb in /etc/mooring/config.yaml"}, inFile},
+		{"keys in config.yaml: serial builds", 1024 * mib, 512 * mib, 0, true, false,
+			result{"memory", "warn", "1024 MiB of RAM and 512 MiB of swap: image builds can run out of memory on this server",
+				"set server.build_concurrency: serial (one image is built at a time) in /etc/mooring/config.yaml, then sudo systemctl reload mooring"}, inFile},
+		{"keys in the dashboard: the gate", 512 * mib, 0, 1600 * mib, true, true,
+			result{"memory", "warn", "deploys and builds are disabled below 1600 MiB of RAM+swap: this server has 512 MiB of RAM and 0 MiB of swap",
+				swapFix + "; then sudo systemctl restart mooring; or, at your own risk, lower docker.write_plane_min_mb in the dashboard settings, where it is set now (Settings page / sudo mooring settings set)"}, inDashboard},
+		// server.build_concurrency applies at once when the dashboard changes it, after a reload when the CLI does.
+		{"keys in the dashboard: serial builds", 1024 * mib, 512 * mib, 0, true, false,
+			result{"memory", "warn", "1024 MiB of RAM and 512 MiB of swap: image builds can run out of memory on this server",
+				"set server.build_concurrency: serial (one image is built at a time) in the dashboard settings, where it is set now (Settings page / sudo mooring settings set); set with the CLI it applies after a reload (sudo systemctl reload mooring), on the Settings page at once"}, inDashboard},
 	} {
-		if got := memoryResult(tc.ram, tc.swap, tc.floor, tc.known, tc.serial); got != tc.want {
+		if got := memoryResult(tc.ram, tc.swap, tc.floor, tc.known, tc.serial, tc.src); got != tc.want {
 			t.Errorf("%s:\n got  %+v\n want %+v", tc.name, got, tc.want)
 		}
 	}
@@ -887,30 +929,47 @@ const (
 func TestBackupsResult(t *testing.T) {
 	const docs = "(docs/backup-and-recovery.md)"
 	const restart = "in /etc/mooring/config.yaml, then sudo systemctl restart mooring " + docs
+	// backups.enabled is a key of both places; backups.s3 is config.yaml's only (v0.37.0).
+	const either = "in /etc/mooring/config.yaml or the dashboard settings (Settings page / sudo mooring settings set), then sudo systemctl restart mooring " + docs
+	const there = "in the dashboard settings, where it is set now (Settings page / sudo mooring settings set), then sudo systemctl restart mooring " + docs
+	inFile := config.Sources{"backups.enabled": {Kind: config.SourceFile, Line: 4}}
+	inDashboard := config.Sources{"backups.enabled": {Kind: config.SourceDashboard}}
 	for _, tc := range []struct {
 		name string
 		set  func(*config.Config)
 		want result
+		src  config.Sources
 	}{
 		{"off, no bucket", func(*config.Config) {},
-			result{"backups", "warn", "backups are off: app data volumes and Mooring's own state are not backed up", "set backups.enabled: true and backups.s3 " + restart}},
+			result{"backups", "warn", "backups are off: app data volumes and Mooring's own state are not backed up", "add an S3 bucket as backups.s3 in /etc/mooring/config.yaml and set backups.enabled: true " + either}, nil},
 		{"off, bucket set", func(c *config.Config) { c.Backups.S3 = readyS3("bk") },
 			result{"backups", "warn", "backups.enabled is false: app data volumes are not backed up (Mooring's own state is uploaded to s3.eu-west-1.example.com/bk/mooring/ once a day)",
-				"set backups.enabled: true " + restart}},
+				"set backups.enabled: true " + either}, nil},
 		{"off, bucket incomplete", func(c *config.Config) { c.Backups.S3 = &config.BackupS3{Bucket: "bk"} },
-			result{"backups", "warn", "backups are off and backups.s3 is incomplete: app data volumes and Mooring's own state are not backed up", "set backups.enabled: true and backups.s3 " + restart}},
+			result{"backups", "warn", "backups are off and backups.s3 is incomplete: app data volumes and Mooring's own state are not backed up", "add an S3 bucket as backups.s3 in /etc/mooring/config.yaml and set backups.enabled: true " + either}, nil},
 		{"on, no bucket", func(c *config.Config) { c.Backups.Enabled = true },
-			result{"backups", "warn", "backups are kept only on this server: backups.s3 isn't set", "add an S3 bucket as backups.s3 " + restart}},
+			result{"backups", "warn", "backups are kept only on this server: backups.s3 isn't set", "add an S3 bucket as backups.s3 " + restart}, nil},
 		{"on, bucket set", func(c *config.Config) { c.Backups.Enabled = true; c.Backups.S3 = readyS3("bk") },
-			result{"backups", "ok", "app data volumes are backed up (schedule: 1 day, 7 kept) and uploaded to s3.eu-west-1.example.com/bk/mooring/", ""}},
+			result{"backups", "ok", "app data volumes are backed up (schedule: 1 day, 7 kept) and uploaded to s3.eu-west-1.example.com/bk/mooring/", ""}, nil},
 		{"on, bucket set, own schedule", func(c *config.Config) {
 			c.Backups.Enabled, c.Backups.S3, c.Backups.Schedule, c.Backups.Retention = true, readyS3("bk"), config.Duration(6*time.Hour), 3
 		},
-			result{"backups", "ok", "app data volumes are backed up (schedule: 6h, 3 kept) and uploaded to s3.eu-west-1.example.com/bk/mooring/", ""}},
+			result{"backups", "ok", "app data volumes are backed up (schedule: 6h, 3 kept) and uploaded to s3.eu-west-1.example.com/bk/mooring/", ""}, nil},
+		{"off in config.yaml, no bucket", func(*config.Config) {},
+			result{"backups", "warn", "backups are off: app data volumes and Mooring's own state are not backed up", "set backups.enabled: true and backups.s3 " + restart}, inFile},
+		{"off in config.yaml, bucket set", func(c *config.Config) { c.Backups.S3 = readyS3("bk") },
+			result{"backups", "warn", "backups.enabled is false: app data volumes are not backed up (Mooring's own state is uploaded to s3.eu-west-1.example.com/bk/mooring/ once a day)",
+				"set backups.enabled: true " + restart}, inFile},
+		{"off in the dashboard, bucket set", func(c *config.Config) { c.Backups.S3 = readyS3("bk") },
+			result{"backups", "warn", "backups.enabled is false (set in the dashboard settings): app data volumes are not backed up (Mooring's own state is uploaded to s3.eu-west-1.example.com/bk/mooring/ once a day)",
+				"set backups.enabled: true " + there}, inDashboard},
+		{"off in the dashboard, no bucket", func(*config.Config) {},
+			result{"backups", "warn", "backups are off: app data volumes and Mooring's own state are not backed up",
+				"add an S3 bucket as backups.s3 in /etc/mooring/config.yaml and set backups.enabled: true " + there}, inDashboard},
 	} {
 		cfg := &config.Config{}
 		tc.set(cfg)
-		got := backupsResult(cfg)
+		got := backupsResult(cfg, tc.src)
 		if got != tc.want {
 			t.Errorf("%s:\n got  %+v\n want %+v", tc.name, got, tc.want)
 		}
@@ -1037,7 +1096,7 @@ func TestCheckS3BucketBuildError(t *testing.T) {
 
 func TestReadinessChecksWithoutConfig(t *testing.T) {
 	stubReadiness(t)
-	got := readinessChecks(nil)
+	got := readinessChecks(nil, nil)
 	var names []string
 	for _, r := range got {
 		names = append(names, r.name+":"+r.state)
@@ -1095,7 +1154,7 @@ func TestReadinessChecksOrderAndExit(t *testing.T) {
 		}
 		return out
 	}
-	got := readinessChecks(cfg)
+	got := readinessChecks(cfg, nil)
 	want := []string{"service:ok", "hostnames:ok", "dns record:ok", "edge ports:ok", "dashboard:ok", "memory:ok", "fail2ban:warn", "backups:ok", "backups bucket:ok"}
 	if !reflect.DeepEqual(states(got), want) {
 		t.Fatalf("lines %v\nwant  %v", states(got), want)
@@ -1130,14 +1189,14 @@ func TestReadinessChecksOrderAndExit(t *testing.T) {
 	// (b) the service runs and nothing listens on the edge's ports.
 	dialLoopback = func(string) error { return errors.New("connection refused") }
 	probeDashboardEdge = func(string) edgeProbe { return edgeProbe{dialErr: errors.New("connection refused")} }
-	got = readinessChecks(cfg)
+	got = readinessChecks(cfg, nil)
 	if !reflect.DeepEqual(fails(got), []string{"edge ports"}) || exitCode(got) != 1 {
 		t.Errorf("nothing listening: fails %v, exit %d", fails(got), exitCode(got))
 	}
 	dialLoopback = func(string) error { return nil }
 	// (c) the dashboard hostname's path through the edge fails.
 	probeDashboardEdge = func(string) edgeProbe { return edgeProbe{tlsErr: errors.New("remote error: tls: internal error")} }
-	got = readinessChecks(cfg)
+	got = readinessChecks(cfg, nil)
 	if !reflect.DeepEqual(fails(got), []string{"dashboard"}) || exitCode(got) != 1 {
 		t.Errorf("dashboard handshake: fails %v, exit %d", fails(got), exitCode(got))
 	}
@@ -1148,7 +1207,7 @@ func TestReadinessChecksOrderAndExit(t *testing.T) {
 	checkS3Bucket = func(sc *config.BackupS3, prefix string) (s3.Target, error, error) {
 		return s3.Target{Bucket: sc.Bucket}, nil, &s3.CheckError{Stage: "write", Err: &s3.Error{Op: "put", Status: 403, Code: "AccessDenied"}}
 	}
-	got = readinessChecks(cfg)
+	got = readinessChecks(cfg, nil)
 	if !reflect.DeepEqual(fails(got), []string{"backups bucket"}) || exitCode(got) != 1 {
 		t.Errorf("bucket refuses the key: fails %v, exit %d", fails(got), exitCode(got))
 	}
@@ -1158,7 +1217,7 @@ func TestReadinessChecksOrderAndExit(t *testing.T) {
 	}
 	lookupHostAddrs = func(string) ([]netip.Addr, error) { return addrs("104.16.1.1"), nil }
 	readHostMemory = func() (uint64, uint64, bool) { return 512 << 20, 0, true }
-	got = readinessChecks(cfg)
+	got = readinessChecks(cfg, nil)
 	if len(fails(got)) != 0 || exitCode(got) != 0 {
 		t.Errorf("warn-only outcomes: fails %v, exit %d", fails(got), exitCode(got))
 	}
@@ -1175,7 +1234,7 @@ func TestReadinessChecksOrderAndExit(t *testing.T) {
 	stubUnit(t, map[string]string{"LoadState": "loaded", "ActiveState": "failed", "SubState": "failed", "Result": "exit-code", "ExecMainStatus": "78", "NRestarts": "0"})
 	dialLoopback = func(string) error { t.Error("a stopped service: the edge ports are not dialed"); return nil }
 	probeDashboardEdge = func(string) edgeProbe { return edgeProbe{dialErr: errors.New("connection refused")} }
-	got = readinessChecks(cfg)
+	got = readinessChecks(cfg, nil)
 	if !reflect.DeepEqual(fails(got), []string{"service"}) || exitCode(got) != 1 {
 		t.Errorf("stopped on 78: fails %v, exit %d", fails(got), exitCode(got))
 	}

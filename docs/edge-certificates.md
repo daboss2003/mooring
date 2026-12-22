@@ -26,8 +26,9 @@ No certificate is issued on demand: a hostname without a route or a cert binding
 | `edge.acme_email` | none, required | Contact address of the ACME account. |
 | `edge.acme_ca` | none, required | ACME directory URL of the issuer, for example `https://acme-v02.api.letsencrypt.org/directory`. Only this issuer is used; there is no second issuer. |
 
-Both keys are required with `edge.mode: managed`. `mooring config check` refuses a file without
-them.
+Both keys are required with `edge.mode: managed`, in `config.yaml` or in the
+[dashboard settings](./settings.md). `mooring config check` refuses a file without them when the
+dashboard settings do not set them either.
 
 A certificate for a single hostname is validated over port 80 or 443 (ACME HTTP-01 or TLS-ALPN-01,
 Caddy's defaults), so the hostname's DNS record must point at the server and both ports must be
@@ -81,6 +82,9 @@ Set it up:
 
    `edge.dns01` belongs to `edge.base_domain`. Each `edge.base_domains` entry has its own `dns01`;
    an entry without one keeps one certificate per hostname.
+
+   On the Settings page, `dns01` of a base domain names a credential of `config.yaml`
+   ([Named credentials](#named-credentials)).
 3. Install the Caddy build that has the provider's plugin, then restart:
 
    ```bash
@@ -106,7 +110,8 @@ When a step fails, see [When a certificate is not issued](#when-a-certificate-is
 | Key | Meaning |
 |---|---|
 | `dns01.provider` | Name of the DNS provider (list below). Lowercase letters, digits, `.`, `_`, `-`. |
-| `dns01.api_token` | The provider's API token. Required. |
+| `dns01.api_token` | The provider's API token. Required with `provider`. |
+| `dns01.credential` | Instead of `provider` and `api_token`: the `name` of an entry of `edge.dns01_credentials`. Not together with them. |
 
 `edge.dns01` requires `edge.base_domain`.
 
@@ -124,6 +129,38 @@ is refused by Caddy when the config is applied
 
 A base domain with `dns01` requires Caddy 2.11 or later.
 
+### Named credentials
+
+`edge.dns01_credentials` holds DNS provider tokens by name. A `dns01` block names one with
+`credential`. Several base domains can share one token this way, and the dashboard's Settings page
+can set `dns01` on a base domain without holding the token
+([DNS-01 credentials](./settings.md#dns-01-credentials)).
+
+```yaml
+edge:
+  base_domain: apps.example.com
+  dns01:
+    credential: cloudflare-main
+  base_domains:
+    - name: staging
+      domain: staging.example.com
+      dns01:
+        credential: cloudflare-main
+  dns01_credentials:
+    - name: cloudflare-main
+      provider: cloudflare
+      api_token: "<your-api-token>"
+```
+
+| Key | Meaning |
+|---|---|
+| `edge.dns01_credentials[].name` | A lowercase letter, then up to 30 lowercase letters, digits or `-`. Unique. |
+| `edge.dns01_credentials[].provider` | Name of the DNS provider (list above). Required. |
+| `edge.dns01_credentials[].api_token` | The provider's API token. Required. |
+
+The tokens of every entry, used or not, are removed from the Caddy log lines Mooring writes to the
+journal. A changed token applies at the next restart.
+
 ### The Caddy build with the DNS plugin
 
 DNS-01 needs a Caddy with the provider's module (`dns.providers.<provider>`). Mooring installs one
@@ -135,8 +172,9 @@ as `<data_dir>/bin/caddy` (default `/var/lib/mooring/bin/caddy`), owned by the `
 
 - installs `caddy` from Caddy's apt repository when none is installed, and upgrades one older than
   2.11 from that repository;
-- installs the build with the plugins as `<data_dir>/bin/caddy` when `config.yaml` needs one. Pass
-  `--config <path>` when the file is not `/etc/mooring/config.yaml`;
+- installs the build with the plugins as `<data_dir>/bin/caddy` when `config.yaml`, with the
+  stored dashboard settings, needs one. Pass `--config <path>` when the file is not
+  `/etc/mooring/config.yaml`;
 - with `edge.mode: external`, installs, upgrades and disables nothing for Caddy or nginx.
 
 The service, each time it starts:
@@ -326,7 +364,10 @@ certificate.
    ```
 
    `edge.catch_all` is for `edge.base_domain`; `edge.base_domains[].catch_all` is for that entry.
-   Both default to `false` and require `dns01` on the same base domain.
+   Both default to `false` and require `dns01` on the same base domain. Both can also be set on the
+   Settings page (**Allow a catch-all route on the base domain**, and `catch_all: true` in
+   **Named base domains**); they apply at the next restart
+   ([Dashboard settings](./settings.md)).
 2. Declare the route in the app's `mooring.yaml` with `subdomain: "*"`:
 
    ```yaml
@@ -372,8 +413,15 @@ Rules:
   running, goes ahead with a warning in the deploy log:
   `⚠ catch-all *.<domain> has no wildcard certificate yet (…)`.
 
-To remove the permission, clear `catch_all` (or remove `dns01`) and restart Mooring. The stored
-catch-all stops being served and its hostnames answer `404`, without a deploy.
+To remove the permission, set `catch_all: false` in `config.yaml` and run
+`sudo systemctl reload mooring`, or turn it off on the Settings page. The stored catch-all stops
+being served at the next refresh of the edge, within about 15 seconds, and its hostnames answer
+`404`, without a deploy. A restart also removes it. Turning the permission on again needs a
+restart.
+
+These changes keep the catch-all served until the next restart: removing its entry from
+`edge.base_domains`, and changing the `domain` of its base domain (`edge.base_domain`, or the
+entry's `domain`).
 
 ### The catch-all certificate check
 

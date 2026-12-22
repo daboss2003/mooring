@@ -440,6 +440,12 @@ details.accordion > summary .badge { margin-left: 0.4rem; }
 .grid td .sec-cellnote { white-space: normal; overflow-wrap: anywhere; min-width: 9rem; max-width: 16rem; }
 /* A pattern's source in the list: wraps at the <wbr> after the slash. */
 .grid td.sec-scope { white-space: normal; }
+
+/* Settings page: one row per setting; the field column takes the room. */
+.settings-grid td { vertical-align: top; }
+.grid td.settings-field { min-width: 18rem; }
+.settings-field textarea { min-height: 4.5rem; }
+.settings-field .error { margin: 0.4rem 0 0; }
 /* An address page's Block and Unblock: the size of the page's other small buttons. The selector
    repeats button[type=submit] because that base rule outranks a bare .btn-sm. */
 .sec-block-actions button[type=submit].btn-sm { padding: 0.35rem 0.7rem; font-size: 0.83rem; }

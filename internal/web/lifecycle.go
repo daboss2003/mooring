@@ -487,7 +487,7 @@ func (lr lifecycleReq) target() string {
 // pacedStartsEnabled reports whether operator start/restart/redeploy actions and certificate renewals
 // start services one at a time (a start gate is wired and server.start_gate is enabled).
 func (s *Server) pacedStartsEnabled() bool {
-	return s.startGate != nil && s.cfg.Server.StartGateSettings().Enabled
+	return s.startGate != nil && s.startGateSettings().Enabled
 }
 
 var lifecycleVerb = map[string]string{"start": "starting", "restart": "restarting", "redeploy": "redeploying"}
@@ -500,7 +500,7 @@ var lifecycleVerb = map[string]string{"start": "starting", "restart": "restartin
 func (s *Server) pacedLifecycle(ctx context.Context, lr lifecycleReq, app *monitor.App, def *definition.Definition, base dockerexec.Job, depID int64, writeln func(string, ...any)) {
 	defer s.beginForeground()()      // scheduled tasks and backups don't take the docker slot between its steps
 	bg := context.WithoutCancel(ctx) // records and audit outlive a closed browser tab
-	steps, order, running := lifecycleSteps(app, def, lr.service, lr.action, base, s.cfg.Server.StartGateSettings())
+	steps, order, running := lifecycleSteps(app, def, lr.service, lr.action, base, s.startGateSettings())
 	if lr.service == "" {
 		writeln("%s %s one service at a time: %s", lifecycleVerb[lr.action], lr.project, strings.Join(order, ", "))
 	} else {
@@ -559,7 +559,7 @@ func (s *Server) pacedLifecycle(ctx context.Context, lr lifecycleReq, app *monit
 func (s *Server) pacedCopyAction(ctx context.Context, lr lifecycleReq, def *definition.Definition, copyID string, onLine func(string)) {
 	defer s.beginForeground()()
 	bg := context.WithoutCancel(ctx)
-	gs := s.cfg.Server.StartGateSettings()
+	gs := s.startGateSettings()
 	st := lifecycleStep(def, lr.service, gs)
 	st.Copies, st.CopyAction = []string{copyID}, lr.action
 	// The unpaced copy action's 3m for the docker call, plus the rollout's waits.

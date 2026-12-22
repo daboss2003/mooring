@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/daboss2003/mooring/internal/config"
 	"github.com/daboss2003/mooring/internal/edge"
 	"github.com/daboss2003/mooring/internal/secret"
+	"github.com/daboss2003/mooring/internal/settingsstore"
 	"github.com/daboss2003/mooring/internal/socketproxy"
 	"github.com/daboss2003/mooring/internal/store"
 )
@@ -316,18 +318,24 @@ func mustReadFile(t *testing.T, path string) string {
 
 // --- reload ---
 
+// srvLiveWeb records the live configs the dashboard was given.
+type srvLiveWeb struct{ got *[]string }
+
+func (w srvLiveWeb) SetLive(c *config.Config) { *w.got = append(*w.got, "live") }
+
 // reloadRun runs one reload against fakes and records what each part was given, in order.
 type reloadRun struct {
-	loads, rejections int
-	reloaded, applied []*config.Config
-	order             []string
-	log               bytes.Buffer
+	loads, rejections, tampered int
+	reloaded, applied           []*config.Config
+	order                       []string
+	log                         bytes.Buffer
 }
 
-func (rr *reloadRun) run(path string, load func(string) (*config.Config, error), reloadErr error) {
+func (rr *reloadRun) run(path string, load func(string) (*config.Config, settingsState, error), reloadErr error) {
+	live := &serveLive{web: srvLiveWeb{&rr.order}, log: slog.New(slog.NewTextHandler(&rr.log, nil))}
 	reloadConfig(context.Background(), configReload{
-		path: path, log: slog.New(slog.NewTextHandler(&rr.log, nil)),
-		load: func(p string) (*config.Config, error) {
+		path: path, log: slog.New(slog.NewTextHandler(&rr.log, nil)), live: live,
+		load: func(_ context.Context, p string) (*config.Config, settingsState, error) {
 			rr.loads++
 			rr.order = append(rr.order, "load "+p)
 			return load(p)
@@ -338,6 +346,7 @@ func (rr *reloadRun) run(path string, load func(string) (*config.Config, error),
 			return reloadErr
 		},
 		rejected: func(context.Context) { rr.rejections++; rr.order = append(rr.order, "rejected") },
+		tampered: func(*settingsstore.Version) { rr.tampered++; rr.order = append(rr.order, "tampered") },
 		apply:    func(c *config.Config) { rr.applied = append(rr.applied, c); rr.order = append(rr.order, "apply") },
 	})
 }
@@ -351,14 +360,14 @@ func TestReloadConfigLoadsOnceForBothParts(t *testing.T) {
 	}
 	var rr reloadRun
 	var read []*config.Config
-	rr.run(path, func(p string) (*config.Config, error) {
+	rr.run(path, func(p string) (*config.Config, settingsState, error) {
 		c := &config.Config{DataDir: mustReadFile(t, p)}
 		read = append(read, c)
 		// An edit lands right after the read: a second read would see another file.
 		if err := os.WriteFile(p, []byte("list: B\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		return c, nil
+		return c, settingsState{}, nil
 	}, nil)
 	if rr.loads != 1 || len(read) != 1 {
 		t.Fatalf("config.yaml was read %d times in one reload, want once\n%s", rr.loads, rr.log.String())
@@ -372,7 +381,7 @@ func TestReloadConfigLoadsOnceForBothParts(t *testing.T) {
 	if read[0].DataDir != "list: A\n" {
 		t.Errorf("read %q", read[0].DataDir)
 	}
-	if want := []string{"load " + path, "reload", "apply"}; !reflect.DeepEqual(rr.order, want) {
+	if want := []string{"load " + path, "reload", "live", "apply"}; !reflect.DeepEqual(rr.order, want) {
 		t.Errorf("order = %v, want %v", rr.order, want)
 	}
 	got := rr.log.String()
@@ -386,11 +395,11 @@ func TestReloadConfigLoadsOnceForBothParts(t *testing.T) {
 // the dashboard, the edge or the retention policy.
 func TestReloadConfigRefusedLoadAppliesNothing(t *testing.T) {
 	var rr reloadRun
-	rr.run("/etc/mooring/config.yaml", func(string) (*config.Config, error) {
-		return nil, errors.New("config: read config.yaml: input/output error")
+	rr.run("/etc/mooring/config.yaml", func(string) (*config.Config, settingsState, error) {
+		return nil, settingsState{}, errors.New("config: read config.yaml: input/output error")
 	}, nil)
-	if rr.loads != 1 || len(rr.reloaded) != 0 || len(rr.applied) != 0 {
-		t.Errorf("%d loads, dashboard %v, edge %v: a refused file must reach nothing", rr.loads, rr.reloaded, rr.applied)
+	if rr.loads != 1 || len(rr.reloaded) != 0 || len(rr.applied) != 0 || slices.Contains(rr.order, "live") {
+		t.Errorf("%d loads, dashboard %v, edge %v, order %v: a refused file must reach nothing", rr.loads, rr.reloaded, rr.applied, rr.order)
 	}
 	if rr.rejections != 1 {
 		t.Errorf("the rejection was audited %d times, want once", rr.rejections)
@@ -408,19 +417,53 @@ func TestReloadConfigRefusedLoadAppliesNothing(t *testing.T) {
 func TestReloadConfigDashboardRefusalAppliesNothing(t *testing.T) {
 	var rr reloadRun
 	cfg := &config.Config{}
-	rr.run("/etc/mooring/config.yaml", func(string) (*config.Config, error) { return cfg, nil },
+	rr.run("/etc/mooring/config.yaml", func(string) (*config.Config, settingsState, error) { return cfg, settingsState{}, nil },
 		errors.New("web: parse password hash for \"zoe\": bad params"))
 	if rr.loads != 1 || len(rr.reloaded) != 1 || rr.reloaded[0] != cfg {
 		t.Errorf("%d loads, dashboard %v", rr.loads, rr.reloaded)
 	}
-	if len(rr.applied) != 0 {
-		t.Errorf("the edge and retention were set from a config the dashboard refused: %v", rr.applied)
+	if len(rr.applied) != 0 || slices.Contains(rr.order, "live") {
+		t.Errorf("the edge, retention or live config were set from a config the dashboard refused: %v %v", rr.applied, rr.order)
 	}
 	got := rr.log.String()
 	if rr.rejections != 0 || strings.Count(got, "\n") != 1 || !strings.Contains(got, "level=ERROR") ||
 		!strings.Contains(got, "nothing was applied") || !strings.Contains(got, "bad params") ||
 		strings.Contains(got, "config reloaded (allowlist + auth)") {
 		t.Errorf("%d rejections; want one ERROR line saying nothing was applied:\n%s", rr.rejections, got)
+	}
+}
+
+// The newest stored settings fail their check at a reload: nothing changes anywhere, even with a
+// config.yaml that loads alone (the config load returns file + defaults then); the reload is audited as
+// rejected and the integrity alert is raised.
+func TestReloadConfigTamperedSettingsApplyNothing(t *testing.T) {
+	var rr reloadRun
+	cfg := &config.Config{}
+	rr.run("/etc/mooring/config.yaml", func(string) (*config.Config, settingsState, error) {
+		return cfg, settingsState{Version: &settingsstore.Version{ID: 7}, Tampered: true}, nil
+	}, nil)
+	if len(rr.reloaded) != 0 || len(rr.applied) != 0 || slices.Contains(rr.order, "live") {
+		t.Errorf("dashboard %v, edge %v, order %v: tampered settings must reach nothing", rr.reloaded, rr.applied, rr.order)
+	}
+	if rr.rejections != 1 || rr.tampered != 1 {
+		t.Errorf("%d rejections, %d alerts; want one each", rr.rejections, rr.tampered)
+	}
+	got := rr.log.String()
+	if strings.Count(got, "\n") != 1 || !strings.Contains(got, `level=ERROR msg="`+settingsReloadTamperedMsg+`"`) ||
+		!strings.Contains(got, "version=7") || !strings.Contains(got, settingsVerifyCommand) {
+		t.Errorf("want one ERROR line naming the version and what to do:\n%s", got)
+	}
+
+	// Settings that can't be read (not tampering): refused the same way, no alert.
+	var rr2 reloadRun
+	rr2.run("/etc/mooring/config.yaml", func(string) (*config.Config, settingsState, error) {
+		return cfg, settingsState{ReadErr: errors.New("settings: read the newest version: disk I/O error")}, nil
+	}, nil)
+	if len(rr2.reloaded) != 0 || len(rr2.applied) != 0 || slices.Contains(rr2.order, "live") || rr2.rejections != 1 || rr2.tampered != 0 {
+		t.Errorf("unreadable settings: order %v, %d rejections, %d alerts", rr2.order, rr2.rejections, rr2.tampered)
+	}
+	if !strings.Contains(rr2.log.String(), settingsReloadUnreadable) || !strings.Contains(rr2.log.String(), "disk I/O error") {
+		t.Errorf("want the unreadable line:\n%s", rr2.log.String())
 	}
 }
 

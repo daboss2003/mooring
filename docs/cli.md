@@ -18,6 +18,7 @@ See also: [`config.yaml` reference](./host-file.md) · [Checking and editing `co
 | [`config check`](#mooring-config-check) | Checks `config.yaml` as the service does at start. | yes |
 | [`config edit`](#mooring-config-edit) | Edits `config.yaml` and installs it only when it is valid. | yes |
 | [`config schema`](#mooring-config-schema) | Prints a JSON Schema. | no |
+| [`settings …`](#mooring-settings) | Reads and changes the dashboard settings. | yes |
 | [`validate`](#mooring-validate) | Checks a `mooring.yaml`. | no |
 | [`init`](#mooring-init) | Writes a starter `mooring.yaml`. | no |
 | [`secret import`](#mooring-secret-import) | Imports a `.env` file into an app's encrypted store. | yes |
@@ -55,8 +56,9 @@ There is no `mooring backup` command: the running service writes the backups
 | Code | Meaning |
 |---|---|
 | `0` | Success. |
-| `1` | The command failed. `doctor`: at least one check is a `fail`. `validate`: the file is refused. `config init` and `config edit`: nothing was written. |
-| `2` | No command, an unknown command, or wrong arguments of `config …` and `validate`. `config check` and `validate`: the file is missing or cannot be read. `config init` and `config edit`: not root, or no terminal. |
+| `1` | The command failed. `doctor`: at least one check is a `fail`. `validate`: the file is refused. `config init` and `config edit`: nothing was written. `settings`: nothing was stored, or a check failed. |
+| `2` | No command, an unknown command, or wrong arguments of `config …`, `settings …` and `validate`. `config check` and `validate`: the file is missing or cannot be read. `config init` and `config edit`: not root, or no terminal. |
+| `75` | `serve`: stopped by **Restart Mooring** on the Settings page. The systemd unit starts it again. |
 | `78` | `config check`: `config.yaml` is refused. `serve`: a start that a restart cannot fix. The systemd unit does not restart on this status. |
 
 Each command's section lists its own.
@@ -93,22 +95,54 @@ does not restart on `78`. On `1` it starts the service again every 2 seconds.
 | A key change is unfinished and `encryption_key_previous` is not set | `78` | `a change of encryption_key has not finished; not starting` |
 | A key change is unfinished and the two configured keys are not its keys | `78` | `encryption_key and encryption_key_previous are not the two keys of the unfinished key change; not starting` |
 | `setup.enabled: true` without a working sandbox | `78` | `setup.enabled is set but this host has no working sandbox; not starting` |
+| The stored [dashboard settings](./settings.md) cannot be read (a database error) | `1` | `the dashboard settings can't be read; not starting` |
+| The newest stored dashboard settings are not settings this version of Mooring takes | `78` | `the stored dashboard settings are refused; not starting` |
+| `config.yaml` together with the newest stored dashboard settings is refused | `78` | `config.yaml with the dashboard settings is not valid; not starting` (with `file`, `line` and `problems`) |
+| The newest stored dashboard settings fail their integrity check, and `config.yaml` alone is refused | `78` | `the stored dashboard settings fail their integrity check, and config.yaml alone is not valid; not starting` |
+
+`config.yaml` is judged together with the stored dashboard settings. Without stored settings, a
+key that the dashboard settings could hold and nobody set (`edge.acme_email`) gives
+`config.yaml is not valid; not starting` with a problem that ends
+`(set it in config.yaml or in the dashboard settings)`.
 
 Every other start failure exits `1`. Do what the `hint` says; after status `78` run
 `sudo systemctl start mooring`. The hints:
 [a refused file at start, reload and upgrade](./config-editing.md#start).
 
+When the only problems are those of dashboard values `config.yaml` overrides (not in force), the
+service starts and logs, once per problem,
+`settings: a dashboard value config.yaml overrides breaks a rule; it is not in force, so Mooring starts, but reloads and dashboard saves other than removals are refused until it is removed`
+(`ERROR`, with `key`, `problem` and `fix`: `remove the dashboard value: sudo mooring settings unset <key>`).
+A refusal (status `78`) whose problems include such a value adds
+`; remove a dashboard value marked "config.yaml overrides it" with sudo mooring settings unset <key>`
+to its `hint`.
+
+When the newest stored dashboard settings fail their integrity check and `config.yaml` alone is
+valid, the service starts on `config.yaml` and the defaults and logs
+`the newest stored dashboard settings fail their integrity check; running on config.yaml and the defaults alone`
+(`ERROR`) ([Integrity check](./settings.md#integrity-check)).
+
+After **Restart Mooring** on the Settings page, `serve` logs
+`mooring stopped for a restart; systemd starts it again` and exits with status `75`. The unit
+starts it again (`SuccessExitStatus=75`, `RestartForceExitStatus=75`)
+([Restart Mooring](./settings.md#restart-mooring)).
+
 ### Reload
 
 `sudo systemctl reload mooring` runs `mooring config check --errors-only` and sends `SIGHUP` only
-when the file is valid. A reload reads `config.yaml` once and applies `ip_allowlist`,
-`trust_proxy`, `trusted_proxies`, `auth`, `users` and `retention`. Every other key needs a
-restart. A `SIGHUP` sent during start-up is handled once start-up finishes.
+when the file is valid. A reload reads `config.yaml` and the newest stored
+[dashboard settings](./settings.md) once and applies `ip_allowlist`, `trust_proxy`,
+`trusted_proxies`, `auth`, `users`, `retention`, and the keys a reload applies in
+[Reload or restart](./host-file.md#reload-or-restart). Every other key needs a restart. A `SIGHUP`
+sent during start-up is handled once start-up finishes.
 
 | Level | Log message | Meaning |
 |---|---|---|
 | `INFO` | `config reloaded (allowlist + auth)` | The configuration was applied. |
-| `ERROR` | `config reload rejected; keeping previous` | The file did not load. Nothing was applied. |
+| `INFO` | `settings: the newest stored dashboard settings verify again; the integrity alert is resolved` | The reload applied stored settings that verify and resolved the `settings_tampered` alert ([Integrity check](./settings.md#integrity-check)). |
+| `ERROR` | `config reload rejected; keeping previous` | The file did not load, or not together with the dashboard settings. Nothing was applied. When a dashboard value `config.yaml` overrides breaks a rule, the line has `hint` `remove a dashboard value marked "config.yaml overrides it" with sudo mooring settings unset <key>`. |
+| `ERROR` | `config reload rejected; keeping previous: the newest stored dashboard settings fail their integrity check` | Nothing was applied, `config.yaml` changes included ([Integrity check](./settings.md#integrity-check)). |
+| `ERROR` | `config reload rejected; keeping previous: the dashboard settings can't be read` | Nothing was applied. |
 | `ERROR` | `config reload: the dashboard refused the config; nothing was applied …` | The file loaded and the dashboard refused it. Nothing was applied. |
 
 The lines about `ip_allowlist` at the edge:
@@ -229,11 +263,41 @@ It asks no other service for the server's public address.
 
 | `config.yaml` | State | Detail |
 |---|---|---|
-| Loads | no line | Warnings of the file are `warn` lines named `config`. |
+| Loads | no line | Each warning is a `warn` line named `config`. The fix of a warning about a key the dashboard settings can hold (`monitor.poll_interval: must be at most 10m; using 10m`) says where that key is set and whether a reload or a restart applies it; any other warning's fix is `fix it in /etc/mooring/config.yaml, then sudo systemctl restart mooring`. |
 | Refused | `fail` | The problems, as `config check` prints them. The other checks use the defaults. |
+| Loads, and is refused together with the stored dashboard settings | `fail` | `<path> is refused together with the dashboard settings (version N); the service will not start with them:` and the problems. Fix: change the key in `config.yaml` or in the dashboard settings, then `sudo mooring config check`. The other checks use `config.yaml` alone. |
+| Loads, and only dashboard values `config.yaml` overrides break a rule | `fail` | `<path> is refused together with the dashboard settings (version N): a dashboard value config.yaml overrides breaks a rule. The service starts (it logs an error), but reloads and dashboard saves other than removals are refused:` and the problems. Fix: `remove the dashboard value: sudo mooring settings unset <key>`, one per key, joined with `; `. The other checks use the config the service starts with. When other problems are refused too, the fix of that line adds the same. |
+| Loads, and a key the dashboard settings could hold is missing in both (`edge.acme_email`) | `fail` | `<path> is refused; the service will not start with it:` and the problems. Fix: `set edge.acme_email and edge.acme_ca in /etc/mooring/config.yaml, or all of them in one call: sudo mooring settings set edge.acme_email VALUE edge.acme_ca VALUE (or sudo mooring settings import FILE)`; without a database: `set … in /etc/mooring/config.yaml (there is no database yet, so the first start needs them there)`, followed by `; config.yaml alone is refused for other reasons too (sudo mooring config check says why)` when it has other problems too. The other checks use `config.yaml` alone. |
+| Loads, no database yet, and refused by a rule between two keys (`edge.catch_all` needs `edge.dns01`) | `fail` | `<path> is refused; the service will not start with it:` and the problems. Fix: `config.yaml alone is refused, and there is no database yet, so the first start uses it alone: edit it with sudo mooring config edit, then check again: sudo mooring config check (doctor's other checks used config.yaml alone)`. |
+| Loads, the dashboard settings can't be read, and the file is refused without them | `warn` | `<path> passes on its own; without the dashboard settings, which could not be read (see the settings line), the service would refuse it:` and the problems. Fix: `sudo mooring doctor`. |
 | Loads for root, and the service cannot use it | `fail` | `… the service will not start with it (what is in the file is valid)`, with the `chown` and `chmod` command. |
 | Missing | `warn` | `there is no <path> yet (runtime checks use the defaults)`. Fix: `sudo mooring config init`. |
 | Not readable by this user, or of another group | `warn` | Run `doctor` with `sudo`. |
+
+`doctor` reads `config.yaml` with the newest stored [dashboard settings](./settings.md), read-only,
+and runs its checks on the two together. A fix that changes a key the dashboard settings can hold
+names where to change it and how the change applies:
+
+| The key is set in | Where | Applies |
+|---|---|---|
+| `config.yaml` | `in /etc/mooring/config.yaml` | `, then sudo systemctl reload mooring` for a key a reload applies ([Reload or restart](./host-file.md#reload-or-restart)), else `, then sudo systemctl restart mooring`. |
+| The dashboard settings | `in the dashboard settings, where it is set now (Settings page / sudo mooring settings set)` | For a key a reload applies: `; set with the CLI it applies after a reload (sudo systemctl reload mooring), on the Settings page at once`. Else `, then sudo systemctl restart mooring`. |
+| Neither | `in /etc/mooring/config.yaml or the dashboard settings (Settings page / sudo mooring settings set)` | As for `config.yaml`. |
+
+### The settings line
+
+When `config.yaml` loads, a line named `settings` says what the stored dashboard settings add to
+it.
+
+| State | Text | Fix |
+|---|---|---|
+| `ok` | `N keys set in the dashboard settings (version V)`, and `; config.yaml overrides N keys of them: <keys>` when the file also sets some. | — |
+| `ok` | `no dashboard settings`, `no dashboard settings (there is no database yet)` or `no key is set in the dashboard settings (version V)`. | — |
+| `skip` | `the database has no settings yet (from before v0.37.0)` | — |
+| `warn` | `the dashboard settings could not be read (<reason>): doctor judged config.yaml without them` | `run doctor as root: sudo mooring doctor`; when the reason is not a permission: `run doctor again; if it stays so: sudo mooring settings verify`. |
+| `fail` | `the stored settings fail their integrity check (version V); Mooring runs on config.yaml and the defaults` | `sudo mooring settings verify, then sudo mooring settings restore ID (a version that verifies) or sudo mooring settings reset`. When `config.yaml` alone is refused too: `sudo mooring settings verify, then sudo mooring settings restore ID (a version that verifies), or set the missing keys in config.yaml (<keys>)`. |
+| `fail` | `the configured encryption_key does not open this database's key check, so the stored settings (version V) can't be checked with it; the service will not start with this key` | `put back the encryption_key this database was created with (if you changed it, set encryption_key_previous to the old key); check with: sudo mooring verify-key` |
+| `fail` | `the newest stored settings (version V) are refused: <reason>; the service will not start with them` | `sudo mooring settings verify, then sudo mooring settings restore ID (a version that verifies) or sudo mooring settings reset` |
 
 ### Readiness checks
 
@@ -494,8 +558,9 @@ Next:
 sudo mooring config check [--config PATH] [--quiet] [--errors-only] [--json]
 ```
 
-Runs the checks `mooring serve` runs on `config.yaml` at start, without starting anything. It
-changes nothing and prints no value from the file.
+Runs the checks `mooring serve` runs on `config.yaml` at start, without starting anything: the file
+together with the newest stored [dashboard settings](./settings.md), read from `mooring.db`
+read-only. It changes nothing and prints no value from the file.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -507,14 +572,26 @@ changes nothing and prints no value from the file.
 | Exit status | Meaning |
 |---|---|
 | `0` | The file is valid. |
-| `78` | The file is refused: its content, or its owner, group or mode. Run as root: also a file the service cannot use. |
-| `2` | The file is missing or cannot be read, cannot be judged as this user, or wrong arguments. |
+| `78` | The file is refused: its content, or its owner, group or mode, or the file together with the stored dashboard settings. Run as root: also a file the service cannot use. |
+| `2` | The file is missing or cannot be read, cannot be judged as this user, the stored dashboard settings cannot be read for a reason other than a permission, or wrong arguments. |
 
-For a valid file it prints `OK: <file> is valid`, the warnings, the hostnames a certificate is
-requested for and, when `config.yaml.last-good` exists, the settings changed since it with the
-command that applies each. For a refused file it prints every problem on stderr with its line and
-a caret. Formats, the JSON fields and the judgement as the `mooring` user:
+For a valid file it prints `OK: <file> is valid`, a `Dashboard settings:` line, the warnings, the
+hostnames a certificate is requested for and, when `config.yaml.last-good` exists, the settings
+changed since it with the command that applies each. For a refused file it prints every problem on
+stderr with its line and a caret. `--json` output has a `settings` object, except when the file is refused
+on its own (its content, owner, group or mode) or is not judged (exit status `2`). Formats, the JSON fields and the judgement
+as the `mooring` user:
 [Check the file](./config-editing.md#check-the-file).
+
+| Stored dashboard settings | What `config check` does |
+|---|---|
+| None, or no database yet | Judges the file with the defaults. `Dashboard settings: none` (or `none (there is no database yet)`, `none (the database is from before v0.37.0)`). |
+| A newest version this version of Mooring does not take | Refuses (`78`) and prints `To fix it: sudo mooring settings verify, then sudo mooring settings restore ID (a version that verifies) or sudo mooring settings reset`. |
+| A valid newest version | Judges the file with them. `Dashboard settings: N keys set (version V): <keys>`, and `; config.yaml overrides <keys>` for keys both set. A refusal ends `<file> is refused together with the dashboard settings (version V): mooring will not start or reload with them.` |
+| The newest version fails its integrity check | Judges the file with the defaults, as the service runs, and prints `warning: the stored settings fail their integrity check (version V); the service would run on config.yaml and the defaults (to fix: …)`, with `--errors-only` too. |
+| `encryption_key` does not open the database's key check | Judges the file with the defaults and prints `warning: the configured encryption_key does not open this database's key check, so the stored settings (version V) can't be checked with it; the service will not start with this key (to fix: …)`. Exits `0` when the file is valid. `--json`: `settings.state` is `key_mismatch`. |
+| Can't be read as this user (a permission error) | Judges the file alone and prints `note: the dashboard settings were not checked (<reason>), so this is config.yaml alone; to check it with them: sudo mooring config check`. When the file alone is refused, it adds `note: without the dashboard settings it is refused:` and the problems, and exits `0`. |
+| Can't be read for another reason | Exits `2`: `the dashboard settings can't be read (<reason>): <file> was not checked with them, and mooring will not start or reload until they can be`. `systemctl reload mooring` then fails. |
 
 `systemctl reload mooring` and the package upgrade run this command before they touch the service.
 
@@ -557,6 +634,7 @@ Opens `config.yaml` in an editor and installs the result only when it passes the
 | Editor | The first installed of `$SUDO_EDITOR`, `$VISUAL`, `$EDITOR`, `sensible-editor`, `nano`, `vi`. |
 | Copy | The editor works on a private copy (`0600`) in the same directory, under the lock `/etc/mooring/.config.lock`. |
 | A refused copy | Asks `(e)dit again / (x) discard`. A refused file is never installed. |
+| Dashboard settings | The copy is judged together with the newest stored [dashboard settings](./settings.md), read-only. A copy refused with them prints `The edited file is refused together with the dashboard settings (version V); <path> was not changed.` A copy that leaves a key to them is accepted. |
 | Install | The new file gets the owner, group and mode of the old one. The old one is kept as `config.yaml.last-good`. |
 | After the install | Prints which changed settings need a reload and which a restart. |
 | A missing file | Offers to start from `/usr/share/mooring/config.example.yaml`, then `/etc/mooring/config.example.yaml`. |
@@ -601,6 +679,209 @@ $ mooring config schema bogus
 mooring config: unknown schema "bogus"
 usage: mooring config schema [config|mooring|host]
 ```
+
+---
+
+## `mooring settings`
+
+```text
+sudo mooring settings list [--section S] [--config PATH]
+sudo mooring settings get KEY [--config PATH]
+sudo mooring settings set KEY VALUE [KEY VALUE …] [--config PATH]
+sudo mooring settings unset KEY [--config PATH]
+sudo mooring settings export [--config PATH]
+sudo mooring settings import FILE [--config PATH]
+sudo mooring settings history [--limit N] [--config PATH]
+sudo mooring settings restore ID [--config PATH]
+sudo mooring settings verify [--config PATH]
+sudo mooring settings reset [--config PATH]
+sudo mooring settings adopt [--yes] [--config PATH]
+```
+
+Reads and changes the [dashboard settings](./settings.md): the `config.yaml` keys that the Settings
+page can also set, stored as signed versions in `mooring.db`. A key `config.yaml` sets wins over
+the dashboard value. `settings_lock` does not limit this command.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--config PATH` | `/etc/mooring/config.yaml` | The config file. Its `data_dir` locates `mooring.db`. |
+| `--section S` | every section | `list`: one section only. `general`, `edge`, `alerts`, `upkeep`, `start_gate`, `backups`, `audit_retention` or `security_logs`. |
+| `--limit N` | `20` | `history`: the newest `N` versions, `1`–`200`. |
+| `--yes` | off | `adopt`: store the copied keys. Without it `adopt` prints its plan and stores nothing. |
+
+Flags may come before or after the arguments. A `VALUE` that starts with `-` goes after `--`:
+`sudo mooring settings set alerting.quiet_start_hour -- -1`. `KEY` is a key path from
+[Keys](./settings.md#keys), such as `server.start_gate.deploy_wait`.
+
+| Exit status | Meaning |
+|---|---|
+| `0` | Done, also when nothing changed. |
+| `1` | Nothing was stored: the change was refused or failed. `list`, `get`: the config the settings make with `config.yaml` is refused, or the settings can't be read. `verify`: a check failed. A `KEY` that only `config.yaml` sets: `<key> can only be set in config.yaml`. |
+| `2` | No subcommand, an unknown subcommand or flag, a wrong number of arguments (for `set`: not `KEY VALUE` pairs), a `KEY` that is not a dashboard setting (`"<key>" is not a dashboard setting; see: sudo mooring settings list`), part of one, or a group of them, or a `KEY` given twice to `set` (`settings set: <key> is given twice`). |
+
+### Reading
+
+`list`, `get`, `export`, `history`, `verify` and `adopt` without `--yes` read `mooring.db`
+read-only and never write it. They work before the service has created the database.
+
+| Command | Prints |
+|---|---|
+| `list` | `config.yaml: <path>`, a line saying which stored version applies, then one table per section: `KEY`, `VALUE` (the value in force, defaults included), `FROM` (`config.yaml line N`, `dashboard` or `default`; `(overrides the dashboard value)` when both set it), `APPLIES` (`after a reload`, `at restart`, or `off: after a reload; on: at restart`) and `TIER` (`owner` or `security`). |
+| `get KEY` | The key's value in force, and `from:`, `applies:` and `tier:` lines. `alerting.dead_mans_url` is shown in full. |
+| `export` | The values stored in the newest version, without defaults, as YAML in the shape of `config.yaml`. A key `config.yaml` also sets is commented out under `# overridden by config.yaml`. A `dns01` value is the name of a credential. `alerting.dead_mans_url` is shown in full. Without stored settings: `no dashboard settings are stored` on stderr, exit `0`. |
+| `history` | One row per version, newest first: `ID`, `TIME`, `ACTOR`, `SOURCE` (`dashboard`, `cli`, `restore` or `reset`), `CHECK` (`ok` or `FAILS`), `CHANGED` (the keys that differ from the version before; `-` for none) and `NOTE`. |
+| `verify` | Each kept version with `ok` or `FAILS its integrity check`, then `the newest version (N) is ok`, then whether the config the settings make with `config.yaml` is accepted. When only dashboard values `config.yaml` overrides break a rule: `the config these settings make with config.yaml is refused: mooring starts with it (it logs an error), but will not reload with it`, the problems, and `To fix it: remove the dashboard value: sudo mooring settings unset <key>`. `list` and `get` print the same, with `the config these settings make is refused: mooring starts with it (it logs an error), but will not reload with it`. |
+
+`verify` exits `1` when the newest version fails its check, the configured `encryption_key` does not
+open the database's key check, the config is refused, or the settings can't be read.
+
+| Stored settings | The state line `list` prints, and what `export` does |
+|---|---|
+| No database yet | `dashboard settings: none (no database yet at <path>): config.yaml and the defaults apply`. |
+| A database from before v0.37.0 | `dashboard settings: none yet (the database is from before v0.37.0; the service adds the table at its next start)`. |
+| None | `dashboard settings: none stored`. |
+| A valid newest version | `dashboard settings: version N (<time>, <actor>, <source>)`. |
+| The newest version fails its integrity check | `dashboard settings: version N fails its integrity check and is not applied: showing config.yaml and the defaults`, with what to do. `export` refuses. |
+| `encryption_key` does not open the database's key check | `dashboard settings: version N can't be checked: the configured encryption_key does not open this database's key check; showing config.yaml and the defaults`. `export` refuses: `the configured encryption_key does not open this database's key check: the stored settings can't be checked with it (see: sudo mooring verify-key)`. |
+| Can't be read | `dashboard settings: can't be read (<error>): showing config.yaml and the defaults`. Exit `1`. |
+
+`get` prints the same line when no stored version is applied: no database, a database from before
+v0.37.0, a version that fails its check or can't be checked, or settings that can't be read.
+
+```console
+$ sudo mooring settings get session.idle_timeout
+session.idle_timeout: 30m
+  from: the dashboard settings, version 3
+  applies: after a reload
+  tier: security
+```
+
+### Writing
+
+`set`, `unset`, `import`, `restore`, `reset` and `adopt --yes` store a new version, as a save on
+the Settings page does.
+
+| Command | Stores |
+|---|---|
+| `set KEY VALUE [KEY VALUE …]` | The settings in force with each `KEY` set to its `VALUE`, as one version, checked together. `VALUE` is YAML: `30m`, `true`, `[cloudflare]`, `"[{name: eu, domain: eu.example.com}]"`. `@FILE` reads it from `FILE`, at most 256 KiB. |
+| `unset KEY` | The settings in force without `KEY`. Also for a key `config.yaml` sets. |
+| `import FILE` | The keys of `FILE` (the shape `export` prints, at most 256 KiB) as the whole settings: a key not in `FILE` is removed. Comments are dropped. |
+| `restore ID` | The settings of version `ID`, as a new version. |
+| `reset` | An empty version: `config.yaml` and the defaults only. |
+| `adopt --yes` | The settings in force with every key `config.yaml` sets that the dashboard settings can hold, at `config.yaml`'s value ([Adopt](#adopt)). |
+
+Before it stores anything, a writer:
+
+1. Refuses a key `config.yaml` sets (`set`, `import`):
+   `<key> is set in config.yaml (line N); change it there`.
+2. Needs the database: `there is no database yet (<path>): start the service once (sudo systemctl start mooring), then run this again`.
+   When `config.yaml` lacks keys the first start needs:
+   `there is no database yet (<path>), and the first start needs edge.acme_email and edge.acme_ca: set them in config.yaml (sudo mooring config edit)`
+   (`set it` for one key). When `config.yaml` alone is also refused for another reason, the line
+   ends `; config.yaml alone is refused for other reasons too (sudo mooring config check says why)`.
+   When `config.yaml` alone is refused by a rule between two keys (`edge.catch_all` needs `edge.dns01`):
+   `there is no database yet (<path>), and config.yaml alone is refused, so the first start would be too: edit it with sudo mooring config edit (sudo mooring config check says why)`.
+3. Runs the key checks of [`secret import`](#mooring-secret-import): `encryption_key` opens the
+   database and no key change is unfinished.
+4. Refuses while the newest version fails its integrity check, except `restore` of a version that
+   verifies and `reset`:
+   `` the stored settings fail their integrity check: run `sudo mooring settings verify`, then `sudo mooring settings restore ID` (a valid version) or `sudo mooring settings reset` ``.
+   When `config.yaml` alone is refused too:
+   `the stored settings fail their integrity check, and config.yaml alone is refused: sudo mooring settings verify, then sudo mooring settings restore ID (a version that verifies), or set the missing keys in config.yaml (<keys>)`.
+   `reset` is then refused at step 6.
+5. Refuses a change of `edge.trusted_proxies` while `config.yaml` sets `edge.client_ip_header` and
+   not `edge.trusted_proxies` (`set`, `import`, `restore`). While the newest version fails its
+   integrity check, the change is judged against the newest version that verifies. Not checked
+   when the version compared with can't be read by this version of Mooring (step 6 still runs):
+   `config.yaml sets edge.client_ip_header, so Behind Cloudflare can't be changed here (set edge.trusted_proxies in config.yaml too); nothing was saved`.
+6. Checks `config.yaml` together with the new settings as the service does at start, and each
+   dashboard value against its [limits](./settings.md#limits). A refusal prints the problems and
+   `nothing was saved: mooring would not start or reload with these settings`. When the only
+   problems are those of dashboard values `config.yaml` overrides, it prints
+   `nothing was saved: mooring would start with these settings (it logs an error), but would not reload with them`
+   and, for such values the stored settings hold,
+   `To fix it: remove the dashboard value: sudo mooring settings unset <key>` (several joined with `; `).
+   A change that only removes dashboard values (`unset`) is stored when Mooring would start with the
+   result and the only problems left are those of dashboard values `config.yaml` overrides, so
+   several such values can be removed one after another.
+
+When the settings change between its read and its write, the writer reads them again and tries
+once more. A second change gives
+`the dashboard settings changed while this ran, twice: nothing was saved; run it again`.
+
+| Output line | Meaning |
+|---|---|
+| `saved as dashboard settings version N` | The version was stored. |
+| `version N can't be read by this version of Mooring, so changes are listed against no settings` | `restore` or `reset` when the version the change is compared with (the newest one, or while it fails its integrity check the newest that verifies) was written by another version of Mooring. The command still stores the new version. |
+| `changed: <keys>` | The keys that differ from the version before. |
+| `changed against version N, the newest version that verifies: <keys>`, or `no setting changed against version N, the newest version that verifies` | `restore` or `reset` while the newest version fails its integrity check: the keys that differ from the newest version that verifies. The audit detail, the `settings_changed` alert and the `warning:` lines use the same comparison. With no version that verifies: `changed: <keys>` or `no setting changed`. |
+| `config.yaml also sets <keys>: its value stays in force until it is deleted there` | The new dashboard value is not used. |
+| `applies after a reload: <keys>` | Run `sudo systemctl reload mooring`. |
+| `applies at the next restart: <keys>` | Run `sudo systemctl restart mooring`. A catch-all key shows `(turned off: a reload applies it)`. |
+| `The newest stored settings verify again. A running Mooring applies them at a reload (sudo systemctl reload mooring: the keys a reload applies) or a restart (sudo systemctl restart mooring: all of them); the settings_tampered alert closes then.` | `restore` or `reset` after a failed check. The alert stays open until then. |
+| `warning: <text>` | A warning the new settings bring that the config did not have before. |
+
+A command that changes nothing prints why (`<key> already has this value; nothing changed`, or for
+several pairs `these settings already have these values; nothing changed`) and exits `0`.
+
+Each stored version names `root` as its actor and `cli`, `restore` or `reset` as its source. Each
+write is in the audit log as `settings_save` (`set`, `unset`, `import`), `settings_restore`,
+`settings_reset` or `settings_adopt`, with the actor `cli:<user>` (the `sudo` caller), the address
+`local`, level `security`, and the changed key paths, never a value. The detail is
+`version N: <keys>`, or `version N (<what>): <keys>` where `<what>` is `import`, `reset`,
+`adopted N keys` or `restored from version M`. When the version compared with can't be read by
+this version of Mooring, `restore` and `reset` compare with no settings, and the detail reads
+`version M (<what>; against no settings: version N can't be read): <keys>`. A change of a security
+key queues the `settings_changed` alert ([Alerts](./alerting.md)); compared with no settings, its
+summary ends `(version M, against no settings: version N can't be read): <keys>`. A `restore` or `reset` that replaces a newest
+version that fails its integrity check prints
+`The newest stored settings verify again. A running Mooring applies them at a reload (sudo systemctl reload mooring: the keys a reload applies) or a restart (sudo systemctl restart mooring: all of them); the settings_tampered alert closes then.`
+It does not resolve the `settings_tampered` alert: the reload or the start that applies the version
+does, or a later dashboard save or restore that changes a key a reload applies.
+
+`restore` refuses an unknown version (`there is no settings version N (see: sudo mooring settings history)`)
+and a version that fails its integrity check. `set edge.base_domain` does not ask for the
+confirmation the Settings page asks for.
+
+```console
+$ sudo mooring settings set server.start_gate.deploy_wait 5m
+saved as dashboard settings version 4
+changed: server.start_gate.deploy_wait
+applies after a reload: server.start_gate.deploy_wait
+  run: sudo systemctl reload mooring
+$ sudo mooring settings set auth.username admin
+mooring settings: auth.username can only be set in config.yaml
+$ echo $?
+1
+```
+
+### Adopt
+
+`adopt` moves keys from `config.yaml` into the dashboard settings. It never edits `config.yaml`.
+
+1. `sudo mooring settings adopt` prints the keys it would copy, the lines of `config.yaml` to delete
+   afterwards (`delete these lines from <path> (sudo mooring config edit):`), and
+   `nothing is stored without --yes: sudo mooring settings adopt --yes`.
+2. `sudo mooring settings adopt --yes` stores them and prints the same lines.
+3. Delete those lines with `sudo mooring config edit`, then run `sudo mooring config check`.
+
+A section whose every key is adopted is listed whole (`lines 7-9    edge (nothing else is under it)`).
+When deleting the lines would change a value, it prints a warning. Some keys can't be deleted by
+line number:
+
+| Line | When |
+|---|---|
+| `by hand      <key>: line N also holds keys that stay in config.yaml; delete only this key there` | The key shares its line with keys that are not adopted, as in `edge: {mode: managed, acme_email: ops@example.com}`. |
+| `?            <key> (written through an alias or a merge key: delete it by hand)` | The key is written through a YAML alias or a merge key (`<<`). |
+
+These keys stay in `config.yaml` and are listed under `not adopted (they stay in config.yaml):`:
+
+| Key | Why |
+|---|---|
+| `edge.dns01`, `edge.base_domains` with a `dns01` block that holds an `api_token` | Move the token to `edge.dns01_credentials` and write `dns01: {credential: NAME}` first. |
+| `edge.trusted_proxies` other than `[]` or `[cloudflare]` | The dashboard settings hold only these two. |
+| A value the dashboard settings refuse, such as one outside the [limits added in v0.37.0](./host-file.md#limits-added-in-v0370) | Fix the value in `config.yaml`, then adopt it. |
+| A key written without a value | — |
 
 ---
 
@@ -819,7 +1100,10 @@ previous key it prints `the backup was made with encryption_key_previous; decryp
 
 The backup is decrypted and checked before anything is written; a wrong key or a damaged file
 changes nothing. The files are written by a container of `backups.helper_image` that mounts only
-that volume.
+that volume. The command takes `backups.helper_image` from `config.yaml` with the stored
+[dashboard settings](./settings.md). When those can't be read, fail their integrity check or are
+refused with `config.yaml`, it uses `config.yaml` alone (or the default) and prints
+`note: <why>; using backups.helper_image from config.yaml alone: <image>`.
 
 ```console
 $ sudo mooring restore-volume --backup 4f1c9a0e7b2d --force

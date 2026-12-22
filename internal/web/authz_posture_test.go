@@ -47,8 +47,9 @@ var mutatingVerb = map[string]bool{"POST": true, "PUT": true, "PATCH": true, "DE
 
 // ownerOnly are the routes only the owner role may use (requirePerm("admin")), GETs included:
 // security-log search, status and export, detections, detection rules, security incidents, entities,
-// mutes, log patterns, automated responses and the edge block list. Every route under /security
-// must be listed here.
+// mutes, log patterns, automated responses, the edge block list and the dashboard settings (their
+// page, history, export, saves, restores and Restart Mooring). Every route under /security must be
+// listed here.
 var ownerOnly = map[string]bool{
 	"GET /security":                                true,
 	"GET /security/status":                         true,
@@ -83,6 +84,12 @@ var ownerOnly = map[string]bool{
 	"GET /security/blocks":                         true,
 	"POST /security/blocks/add":                    true,
 	"POST /security/blocks/remove":                 true,
+	"GET /settings":                                true,
+	"GET /settings/history":                        true,
+	"GET /settings/export.yaml":                    true,
+	"POST /settings/restore":                       true,
+	"POST /settings/restart":                       true,
+	"POST /settings/{section}":                     true,
 }
 
 type routeReg struct {

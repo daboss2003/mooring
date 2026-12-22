@@ -17,6 +17,7 @@ import (
 	"github.com/daboss2003/mooring/internal/envstore"
 	"github.com/daboss2003/mooring/internal/rekey"
 	"github.com/daboss2003/mooring/internal/secret"
+	"github.com/daboss2003/mooring/internal/settingsstore"
 	"github.com/daboss2003/mooring/internal/store"
 )
 
@@ -25,13 +26,16 @@ var realRekeySteps = serveRekeySteps
 
 // fakePass is a key-change pass whose steps record their order and answer from the test.
 type fakePass struct {
-	order                        []string
-	valuesErr, defsErr, caddyErr error
-	finishErr                    error
-	values                       rekey.Result
-	versions                     definition.ResignCounts
-	finish                       func() error // the real finish, when set
-	atValues                     func()       // runs when the values step starts
+	order                                     []string
+	valuesErr, defsErr, settingsErr, caddyErr error
+	finishErr                                 error
+	values                                    rekey.Result
+	versions                                  definition.ResignCounts
+	settings                                  settingsstore.ResignCounts
+	finish                                    func() error // the real finish, when set
+	atValues                                  func()       // runs when the values step starts
+	// settingsStep, when set, is the settings step (the real one, kept by withPassSettingsFailing).
+	settingsStep func(context.Context) (settingsstore.ResignCounts, error)
 }
 
 func (f *fakePass) steps() rekeySteps {
@@ -46,6 +50,13 @@ func (f *fakePass) steps() rekeySteps {
 		definitions: func(context.Context) (definition.ResignCounts, error) {
 			f.order = append(f.order, "definitions")
 			return f.versions, f.defsErr
+		},
+		settings: func(ctx context.Context) (settingsstore.ResignCounts, error) {
+			f.order = append(f.order, "settings")
+			if f.settingsStep != nil {
+				return f.settingsStep(ctx)
+			}
+			return f.settings, f.settingsErr
 		},
 		caddyRecord: func(context.Context) error {
 			f.order = append(f.order, "caddy")
@@ -77,13 +88,14 @@ func logLines(log, level string) []string {
 }
 
 const (
-	rekeyDoneMsg    = `msg="key change: the move to encryption_key is complete"`
-	rekeyNotNeeded  = `msg="key change: encryption_key_previous is no longer needed by the database; remove it from config.yaml, and keep a copy offline while backups or security-log archives made with it are kept"`
-	rekeyFailedMsg  = `msg="key change: moving the data to encryption_key did not finish; encryption_key_previous is still needed, and the next start tries again"`
-	rekeyUnreadable = `msg="key change: stored values that open with neither encryption_key nor encryption_key_previous are left as they are"`
-	rekeyInvalid    = `msg="key change: stored mooring.yaml versions that verify under neither encryption_key nor encryption_key_previous are left as they are, and stay refused"`
-	unfinishedMsg   = "a change of encryption_key has not finished; not starting"
-	wrongPairMsg    = "encryption_key and encryption_key_previous are not the two keys of the unfinished key change; not starting"
+	rekeyDoneMsg     = `msg="key change: the move to encryption_key is complete"`
+	rekeyNotNeeded   = `msg="key change: encryption_key_previous is no longer needed by the database; remove it from config.yaml, and keep a copy offline while backups or security-log archives made with it are kept"`
+	rekeyFailedMsg   = `msg="key change: moving the data to encryption_key did not finish; encryption_key_previous is still needed, and the next start tries again"`
+	rekeyUnreadable  = `msg="key change: stored values that open with neither encryption_key nor encryption_key_previous are left as they are"`
+	rekeyInvalid     = `msg="key change: stored mooring.yaml versions that verify under neither encryption_key nor encryption_key_previous are left as they are, and stay refused"`
+	rekeySettingsBad = `msg="key change: stored dashboard settings versions that verify under neither encryption_key nor encryption_key_previous are left as they are, and stay refused"`
+	unfinishedMsg    = "a change of encryption_key has not finished; not starting"
+	wrongPairMsg     = "encryption_key and encryption_key_previous are not the two keys of the unfinished key change; not starting"
 )
 
 // The pass runs the values, the stored versions and the Caddy record, then finishes (key check and
@@ -92,16 +104,17 @@ func TestRunRekeyOrderAndLog(t *testing.T) {
 	f := &fakePass{
 		values:   rekey.Result{{Column: rekey.Column{Table: "env_blobs", Key: "id", Value: "blob_enc"}, Rekeyed: 3, Current: 1}, {Rekeyed: 2}},
 		versions: definition.ResignCounts{Resigned: 4, Current: 1},
+		settings: settingsstore.ResignCounts{Resigned: 2, Current: 1},
 	}
 	log, buf := textLog()
 	if !runRekey(context.Background(), f.steps(), log) {
 		t.Fatal("the pass did not complete")
 	}
-	if got := strings.Join(f.order, ","); got != "values,definitions,caddy,finish" {
+	if got := strings.Join(f.order, ","); got != "values,definitions,settings,caddy,finish" {
 		t.Errorf("order %s; want the finish last", got)
 	}
 	info := logLines(buf.String(), "INFO")
-	if len(info) != 2 || !strings.Contains(info[0], rekeyDoneMsg+" values_rekeyed=5 values_unreadable=0 versions_resigned=4 versions_invalid=0") ||
+	if len(info) != 2 || !strings.Contains(info[0], rekeyDoneMsg+" values_rekeyed=5 values_unreadable=0 versions_resigned=4 versions_invalid=0 settings_resigned=2 settings_invalid=0") ||
 		!strings.Contains(info[1], rekeyNotNeeded) {
 		t.Errorf("want the counts line and the no-longer-needed line:\n%s", buf.String())
 	}
@@ -121,6 +134,7 @@ func TestRunRekeyFailedStepDoesNotFinish(t *testing.T) {
 	}{
 		{"values", func(f *fakePass) { f.valuesErr = boom }, "encrypted values: disk I/O error"},
 		{"definitions", func(f *fakePass) { f.defsErr = boom }, "stored mooring.yaml versions: disk I/O error"},
+		{"settings", func(f *fakePass) { f.settingsErr = boom }, "stored dashboard settings: disk I/O error"},
 		{"caddy", func(f *fakePass) { f.caddyErr = boom }, "Caddy build record: disk I/O error"},
 	}
 	for _, tc := range cases {
@@ -131,7 +145,7 @@ func TestRunRekeyFailedStepDoesNotFinish(t *testing.T) {
 			if runRekey(context.Background(), f.steps(), log) {
 				t.Error("a failed step must not complete the pass")
 			}
-			if got := strings.Join(f.order, ","); got != "values,definitions,caddy" {
+			if got := strings.Join(f.order, ","); got != "values,definitions,settings,caddy" {
 				t.Errorf("steps run: %s; want every step and no finish", got)
 			}
 			errs := logLines(buf.String(), "ERROR")
@@ -167,19 +181,21 @@ func TestRunRekeyCountsWhatNeitherKeyOpens(t *testing.T) {
 			{Column: rekey.Column{Table: "app_git", Key: "project", Value: "webhook_secret_enc"}, Unreadable: 2},
 		},
 		versions: definition.ResignCounts{Resigned: 1, Invalid: 3},
+		settings: settingsstore.ResignCounts{Resigned: 1, Invalid: 2},
 	}
 	log, buf := textLog()
 	if !runRekey(context.Background(), f.steps(), log) {
 		t.Fatal("the pass did not complete")
 	}
 	warns := logLines(buf.String(), "WARN")
-	if len(warns) != 2 || !strings.HasSuffix(warns[0], rekeyUnreadable+" env_blobs=2 app_git=3") || !strings.Contains(warns[1], rekeyInvalid+" count=3") {
-		t.Errorf("want the per-table WARN line and the versions line:\n%s", buf.String())
+	if len(warns) != 3 || !strings.HasSuffix(warns[0], rekeyUnreadable+" env_blobs=2 app_git=3") || !strings.Contains(warns[1], rekeyInvalid+" count=3") ||
+		!strings.HasSuffix(warns[2], rekeySettingsBad+" count=2") {
+		t.Errorf("want the per-table WARN line, the versions line and the settings line:\n%s", buf.String())
 	}
 	if strings.Contains(buf.String(), "before the change") || strings.Contains(buf.String(), "cred_enc") {
 		t.Errorf("the line says only the tables and counts:\n%s", buf.String())
 	}
-	if !strings.Contains(buf.String(), "values_unreadable=5") || !strings.Contains(buf.String(), "versions_invalid=3") {
+	if !strings.Contains(buf.String(), "values_unreadable=5") || !strings.Contains(buf.String(), "versions_invalid=3") || !strings.Contains(buf.String(), "settings_invalid=2") {
 		t.Errorf("the counts line carries the totals:\n%s", buf.String())
 	}
 }
@@ -303,7 +319,7 @@ func TestServeKeyStartRedoesAFailedPass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(ok.order, ","); got != "values,definitions,caddy,finish" {
+	if got := strings.Join(ok.order, ","); got != "values,definitions,settings,caddy,finish" {
 		t.Errorf("second start ran %s", got)
 	}
 	if !keyCheckUnder(t, dataDir, rotNewKey) {

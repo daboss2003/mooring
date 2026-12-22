@@ -159,7 +159,8 @@ func TestPositionsAroundDocumentMarkers(t *testing.T) {
 	if p.Pos != (yamldiag.Pos{Line: 2, Col: 1}) || p.Path != "encryption_key" || p.Msg != "encryption_key: empty" || p.Hint != hint || p.Excerpt != "…" {
 		t.Errorf("settings in the second document: %+v", p)
 	}
-	if want := "config.yaml:2:1: encryption_key: empty (hint: " + hint + "); 5 more problems"; line != want {
+	// (Not the ACME keys: since v0.37.0 a missing Movable key is the effective config's to refuse.)
+	if want := "config.yaml:2:1: encryption_key: empty (hint: " + hint + "); 3 more problems"; line != want {
 		t.Errorf("Error():\n got %s\nwant %s", line, want)
 	}
 	if !strings.HasPrefix(term, "config.yaml:2:1: encryption_key: empty\n  1 | …\n  2 | …\n    | ^\n   hint: "+hint+"\n") {
@@ -299,7 +300,7 @@ func TestValidationThroughAliasAndMergeIsPlacedThere(t *testing.T) {
 	}
 
 	// An alias that IS the value (the path ends at it) was already placed there.
-	p, line, _, d := refusalAt(t, base+"session:\n  idle_timeout: &ZQXa 10s\nretention:\n  interval: *ZQXa\n")
+	p, line, _, d := refusalAt(t, base+"monitor:\n  poll_interval: &ZQXa 10s\nretention:\n  interval: *ZQXa\n")
 	if len(d.Problems) != 1 || p.Pos != (yamldiag.Pos{Line: 16, Col: 13}) || p.Excerpt != "  interval: …" || line != "config.yaml:16:13: retention.interval: must be >= 1m" {
 		t.Errorf("an aliased scalar: %+v", d.Problems)
 	}

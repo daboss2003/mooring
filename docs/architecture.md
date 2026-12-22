@@ -60,6 +60,7 @@ The same binary is the CLI (`mooring doctor`, `setup`, `config`, `validate`, `to
 | `/etc/mooring/config.yaml` | Master key, operators, allowlist, bind address, edge mode and base domains, backups, alerting engine, security logs, server tuning. | Root, with an editor or `mooring config edit`. Applied on restart; some keys on reload. See [config.yaml reference](./host-file.md). |
 | `mooring.yaml` in the app's repository | The app: services, builds, routes, scaling, self-healing, scheduled tasks, ops interface. | A commit, then a deploy. See [Definition file reference](./definition-file.md). |
 | Dashboard | Secret values, env, git connection and `auto_deploy`, alert channels and rules, and edits to an app's stored definition. | Operators, by role. Stored in `mooring.db`. |
+| Dashboard settings | Values of the `config.yaml` keys listed in [Dashboard settings](./settings.md#keys). A key set in `config.yaml` wins. | The owner on the Settings page, or root with `mooring settings`. Stored in `mooring.db` as signed versions. |
 
 The last deployed `mooring.yaml` of each app is stored in `mooring.db` (`definition_versions`). A deploy replaces it with the file from the repository.
 
@@ -185,27 +186,27 @@ All loops run inside `mooring serve`. Intervals are defaults.
 | Queued deploys | 5s | Runs webhook and API deploys that waited for the git lock. | yes |
 | Scheduled tasks | 1m | Runs due `scheduled_tasks` with `docker compose run --rm`. | yes |
 | App ops alerts | 30s | Evaluates `ops_interface.alerts`. | yes |
-| Alert engine | `alerting.eval_interval`, 30s | Evaluates rules, sends notifications, sends the heartbeat (`alerting.dead_mans_interval`, 5m). | `alerting.enabled` |
+| Alert engine | `alerting.eval_interval`, 30s | Evaluates rules, sends notifications, sends the heartbeat (`alerting.dead_mans_interval`, 5m). | `alerting.enabled`, or a start on dashboard settings that fail their integrity check while `config.yaml` does not set `alerting.enabled` |
 | Certificate watcher | 1h | Copies renewed certificates into run dirs and recreates the services that mount them. | with a managed edge |
 | Catch-all watch | periodic | Alerts while a catch-all route has no wildcard certificate. | with a managed edge |
 | Stale process watch | 1m | Restarts Caddy or `nginx` when a package upgrade replaced the files they run. | yes |
 | Docker daemon check | 5m | Compares the daemon seen by the socket proxy and by the `docker` CLI. A mismatch blocks deploys. | yes |
-| Volume backups | `backups.schedule`, 24h | Snapshots app volumes, encrypts them, uploads to S3 when set. | `backups.enabled` |
+| Volume backups | `backups.schedule`, 24h | Snapshots app volumes, encrypts them, uploads to S3 when set. Keeps every backup after a start on dashboard settings that fail their integrity check. | `backups.enabled` |
 | State backup | daily | Encrypted copy of `mooring.db`, uploaded to S3. | with `backups.s3` |
 | Image and host scan | `server.image_scan_interval`, 24h | Trivy scans of app images, build checkouts and the server. | yes |
 | Image update check | `server.image_update_interval`, 24h | Compares pulled image digests with the registry. | yes |
 | Update check | `server.version_check_interval`, 6h | Looks for new Mooring releases and advisories. | yes |
 | Disk reclaim | 15m | Above `server.disk_gc_threshold` (75%), prunes dangling images and build cache. | yes |
-| Audit retention | `retention.interval`, 6h | Prunes the `events` table. | yes |
+| Audit retention | `retention.interval`, 6h | Prunes the `events` table. Paused after a start on dashboard settings that fail their integrity check. | yes |
 | Service log capture | 15s re-attach | Follows each container's output and keeps it for search. | `server.service_log_enabled` |
-| Security logs | continuous; prune every 5m | Collects, redacts and stores security events, runs detection, archives to S3 when set. | `security_logs.enabled` |
+| Security logs | continuous; prune every 5m | Collects, redacts and stores security events, runs detection, archives to S3 when set. After a start on dashboard settings that fail their integrity check, removes nothing for its age; the disk cap still applies. | `security_logs.enabled` |
 | Block list | on change and expiry | Publishes blocked addresses to the edge. | with a managed edge |
 | File flush | 30s | Writes the Activity and Errors stores to disk. | yes |
 | Preview cleanup | 6h | Removes previews older than 14 days. | yes |
 
 See [Scaling and self-healing](./scaling-and-self-healing.md), [Alerting](./alerting.md), [Backup and recovery](./backup-and-recovery.md) and [Security monitoring overview](./security-overview.md).
 
-Reload (`systemctl reload mooring`) re-reads `config.yaml` and applies the allowlist, operators and retention settings. Loops are not restarted.
+Reload (`systemctl reload mooring`) re-reads `config.yaml` and the newest stored dashboard settings and applies the allowlist, operators, retention settings and the other keys listed under [Reload or restart](./host-file.md#reload-or-restart). Loops are not restarted.
 
 ## Data stores
 
@@ -213,7 +214,7 @@ Everything is under the state dir (`/var/lib/mooring`), owned by `mooring`, mode
 
 | Path | Format | Contents |
 |---|---|---|
-| `mooring.db` | SQLite (WAL) | Apps, git settings, stored definitions, deploys, routes, scaling and self-healing state, sessions, audit events, API tokens, alert channels and rules, backup catalog, metrics history, block list. Secret columns are encrypted. |
+| `mooring.db` | SQLite (WAL) | Apps, git settings, stored definitions, deploys, routes, scaling and self-healing state, sessions, audit events, API tokens, alert channels and rules, backup catalog, metrics history, block list, dashboard settings versions. Secret columns are encrypted. |
 | `security-logs/security.db` | SQLite | Index of security events. |
 | `security-logs/detect.db` | SQLite | Detection state: baselines and incidents. |
 | `security-logs/` segments | gzip NDJSON, one file per hour | Security events. `feeds/` holds GeoIP and threat lists. |
@@ -242,7 +243,7 @@ Code is under `internal/`. `cmd/mooring` holds the CLI and `serve`.
 | Package | Purpose |
 |---|---|
 | `web` | HTTP server: middleware, dashboard pages, API, git connect, fetch and deploy, lifecycle actions, scheduled tasks, previews, app delete. |
-| `config` | Loads and validates `config.yaml`. |
+| `config` | Loads and validates `config.yaml`, and merges it with the dashboard settings. |
 | `yamldiag` | Explains why a YAML file was refused: line, column, hint. |
 | `session` | Server-side sessions. |
 | `crypto` | argon2id, TOTP, random tokens, constant-time comparison. |
@@ -279,6 +280,7 @@ Code is under `internal/`. `cmd/mooring` holds the CLI and `serve`.
 | `alertstore` | Alert channels, rules, state and outbox. |
 | `cronstore` | Last run of each scheduled task. |
 | `backupstore` | State backups and the backup catalog. |
+| `settingsstore` | The dashboard settings: signed, append-only versions. |
 
 ### Docker and git
 

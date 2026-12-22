@@ -226,7 +226,7 @@ func (s *Server) recreateRenewed(ctx context.Context, slug, rd string, def *defi
 	defer cancel()
 	// Suppress the supervisor for this app while we intentionally recreate it.
 	defer s.leaseExpectedDown(rctx, slug)()
-	gs := s.cfg.Server.StartGateSettings()
+	gs := s.startGateSettings()
 	var steps []rolloutStep
 	for _, svc := range rolloutOrder(changed, lifecycleDeps(def)) {
 		st := lifecycleStep(def, svc, gs)

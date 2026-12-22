@@ -59,6 +59,12 @@ RestartSec=2s
 # the retry every 2s then picks it up. Docker, the database and anything transient are retried
 # the same way.
 RestartPreventExitStatus=78
+# 75 is serve's exit status after the dashboard's Restart Mooring button (Settings page): serve
+# checks the config first, stops gracefully and exits 75; systemd counts that as a clean exit and
+# starts the service again. A unit without these two lines restarts on 75 through Restart=on-failure,
+# and logs the exit as a failure.
+SuccessExitStatus=75
+RestartForceExitStatus=75
 
 # --- Memory accounting: MemoryMax kills INSIDE this cgroup, incl. the supervised
 # Caddy + nginx children AND forked docker/compose and journalctl (plan §0, §3). They are

@@ -17,7 +17,8 @@ import (
 // MaxDiskBytes; an unarchived segment goes only past HotRetention + 7 days or, over the disk cap,
 // when nothing archived is left (each such loss is logged and recorded as a KindDropped event).
 // Open segments are never removed. A segment's index rows go with it. Prune first seals what
-// SealDue would, so calling Prune periodically is enough when no archiver runs.
+// SealDue would, so calling Prune periodically is enough when no archiver runs. With KeepAged only
+// the disk cap and the disk-pressure check remove segments.
 //
 // The disk cap counts the segments and the database's live pages (free pages waiting to be
 // returned to the file system don't count). It never removes the newest sealed segment that isn't
@@ -37,7 +38,14 @@ func (s *Store) Prune() error {
 	if s.closed.Load() {
 		return errClosed
 	}
-	for _, g := range slices.Clone(s.segs) {
+	aged := slices.Clone(s.segs)
+	if s.opt.KeepAged {
+		// Intentional: only the removals for age stop; the disk cap and the disk-pressure check below
+		// still remove segments, since logs that fill the disk would stop collection (and mooring.db
+		// shares the data dir's filesystem).
+		aged = nil
+	}
+	for _, g := range aged {
 		if g.open || slices.Index(s.segs, g) < 0 {
 			continue
 		}
@@ -59,7 +67,7 @@ func (s *Store) Prune() error {
 			return errClosed
 		}
 	}
-	if s.latchAt == 0 {
+	if s.latchAt == 0 && !s.opt.KeepAged {
 		// The seq records of hours long gone (not while the clock is in doubt).
 		cut := now.Add(-s.opt.HotRetention - unarchivedGrace - 24*time.Hour)
 		if _, err := s.exec(`DELETE FROM seqs WHERE hour < ? AND NOT EXISTS (SELECT 1 FROM segments WHERE segments.hour = seqs.hour)`,
