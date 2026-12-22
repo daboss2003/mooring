@@ -29,7 +29,7 @@ func goldenFixture() (BaseConfig, []Route, []CertHost) {
 		{AppID: "shop", Hostname: "api.apps.example.com", PathPrefix: "/socket.io/", Upstream: "rt:3001", Pool: []string{"172.18.0.8:3001", "172.18.0.9:3001"}, UpstreamScheme: "http", Enabled: true, LB: "ip_hash"},
 		{AppID: "vault", Hostname: "vault.lan", Upstream: "vault:8200", Pool: []string{"172.19.0.2:8200"}, UpstreamScheme: "https", Enabled: true, CA: "internal"},
 		{AppID: "down", Hostname: "down.example.com", Upstream: "web:80", UpstreamScheme: "http", SecurityHeaders: true, Enabled: true},
-		{AppID: "off", Hostname: "off.example.com", Upstream: "web:80", Pool: []string{"172.20.0.2:80"}, UpstreamScheme: "http", Enabled: false},
+		{AppID: "off", Hostname: "off.example.com", Upstream: "web:80", Pool: []string{"172.18.0.91:80"}, UpstreamScheme: "http", Enabled: false},
 	}
 	certOnly := []CertHost{{Hostname: "mqtt.example.com"}, {Hostname: "mqtt.lan", CA: "internal"}}
 	return base, routes, certOnly

@@ -12,7 +12,7 @@ func TestCustomSignalAggregation(t *testing.T) {
 		{Name: "jobs", Counts: []ops.QueueCount{{Name: "waiting", Value: 300}, {Name: "active", Value: 100}, {Name: "completed", Value: 1_000_000}}},
 		{Name: "email", Counts: []ops.QueueCount{{Name: "waiting", Value: 40}}},
 	}}
-	app := &monitor.App{Project: "credlock", Ops: res}
+	app := &monitor.App{Project: "shop", Ops: res}
 
 	// Select the "jobs" queue, 4 replicas → (300+100+1_000_000)/4 — the operator's EXPLICIT queue
 	// select sums that queue as-is (including completed, which is their choice).

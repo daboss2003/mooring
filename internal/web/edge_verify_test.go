@@ -99,7 +99,7 @@ func TestVerifyEdgeTargetsCatchesForeignContainer(t *testing.T) {
 	s, rec := verifyEnv(t, shopWeb())
 	rec.SetPoolDiscoverer(func(_ context.Context, routes []edge.Route, _ map[string]bool) edge.Discovery {
 		return edge.Discovery{OK: true, Evaluated: map[string]bool{edge.PoolKey(routes[0]): true},
-			Pools: map[string][]string{edge.PoolKey(routes[0]): {"172.20.0.2:8080"}}}
+			Pools: map[string][]string{edge.PoolKey(routes[0]): {"172.18.0.91:8080"}}}
 	})
 	if err := rec.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)

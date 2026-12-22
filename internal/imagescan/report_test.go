@@ -22,7 +22,7 @@ func TestParseReportAggregatesAndSorts(t *testing.T) {
 	    ]}
 	  ]
 	}`)
-	rep, err := parseReport("credlock-api", data)
+	rep, err := parseReport("shop-api", data)
 	if err != nil {
 		t.Fatal(err)
 	}

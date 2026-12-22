@@ -132,7 +132,7 @@ func TestComposeBytesGeneratesBuild(t *testing.T) {
 
 const stackDef = `apiVersion: mooring/v1
 kind: App
-metadata: {slug: credlock}
+metadata: {slug: shop}
 spec:
   compose:
     source: generated
@@ -164,7 +164,7 @@ spec:
         port: 3000
 `
 
-// A multi-service stack (the CredLock shape) parses, and Mooring GENERATES a compose
+// A multi-service stack (an API plus an MQTT broker) parses, and Mooring GENERATES a compose
 // carrying the public port publish, the named volume, the inline literal env, and the
 // per-service secret reference (KEY=${NAME}).
 func TestGeneratedMultiServiceStack(t *testing.T) {

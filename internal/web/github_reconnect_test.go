@@ -18,7 +18,7 @@ func TestParseGitHubRepo(t *testing.T) {
 		wantOwner, wantN string
 		wantOK           bool
 	}{
-		{"git@github.com:daboss2003/credlock-mdm-backend.git", "daboss2003", "credlock-mdm-backend", true},
+		{"git@github.com:example/shop-backend.git", "example", "shop-backend", true},
 		{"https://github.com/octocat/app.git", "octocat", "app", true},
 		{"https://github.com/octocat/app", "octocat", "app", true},
 		{"ssh://git@github.com/octocat/app.git", "octocat", "app", true},
@@ -47,7 +47,7 @@ func TestGitHubReconnectReinstallsOnlyOwnKey(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/octocat/app/keys":
 			// This app's key (id 11) plus an UNRELATED key (id 22) that must be left alone.
-			_, _ = w.Write([]byte(`[{"id":11,"title":"mooring:credlock"},{"id":22,"title":"someones-laptop"}]`))
+			_, _ = w.Write([]byte(`[{"id":11,"title":"mooring:shop"},{"id":22,"title":"someones-laptop"}]`))
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/repos/octocat/app/keys/"):
 			deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/repos/octocat/app/keys/"))
 			w.WriteHeader(http.StatusNoContent)
@@ -65,7 +65,7 @@ func TestGitHubReconnectReinstallsOnlyOwnKey(t *testing.T) {
 	}
 	// Existing app connected via SSH, with a build policy that MUST survive the reconnect.
 	if err := e.srv.gitStore.Save(context.Background(), gitstore.SaveInput{
-		Project: "credlock", RepoURL: "git@github.com:octocat/app.git", Ref: "refs/heads/main",
+		Project: "shop", RepoURL: "git@github.com:octocat/app.git", Ref: "refs/heads/main",
 		BuildPolicy: "on_missing", ComposePath: "docker-compose.yml",
 		NewCred: strptr("OLD-DRIFTED-KEY"), CredKind: "ssh", KnownHosts: "kh",
 	}); err != nil {
@@ -73,7 +73,7 @@ func TestGitHubReconnectReinstallsOnlyOwnKey(t *testing.T) {
 	}
 
 	sess, csrf := e.authed(t)
-	resp := e.req(t, "POST", "/apps/credlock/git/reconnect", "127.0.0.1:1",
+	resp := e.req(t, "POST", "/apps/shop/git/reconnect", "127.0.0.1:1",
 		map[string]string{"Origin": "https://example.com"},
 		[]*http.Cookie{sess, csrf}, url.Values{"csrf_token": {csrf.Value}})
 	if resp.StatusCode != http.StatusSeeOther {
@@ -85,12 +85,12 @@ func TestGitHubReconnectReinstallsOnlyOwnKey(t *testing.T) {
 	if !created {
 		t.Error("a fresh deploy key must be installed")
 	}
-	cfg, ok, _ := e.srv.gitStore.Get("credlock")
+	cfg, ok, _ := e.srv.gitStore.Get("shop")
 	if !ok || cfg.CredKind != "ssh" || cfg.BuildPolicy != "on_missing" || cfg.RepoURL != "git@github.com:octocat/app.git" {
 		t.Errorf("credential updated but settings must be preserved: %+v", cfg)
 	}
 	// The stored private key must have been replaced (no longer the drifted one).
-	newKey, err := e.srv.gitStore.Creds("credlock")
+	newKey, err := e.srv.gitStore.Creds("shop")
 	if err != nil || newKey.SSHKey == "OLD-DRIFTED-KEY" || newKey.SSHKey == "" {
 		t.Fatalf("stored SSH key must be replaced with the freshly-installed key (err=%v)", err)
 	}
@@ -98,20 +98,20 @@ func TestGitHubReconnectReinstallsOnlyOwnKey(t *testing.T) {
 	// A live preview inherits the base's key — rotating the base MUST re-sync it, or the preview
 	// would strand on the revoked key. Enable previews, register one, reconnect again, and confirm
 	// the preview now holds the base's freshly-rotated key.
-	if err := e.srv.gitStore.SetPreviewEnabled(context.Background(), "credlock", true); err != nil {
+	if err := e.srv.gitStore.SetPreviewEnabled(context.Background(), "shop", true); err != nil {
 		t.Skipf("previews API unavailable: %v", err)
 	}
-	if err := e.srv.gitStore.RegisterPreview(context.Background(), "credlock", "credlock-pr-7", "refs/heads/pr-7"); err != nil {
+	if err := e.srv.gitStore.RegisterPreview(context.Background(), "shop", "shop-pr-7", "refs/heads/pr-7"); err != nil {
 		t.Fatalf("register preview: %v", err)
 	}
-	resp2 := e.req(t, "POST", "/apps/credlock/git/reconnect", "127.0.0.1:1",
+	resp2 := e.req(t, "POST", "/apps/shop/git/reconnect", "127.0.0.1:1",
 		map[string]string{"Origin": "https://example.com"},
 		[]*http.Cookie{sess, csrf}, url.Values{"csrf_token": {csrf.Value}})
 	if resp2.StatusCode != http.StatusSeeOther {
 		t.Fatalf("second reconnect = %d, want 303", resp2.StatusCode)
 	}
-	base2, _ := e.srv.gitStore.Creds("credlock")
-	prev, err := e.srv.gitStore.Creds("credlock-pr-7")
+	base2, _ := e.srv.gitStore.Creds("shop")
+	prev, err := e.srv.gitStore.Creds("shop-pr-7")
 	if err != nil {
 		t.Fatalf("preview creds: %v", err)
 	}

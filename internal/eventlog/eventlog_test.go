@@ -21,9 +21,9 @@ func TestDedupCollapsesRepeats(t *testing.T) {
 	s, now := newTestStore(t)
 	for i := 0; i < 100; i++ {
 		*now += 10
-		s.Record("WARN", "scale: refused", "target=credlock/api")
+		s.Record("WARN", "scale: refused", "target=shop/api")
 	}
-	s.Record("WARN", "scale: refused", "target=credlock/resolver") // a DIFFERENT target = its own row
+	s.Record("WARN", "scale: refused", "target=shop/resolver") // a DIFFERENT target = its own row
 	s.Record("ERROR", "backup failed", "app=db")
 
 	list := s.List()
@@ -33,7 +33,7 @@ func TestDedupCollapsesRepeats(t *testing.T) {
 	// The api-refusal row must carry the full count + a moving last-seen.
 	var api *Event
 	for i := range list {
-		if list[i].Msg == "scale: refused" && list[i].Attrs == "target=credlock/api" {
+		if list[i].Msg == "scale: refused" && list[i].Attrs == "target=shop/api" {
 			api = &list[i]
 		}
 	}
@@ -109,9 +109,9 @@ func TestHandlerTeesWarnAndError(t *testing.T) {
 	base := slog.NewTextHandler(os.NewFile(0, os.DevNull), &slog.HandlerOptions{Level: slog.LevelDebug})
 	log := slog.New(NewHandler(base, s))
 
-	log.Info("just info")                                    // NOT captured
-	log.Warn("scale: refused", "target", "credlock/api")     // captured
-	log.With("project", "credlock").Error("git poll failed") // captured, with the .With attr
+	log.Info("just info")                                // NOT captured
+	log.Warn("scale: refused", "target", "shop/api")     // captured
+	log.With("project", "shop").Error("git poll failed") // captured, with the .With attr
 
 	list := s.List()
 	if len(list) != 2 {
@@ -119,7 +119,7 @@ func TestHandlerTeesWarnAndError(t *testing.T) {
 	}
 	var sawWith bool
 	for _, e := range list {
-		if e.Msg == "git poll failed" && e.Attrs == "project=credlock" {
+		if e.Msg == "git poll failed" && e.Attrs == "project=shop" {
 			sawWith = true
 		}
 		if e.Msg == "just info" {

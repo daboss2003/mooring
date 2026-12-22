@@ -56,7 +56,7 @@ func ctr(id, project, service, name, state string) docker.Container {
 }
 
 func TestConflictRegexExtractsID(t *testing.T) {
-	line := `Error response from daemon: Error when allocating new name: Conflict. The container name "/credlock-worker-1" is already in use by container "cb17726f76aa1234567890abcdef1234567890abcdef1234567890abcdef1234".`
+	line := `Error response from daemon: Error when allocating new name: Conflict. The container name "/shop-worker-1" is already in use by container "cb17726f76aa1234567890abcdef1234567890abcdef1234567890abcdef1234".`
 	m := conflictRe.FindStringSubmatch(line)
 	if m == nil {
 		t.Fatal("conflict line did not match")
@@ -76,17 +76,17 @@ func TestSelectConflictReap(t *testing.T) {
 
 	all := []docker.Container{
 		// the conflict-holder: this app's worker, stuck (even 'running' → still reaped as the blocker)
-		ctr(holderID, "credlock", "worker", "credlock-worker-1", "running"),
+		ctr(holderID, "shop", "worker", "shop-worker-1", "running"),
 		// a dead sibling strand of the same app → swept (preventive)
-		ctr("dead000000000000000000000000000000000000000000000000000000000000", "credlock", "web", "credlock-web-1", "dead"),
+		ctr("dead000000000000000000000000000000000000000000000000000000000000", "shop", "web", "shop-web-1", "dead"),
 		// a HEALTHY sibling of the same app → left alone (never SIGKILL a live instance)
-		ctr("live000000000000000000000000000000000000000000000000000000000000", "credlock", "web", "credlock-web-2", "running"),
+		ctr("live000000000000000000000000000000000000000000000000000000000000", "shop", "web", "shop-web-2", "running"),
 		// a recreate ARTIFACT (non-running) of the same app → swept
-		ctr("art0000000000000000000000000000000000000000000000000000000000000", "credlock", "worker", "abc123def456_credlock-worker-1", "exited"),
+		ctr("art0000000000000000000000000000000000000000000000000000000000000", "shop", "worker", "abc123def456_shop-worker-1", "exited"),
 		// ANOTHER app's container that textually collides on name → NEVER touched (label scopes)
-		ctr("foreign00000000000000000000000000000000000000000000000000000000", "credlock-worker", "x", "credlock-worker-1", "dead"),
+		ctr("foreign00000000000000000000000000000000000000000000000000000000", "shop-worker", "x", "shop-worker-1", "dead"),
 	}
-	ids, names, holderFound := selectConflictReap(all, "credlock", declared, holderID)
+	ids, names, holderFound := selectConflictReap(all, "shop", declared, holderID)
 	if !holderFound {
 		t.Fatal("the conflict-holder (this app's worker) should be found")
 	}
@@ -142,8 +142,8 @@ func TestSelectConflictReapCrossAppCollision(t *testing.T) {
 // If the name-holder is foreign/unlabeled, nothing is reaped (fail-closed → surface the error).
 func TestSelectConflictReapForeignHolderFailsClosed(t *testing.T) {
 	// An unlabeled squatter holding the name (e.g. a manual `docker run --name`).
-	squatter := docker.Container{ID: "5555555555555555555555555555555555555555555555555555555555555555", Names: []string{"/credlock-worker-1"}, State: "running"}
-	ids, _, holderFound := selectConflictReap([]docker.Container{squatter}, "credlock", map[string]bool{"worker": true}, "5555555555555555555555555555555555555555555555555555555555555555")
+	squatter := docker.Container{ID: "5555555555555555555555555555555555555555555555555555555555555555", Names: []string{"/shop-worker-1"}, State: "running"}
+	ids, _, holderFound := selectConflictReap([]docker.Container{squatter}, "shop", map[string]bool{"worker": true}, "5555555555555555555555555555555555555555555555555555555555555555")
 	if holderFound || len(ids) != 0 {
 		t.Fatalf("an unlabeled squatter must not be reaped (fail-closed); got ids=%v holder=%v", ids, holderFound)
 	}

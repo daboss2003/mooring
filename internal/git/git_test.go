@@ -229,7 +229,7 @@ func TestClassifyErrCarriesRawStderr(t *testing.T) {
 }
 
 func TestClassifyErrStaleLock(t *testing.T) {
-	lock := []byte("fatal: Unable to create '/var/lib/mooring/git/credlock.git/shallow.lock': File exists.\n\n" +
+	lock := []byte("fatal: Unable to create '/var/lib/mooring/git/shop.git/shallow.lock': File exists.\n\n" +
 		"Another git process seems to be running in this repository, e.g.\nan editor opened by 'git commit'.")
 	e := classifyErr(lock, errors.New("exit status 128"))
 	// The stale-lock error must NOT be mis-classified as "repository or ref not found" (the bug that

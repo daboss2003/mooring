@@ -28,7 +28,7 @@ const containersJSON = `[
  {"Id":"4","State":"running","Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"db"},
   "NetworkSettings":{"Networks":{"shop_default":{"IPAddress":"172.18.0.10"}}}},
  {"Id":"5","State":"running","Labels":{"com.docker.compose.project":"other","com.docker.compose.service":"web"},
-  "NetworkSettings":{"Networks":{"other_default":{"IPAddress":"172.20.0.2"}}}},
+  "NetworkSettings":{"Networks":{"other_default":{"IPAddress":"172.18.0.91"}}}},
  {"Id":"6","State":"running","Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"web"},
   "NetworkSettings":{"Networks":{"shop_default":{"IPAddress":"127.0.0.1"}}}},
  {"Id":"7","State":"running","Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"web"},

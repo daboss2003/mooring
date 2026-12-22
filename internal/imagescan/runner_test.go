@@ -59,20 +59,20 @@ func testDB(t *testing.T) *store.DB {
 func TestRunnerAggregatesStoresAndPages(t *testing.T) {
 	sc := &fakeScanner{
 		img: map[string]Report{"emqx/emqx:5.8.3": {Target: "emqx", High: 1}},
-		fs:  map[string]Report{"/run/app": {Target: "credlock deps", Critical: 2, High: 3}},
+		fs:  map[string]Report{"/run/app": {Target: "shop deps", Critical: 2, High: 3}},
 	}
 	st := NewStore(testDB(t))
 	sink := &fakeSink{}
 	targets := func(context.Context) []Target {
 		return []Target{
-			{Project: "credlock", Kind: KindImage, Ref: "emqx/emqx:5.8.3", Label: "emqx"},
-			{Project: "credlock", Kind: KindFS, Ref: "/run/app", Label: "credlock deps"},
+			{Project: "shop", Kind: KindImage, Ref: "emqx/emqx:5.8.3", Label: "emqx"},
+			{Project: "shop", Kind: KindFS, Ref: "/run/app", Label: "shop deps"},
 		}
 	}
 	r := NewRunner(sc, st, sink, targets, 0, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	r.ScanAll(context.Background())
 
-	got, ok, err := st.Get(context.Background(), "credlock")
+	got, ok, err := st.Get(context.Background(), "shop")
 	if err != nil || !ok {
 		t.Fatalf("get: %v ok=%v", err, ok)
 	}

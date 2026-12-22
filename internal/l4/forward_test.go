@@ -19,7 +19,7 @@ func TestRenderSkipsKernelRoutes(t *testing.T) {
 		{AppID: "dns", Listen: 53, Protocol: "udp", Service: "coredns", Port: 5353, Forward: "kernel", Pool: []string{"172.18.0.5:5353"}},
 		{AppID: "dns", Listen: 853, Protocol: "tcp", Service: "coredns", Port: 8853, Forward: "kernel", Pool: []string{"172.18.0.5:8853"}},
 		{AppID: "mqtt", Listen: 8883, Protocol: "tcp", Service: "broker", Port: 8883, Forward: "proxy", Pool: []string{"172.19.0.2:8883"}},
-		{AppID: "smtp", Listen: 2525, Protocol: "tcp", Service: "mail", Port: 25, Pool: []string{"172.20.0.2:25"}},
+		{AppID: "smtp", Listen: 2525, Protocol: "tcp", Service: "mail", Port: 25, Pool: []string{"172.18.0.91:25"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -29,7 +29,7 @@ func TestRenderSkipsKernelRoutes(t *testing.T) {
 			t.Errorf("a kernel route must render nothing, found %q:\n%s", gone, out)
 		}
 	}
-	for _, want := range []string{"listen 8883;", "server 172.19.0.2:8883;", "listen 2525;", "server 172.20.0.2:25;"} {
+	for _, want := range []string{"listen 8883;", "server 172.19.0.2:8883;", "listen 2525;", "server 172.18.0.91:25;"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("proxy route missing %q:\n%s", want, out)
 		}

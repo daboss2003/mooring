@@ -10,7 +10,7 @@ func TestAggregatorP95AndRate(t *testing.T) {
 	cur := base
 	a := New(10 * time.Second)
 	a.now = func() time.Time { return cur }
-	k := Key{App: "credlock", Service: "api"}
+	k := Key{App: "shop", Service: "api"}
 
 	// 100 requests: 95 at 100ms, 5 at 500ms → p95 should land at the boundary (100ms), and the
 	// 5 slow ones push it up. Record them all "now".
