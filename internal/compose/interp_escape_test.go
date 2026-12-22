@@ -75,12 +75,22 @@ func TestAbuse_DotEnvBoundChargesEveryEscape(t *testing.T) {
 }
 
 // With docker compose installed (`config` needs no daemon and starts nothing): for each escape, alone, with
-// '$' or one per line, the largest .env Mooring accepts costs compose under 0.3 s of CPU per call (logged:
-// see the test's output), where 1 MB of `\0` took 0.47 s and 1 MB of `\$` 1.64 s.
+// '$' or one per line, the largest .env Mooring accepts costs compose under 0.3 s of CPU per call on an
+// Apple M1, or five plain 1 MB .env files on a slower or busier machine (logged: see the test's output),
+// where 1 MB of `\0` took 0.47 s and 1 MB of `\$` 1.64 s.
 func TestAbuse_AcceptedEscapesAreCheapForCompose(t *testing.T) {
 	p := newComposeProbe(t)
-	const limit = 300 * time.Millisecond
 	minimal := "services:\n  web:\n    image: nginx:1.27\n"
+	// Intentional: the limit scales with this machine, as in TestAbuse_AcceptedDollarsAreCheapForCompose. A
+	// plain 1 MB .env costs compose ~0.06 s on an Apple M1; the accepted shapes cost 1.5 to 2.7 plain files
+	// and the reported ones 8 to 27. Under load the same run took 0.32 s against a fixed 0.3 s limit.
+	plain := []byte("A=" + strings.Repeat("a", 1_000_000) + "\n")
+	base := p.composeCPU(minimal, plain)
+	for i := 0; i < 2; i++ {
+		base = min(base, p.composeCPU(minimal, plain))
+	}
+	limit := max(300*time.Millisecond, 5*base)
+	t.Logf("plain 1 MB .env: %s CPU; limit %s", base.Round(time.Millisecond), limit.Round(time.Millisecond))
 	repeat := func(prefix, piece, suffix string) func(n int) []byte {
 		return func(n int) []byte { return []byte(prefix + strings.Repeat(piece, n) + suffix) }
 	}
