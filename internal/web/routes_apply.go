@@ -501,9 +501,18 @@ func (s *Server) checkL4Collisions(ctx context.Context, project string, def *def
 	if s.defStore == nil || len(def.Spec.Edge.L4Routes) == 0 {
 		return nil
 	}
-	defs, err := s.defStore.CurrentAll(ctx)
+	defs, bad, err := s.defStore.CurrentEach(ctx)
 	if err != nil {
 		return fmt.Errorf("check l4_routes against other apps' published ports: %w", err)
+	}
+	for app, berr := range bad {
+		if app == project {
+			continue
+		}
+		// Intentional: one app's stored definition that fails its check (a key change, an edited row)
+		// does not block every L4 deploy. Its published ports are unknown, so a clash with them shows
+		// only when the listener is bound.
+		s.log.Warn("l4 route check: an app's stored definition can't be read; its published ports are not checked", "app", app, "err", berr)
 	}
 	type publisher struct{ app, service string }
 	published := map[string]publisher{} // "port/protocol" → the other app's service that publishes it
