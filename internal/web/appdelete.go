@@ -10,6 +10,7 @@ import (
 
 	"github.com/daboss2003/mooring/internal/audit"
 	"github.com/daboss2003/mooring/internal/crypto"
+	"github.com/daboss2003/mooring/internal/deploylog"
 )
 
 // dockerDownAcquireTimeout bounds how long a delete waits for the shared git/deploy
@@ -211,6 +212,14 @@ func (s *Server) teardownApp(ctx context.Context, slug string) (error, []error) 
 		add("git object store", os.RemoveAll(objDir))
 	}
 	add("compose file", s.removeComposeDir(slug))
+	// Intentional: a name the store refuses (a discovered compose project such as my_project) has no deploy
+	// logs: only an app's deploys write them.
+	if s.deployLogs != nil && deploylog.ValidApp(slug) {
+		// The store's errors already begin "deploy logs: ".
+		if err := s.deployLogs.RemoveApp(slug); err != nil {
+			errs = append(errs, err)
+		}
+	}
 
 	// Clear the app's public edge + L4 routes and push the change live.
 	if s.edgeRoutes != nil {

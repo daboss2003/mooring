@@ -23,7 +23,9 @@ import (
 	"github.com/daboss2003/mooring/internal/compose"
 	"github.com/daboss2003/mooring/internal/crypto"
 	"github.com/daboss2003/mooring/internal/definition"
+	"github.com/daboss2003/mooring/internal/deploylog"
 	"github.com/daboss2003/mooring/internal/dockerexec"
+	"github.com/daboss2003/mooring/internal/envstore"
 	"github.com/daboss2003/mooring/internal/git"
 	"github.com/daboss2003/mooring/internal/gitstore"
 )
@@ -250,14 +252,18 @@ type gitView struct {
 	Versions            []definition.VersionMeta // deploy/edit history; rows with a Commit are rollback targets
 	PreviewEnabled      bool                     // per-PR preview environments opt-in
 	CanReinstallKey     bool                     // OAuth-connected github repo → offer "reinstall deploy key" (repairs a drifted key)
-	Tab                 string                   // active git sub-page: overview | history | connection | automation (for the sub-nav)
+	Tab                 string                   // active git sub-page: overview | history | deploylogs | connection | automation (for the sub-nav)
 	CSRFToken           string                   // carried on the view so shared partials (git_repo_form) can reach it (inside a partial, $ is the arg, not root)
+	CanDeploy           bool                     // tmplData.CanDeploy, set by render, for the shared sub-nav (git_subnav) for the same reason
 	// Deploy-history pagination (History sub-page only). Versions holds ONE page; the URLs are "" when
 	// there is no newer/older page. FirstPage marks page 1 so the newest row shows "(current)".
 	VersionsPrevURL string
 	VersionsNextURL string
 	FirstPage       bool
 	ReleaseID       int64 // the deployed release's version: never offered for deletion
+	// Deploy logs sub-page (deploylogs.go): the list, or one log's page.
+	DeployLogs []deployLogRow
+	DeployLog  *deployLogView
 }
 
 func shortSha(s string) string {
@@ -689,10 +695,28 @@ func (s *Server) handleGitDeploy(w http.ResponseWriter, r *http.Request) {
 		opening += " (all at once)"
 	}
 	s.streamDeploy(w, opening, func(bg context.Context, emit func(string)) {
+		defer s.resetDeployMasks(cfg.Project) // first, so it runs last: after the audit entry, and after a panic
 		problems, err := s.deployRepoApp(bg, cfg, sha, "manual", actor, false, atOnce, emit)
-		outcome, detail := deployVerdict(emit, atOnce, problems, err)
-		_ = s.audit.Log(bg, audit.Event{Actor: actor, IP: peer, Action: "git_deploy", Target: project + "@" + shortSha(sha), Outcome: outcome, Level: audit.Security, Detail: detail})
+		mask := s.deployTextMasker(project)
+		outcome, detail := deployVerdict(emit, atOnce, problems, err, mask)
+		if err != nil {
+			detail = mask(detail) // whole: audit.Log cuts it after
+		}
+		s.auditDeployEnd(bg, audit.Event{Actor: actor, IP: peer, Action: "git_deploy", Target: project + "@" + shortSha(sha), Outcome: outcome, Level: audit.Security, Detail: detail})
 	})
+}
+
+// deployAuditWait is the longest the audit entry written at the end of a git deploy waits for the database.
+var deployAuditWait = 5 * time.Second
+
+// auditDeployEnd writes e, the audit entry of a git deploy that has ended, waiting at most deployAuditWait.
+// Intentional: bounded, and detached from ctx (the deploy's deadline may have passed). The caller holds the
+// gitDeploy gate, and a deploy panic may have left the single database connection busy: past the wait the entry is
+// not written. A failed or timed-out write is not logged here: audit.Log logs it ("audit write failed").
+func (s *Server) auditDeployEnd(ctx context.Context, e audit.Event) {
+	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deployAuditWait)
+	defer cancel()
+	_ = s.audit.Log(actx, e)
 }
 
 // errDeployPanic is what a deploy that panicked returns: the panic itself is in the Mooring log.
@@ -712,10 +736,11 @@ func (s *Server) recoverDeploy(where, project string, emit func(string)) {
 	}
 }
 
-// logDeployPanic logs a recovered deploy panic.
+// logDeployPanic logs a recovered deploy panic: where, project, then attrs (more slog key/value
+// pairs, such as the API token or the pull request).
 // Intentional: the panic's type (or the runtime's own message) and the stack, never the panic
 // value: a value built from deploy input can hold an env value.
-func (s *Server) logDeployPanic(where, project string, rec any) {
+func (s *Server) logDeployPanic(where, project string, rec any, attrs ...any) {
 	if s.log == nil {
 		return
 	}
@@ -723,7 +748,8 @@ func (s *Server) logDeployPanic(where, project string, rec any) {
 	if re, ok := rec.(runtime.Error); ok {
 		class = re.Error()
 	}
-	s.log.Error("deploy panic recovered", "where", where, "project", project, "panic", class, "stack", string(debug.Stack()))
+	args := append([]any{"where", where, "project", project}, attrs...)
+	s.log.Error("deploy panic recovered", append(args, "panic", class, "stack", string(debug.Stack()))...)
 }
 
 // streamKeepalive is how long a deploy stream may stay silent before streamDeploy writes a progress line,
@@ -840,9 +866,14 @@ func (s *Server) handleVersionRollback(w http.ResponseWriter, r *http.Request) {
 		opening += " (all at once)"
 	}
 	s.streamDeploy(w, opening, func(bg context.Context, emit func(string)) {
+		defer s.resetDeployMasks(cfg.Project) // first, so it runs last: after the audit entry, and after a panic
 		problems, err := s.deployRepoApp(bg, cfg, commit, "rollback", actor, true, atOnce, emit)
-		outcome, detail := deployVerdict(emit, atOnce, problems, err)
-		_ = s.audit.Log(bg, audit.Event{Actor: actor, IP: peer, Action: "version_rollback", Target: project + "@" + shortSha(commit), Outcome: outcome, Level: audit.Security, Detail: detail})
+		mask := s.deployTextMasker(project)
+		outcome, detail := deployVerdict(emit, atOnce, problems, err, mask)
+		if err != nil {
+			detail = mask(detail) // whole: audit.Log cuts it after
+		}
+		s.auditDeployEnd(bg, audit.Event{Actor: actor, IP: peer, Action: "version_rollback", Target: project + "@" + shortSha(commit), Outcome: outcome, Level: audit.Security, Detail: detail})
 	})
 }
 
@@ -902,6 +933,19 @@ func (s *Server) handleVersionDelete(w http.ResponseWriter, r *http.Request) {
 // It returns the services a paced rollout couldn't bring up cleanly; the deploy went ahead
 // regardless ("deployed with problems"). A non-nil error means the deploy failed.
 func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, source, actor string, rollback, atOnce bool, onLine func(string)) (retProblems []rolloutProblem, retErr error) {
+	// The deploy's log (deploylogs.go), begun before anything else. onLine itself becomes the tee, so every line
+	// the body and the deferred steps below write is in the log too. Its end is the first deferred call, so it
+	// runs last and records the final outcome, a recovered panic included (retErr is then errDeployPanic).
+	var dlog *deploylog.Log
+	dlog, onLine = s.beginDeployLog(deploylog.Meta{App: cfg.Project, Source: source, Actor: actor, Commit: sha, Rollback: rollback, AtOnce: atOnce}, onLine)
+	defer func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.logDeployPanic("deploy log", cfg.Project, rec)
+			}
+		}()
+		s.finishDeployLog(dlog, cfg.Project, retProblems, retErr)
+	}()
 	bg := context.Background() // FSM/DB writes persist even if the client disconnects
 	defer s.beginForeground()()
 	// Whatever the outcome, the record of what keeps the app from running or deploying follows the deploy (a
@@ -1087,7 +1131,10 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		s.gitStore.SetState(bg, slug, "update_blocked")
 		return nil, fmt.Errorf("secrets: %w", err)
 	}
-	env := s.repoComposeEnv(ctx, repo, sha, cfg)
+	env, envEntries := s.repoComposeEnvEntries(ctx, repo, sha, cfg)
+	// The masks of this deploy's lines (its log, Mooring's log) take in the env just read, before any line can show
+	// it: a secret minted above, or one changed since they were made.
+	s.publishDeployMasks(cfg.Project, envEntries)
 	// An env renderEnvFile would refuse fails here, before the stop step, the checkout and the cert waits:
 	// .env values too large once filled in, as Mooring reads the file or as docker compose does, or too costly
 	// for compose to fill in, alone or in this compose file. renderEnvFile checks again on the run dir's files.
@@ -1205,6 +1252,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	}
 	// Render managed config files + secret files into the run dir (the read-only bind
 	// mounts are already in the generated compose).
+	// It hands the masks the store's values it fills the files in from (publishDeployMasks).
 	if err := s.materializeManaged(ctx, repo, sha, rd, slug, def); err != nil {
 		s.gitStore.SetState(bg, slug, "update_blocked")
 		return nil, err
@@ -1443,11 +1491,13 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 				s.putBackCompose(ctx, prevCompose, "", onLine)
 			}
 			s.streamOOMHint(ctx, slug, declared, onLine)
+			// The error leaves the deploy (audit detail, warnings, the stream): its problems are masked whole, then cut.
+			mask := s.deployTextMasker(slug)
 			if out.allFailed() {
-				return nil, failed(fmt.Errorf("docker compose up failed: %s", deployProblemsText(out.problems)))
+				return nil, failed(fmt.Errorf("docker compose up failed: %s", deployProblemsText(out.problems, mask)))
 			}
 			if len(out.problems) > 0 {
-				return nil, failed(fmt.Errorf("the deploy stopped before any service was started (%s): %w", deployProblemsText(out.problems), rerr))
+				return nil, failed(fmt.Errorf("the deploy stopped before any service was started (%s): %w", deployProblemsText(out.problems, mask), rerr))
 			}
 			return nil, failed(fmt.Errorf("the deploy stopped before any service was started: %w", rerr))
 		}
@@ -1665,11 +1715,19 @@ func mooringOwnedPath(rel string) bool {
 // --env-file from the repo's pinned .env (cat-file, not on-disk) overlaid by the
 // env store, so validate == deploy. Stored values stay literal (see mergeEnv).
 func (s *Server) repoComposeEnv(ctx context.Context, repo *git.Repo, sha string, cfg gitstore.Config) compose.Env {
+	env, _ := s.repoComposeEnvEntries(ctx, repo, sha, cfg)
+	return env
+}
+
+// repoComposeEnvEntries is repoComposeEnv and the stored entries it was built from (storeEnvEntries: one read of
+// the store).
+func (s *Server) repoComposeEnvEntries(ctx context.Context, repo *git.Repo, sha string, cfg gitstore.Config) (compose.Env, []envstore.Entry) {
 	file := compose.Env{}
 	if b, err := repo.CatFile(ctx, sha, ".env"); err == nil {
 		file = compose.ParseEnvFile(b)
 	}
-	return mergeEnv(file, s.storeEnv(cfg.Project))
+	store, entries := s.storeEnvEntries(cfg.Project)
+	return mergeEnv(file, store), entries
 }
 
 func (s *Server) recordRepoDeployStart(ctx context.Context, project, source, actor, action string) int64 {
@@ -1805,15 +1863,23 @@ func (s *Server) fetchAndMaybeDeploy(ctx context.Context, project, actor string)
 	if ok, _ := s.runner.WriteAllowed(); !ok {
 		return
 	}
+	s.autoDeploy(ctx, fresh, staged, actor)
+}
+
+// autoDeploy deploys staged, the fetched head of cfg's branch, for fetchAndMaybeDeploy: progress goes to
+// Mooring's log. The caller holds s.gitDeploy.
+func (s *Server) autoDeploy(ctx context.Context, cfg gitstore.Config, staged, actor string) {
+	project := cfg.Project
+	defer s.resetDeployMasks(project) // first, so it runs last: after the warning, and after a panic
 	// An automatic deploy is always paced (never "all at once").
-	problems, err := s.deployRepoApp(ctx, fresh, staged, actor, actor, false, false, func(line string) {
-		s.log.Info("git auto-deploy", "project", project, "via", actor, "line", line)
-	})
+	problems, err := s.deployRepoApp(ctx, cfg, staged, actor, actor, false, false,
+		s.deployJournal("git auto-deploy", []string{project}, "project", project, "via", actor))
+	mask := s.deployTextMasker(project)
 	switch {
 	case err != nil:
 		s.log.Warn("git auto-deploy failed", "project", project, "via", actor)
 	case len(problems) > 0:
-		s.log.Warn("git auto-deploy finished with problems", "project", project, "via", actor, "problems", deployProblemsText(problems))
+		s.log.Warn("git auto-deploy finished with problems", "project", project, "via", actor, "problems", deployProblemsText(problems, mask))
 	}
 }
 

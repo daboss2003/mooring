@@ -499,6 +499,12 @@ bytes, and fields past the 64th, are left out.
 - `http.request` fields: `method`, `host`, `path`, `query`, `proto`, `sni`, `status`, `dur_ms`,
   `size`, `bytes_read`, `ua` (the User-Agent), `user_id`. `lvl` is `warn` for a status of 400 and
   above, `error` for 500 and above.
+- A `path` whose first segment is `webhook`, in any letter case and with extra slashes ignored, is
+  stored as `/webhook/…`, or `/webhook/pr/…` when its next segment is `pr`, on every host, with no
+  `query`: the rest of such a path can be a webhook URL token. The event's message holds the same
+  path. Events stored by versions before 0.39.0 hold such paths in full; **Rotate webhook**
+  ([Turn on auto-deploy and the webhook](./gitops.md#turn-on-auto-deploy-and-the-webhook)) makes
+  an old token useless.
 - `http.request` also has `fetch_site` when the request has a `Sec-Fetch-Site` header with a value
   browsers send: `cross-site`, `same-origin`, `same-site` or `none` (letter case and surrounding
   spaces ignored). Another value is not stored.

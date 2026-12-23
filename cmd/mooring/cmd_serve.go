@@ -33,6 +33,7 @@ import (
 	"github.com/daboss2003/mooring/internal/config"
 	"github.com/daboss2003/mooring/internal/cronstore"
 	"github.com/daboss2003/mooring/internal/definition"
+	"github.com/daboss2003/mooring/internal/deploylog"
 	"github.com/daboss2003/mooring/internal/diskgc"
 	"github.com/daboss2003/mooring/internal/docker"
 	"github.com/daboss2003/mooring/internal/dockerexec"
@@ -62,6 +63,7 @@ import (
 	"github.com/daboss2003/mooring/internal/settingsstore"
 	"github.com/daboss2003/mooring/internal/setupstore"
 	"github.com/daboss2003/mooring/internal/siem"
+	"github.com/daboss2003/mooring/internal/siem/redact"
 	"github.com/daboss2003/mooring/internal/socketproxy"
 	"github.com/daboss2003/mooring/internal/startgate"
 	"github.com/daboss2003/mooring/internal/store"
@@ -827,9 +829,9 @@ func cmdServe(args []string) error {
 			}, log))
 			// Caddy logs the error of a refused /load, which can carry a dns01 token (a provider module
 			// echoes one it finds malformed): keep the tokens out of the journal, every named credential's
-			// too.
+			// too. The writer also rewrites webhook paths (the URL token) in the requests Caddy's lines quote.
 			tokens := edgeRedactTokens(cfg, wildcards)
-			sup.Stderr = edge.NewNoticeFilter(edge.NewRedactWriter(os.Stderr, tokens))
+			sup.Stderr = caddyStderr(os.Stderr, tokens)
 			// A Caddy that would replace the running one — a downloaded build (install loop, refresh) or a
 			// package-replaced binary (stale watcher) — must pass caddyBuildCheck. tokens: redacted from the
 			// error, which reaches an alert.
@@ -1124,6 +1126,7 @@ func cmdServe(args []string) error {
 	// The Restart Mooring button: checks what the start checks, on config.yaml as it is now and this
 	// database, then ends serve with exit status settingsstore.ExitRestart, which the unit restarts on.
 	restarter := &serveRestart{path: *configPath, db: db, cancel: cancelServe, log: log}
+	deployLogStore, deployLogText := serveDeployLogs(cfg, log)
 	srv, err := web.New(cfg, web.Deps{
 		DB:           db,
 		ConfigPath:   *configPath,
@@ -1160,6 +1163,10 @@ func cmdServe(args []string) error {
 		APITokens:    apiTokenStore,
 		Backups:      backupStore,
 		BackupS3:     backupS3Status,
+
+		// Every git deploy's output, masked: the last 5 per app.
+		DeployLogs:    deployLogStore,
+		DeployLogText: deployLogText,
 
 		// The catch-all deploy gate, catch-all watch and Edge page read the DNS plugin state.
 		EdgeDNSPlugins: dnsPlugins,
@@ -1800,6 +1807,33 @@ func removeStaleLogCursors(dataDir string, capturing bool) {
 	if !capturing {
 		_ = os.Remove(logCursorsFile(dataDir))
 	}
+}
+
+// serveDeployLogs is the dashboard's deploy-log store (<data_dir>/deploy-logs) and the credential-pattern
+// masking of deploy lines: the security-log redactor's Text, keyed off the master key, whether security logs
+// are on or not. A redactor that can't be built (a key that can't be decoded) leaves the masking to each app's
+// stored secrets, with a warning.
+func serveDeployLogs(cfg *config.Config, log *slog.Logger) (*deploylog.Store, func(string) string) {
+	st := deploylog.NewStore(filepath.Join(cfg.DataDir, "deploy-logs"))
+	red, err := deployLogRedactor(cfg)
+	if err != nil {
+		log.Warn("deploy logs: credential patterns are not masked, only each app's stored secrets", "err", err)
+		return st, nil
+	}
+	return st, red.Text
+}
+
+// deployLogRedactor is the redactor whose Text masks deploy lines.
+func deployLogRedactor(cfg *config.Config) (*redact.Redactor, error) {
+	master, err := config.DecodeKey(cfg.EncryptionKey)
+	if err != nil {
+		return nil, err
+	}
+	key, err := siem.DeriveKey(master, siem.KeyPII)
+	if err != nil {
+		return nil, err
+	}
+	return redact.New(key, redact.Options{})
 }
 
 // edgeAccessLine is the edge's access-log drain: every raw line goes to security logs first (a copy;

@@ -22,6 +22,7 @@ See also: [`config.yaml` reference](./host-file.md) · [Checking and editing `co
 | [`validate`](#mooring-validate) | Checks a `mooring.yaml`. | no |
 | [`init`](#mooring-init) | Writes a starter `mooring.yaml`. | no |
 | [`secret import`](#mooring-secret-import) | Imports a `.env` file into an app's encrypted store. | yes |
+| [`deploy-logs`](#mooring-deploy-logs) | Lists an app's deploy logs, or prints one. | yes |
 | [`restore`](#mooring-restore) | Restores Mooring's database from a backup. | yes |
 | [`restore-volume`](#mooring-restore-volume) | Restores one app volume from a backup. | yes |
 | [`security-logs fetch`](#mooring-security-logs-fetch) | Downloads archived security logs from S3. | yes |
@@ -57,7 +58,7 @@ There is no `mooring backup` command: the running service writes the backups
 |---|---|
 | `0` | Success. |
 | `1` | The command failed. `doctor`: at least one check is a `fail`. `validate`: the file is refused. `config init` and `config edit`: nothing was written. `settings`: nothing was stored, or a check failed. |
-| `2` | No command, an unknown command, or wrong arguments of `config …`, `settings …` and `validate`. `config check` and `validate`: the file is missing or cannot be read. `config init` and `config edit`: not root, or no terminal. |
+| `2` | No command, an unknown command, or wrong arguments of `config …`, `settings …`, `validate` and `deploy-logs`. `config check` and `validate`: the file is missing or cannot be read. `config init` and `config edit`: not root, or no terminal. |
 | `75` | `serve`: stopped by **Restart Mooring** on the Settings page. The systemd unit starts it again. |
 | `78` | `config check`: `config.yaml` is refused. `serve`: a start that a restart cannot fix. The systemd unit does not restart on this status. |
 
@@ -185,8 +186,11 @@ archive: upload failed`.
 
 ### Caddy notices that are not logged
 
-`serve` passes Caddy's log lines to the journal. It drops these three, which Caddy writes at level
-`warn` on every start and every config load. A line with any other field, such as `error`, is kept.
+`serve` passes Caddy's log lines to the journal, with `dns01` API tokens written as `[redacted]`
+and webhook paths as `/webhook/…` or `/webhook/pr/…` ([Logs](./edge-and-tls.md#logs)). It drops
+these three, which Caddy writes at level `warn` on every start and every config load. A line with
+any other field, such as `error`, is kept.
+
 | Logger | Message | Dropped when |
 |---|---|---|
 | `admin` | `admin endpoint on open interface; host checking disabled` | `address` is a unix socket. |
@@ -1109,6 +1113,62 @@ the last 20 versions (3 for a PR preview). It is recorded in the audit log, with
 $ sudo mooring secret import --slug billing-api --from ./.env.production
 imported into "billing-api": 2 added, 0 changed, 3 unchanged (2 applied)
 the live .env re-renders from the encrypted store on the next deploy; the imported file is not the live file
+```
+
+## `mooring deploy-logs`
+
+```text
+sudo mooring deploy-logs APP [ID] [--config PATH]
+```
+
+Lists the [deploy logs](./gitops.md#deploy-logs) of an app, newest first, or prints one. It reads
+them from `<data_dir>/deploy-logs/<app>/`, without the database: the service does not need to run.
+Reading a log with this command is not recorded in the audit log.
+
+| Argument or flag | Default | Meaning |
+|---|---|---|
+| `APP` | required | The app's slug. A PR preview's logs are under its own slug, `<app>-pr<n>`. |
+| `ID` | none | A log's ID from the list. The command writes that log to stdout. |
+| `--config PATH` | `/etc/mooring/config.yaml` | The config file. The command uses its `data_dir`. |
+
+Flags may come before or after the arguments.
+
+To a terminal, a log is written with each control character except a line break and a tab as `?`.
+In a terminal escape sequence only the control character is replaced: `ESC[31m` is written as
+`?[31m`. Piped or redirected to a file, it is written with the file's bytes as they are.
+
+| Column | Meaning |
+|---|---|
+| `ID` | The log's ID. IDs count up from 1 for each app. |
+| `STARTED` | When the deploy started, in UTC. |
+| `TRIGGER` | What started the deploy: `manual` (**Deploy**), `rollback`, `webhook`, `api` or `preview`. |
+| `BY` | Who started it: the dashboard user, `webhook` for an auto-deploy and a PR preview, `api:<token id>` for an API deploy. |
+| `COMMIT` | The first 12 characters of the commit. |
+| `RESULT` | `deployed`, `deployed with problems`, `failed`, or `unfinished` while the deploy runs, when Mooring stopped during it, and when the end of the deploy could not be recorded (the disk was full). |
+| `DURATION` | How long the deploy took, to the second. `-` for an unfinished deploy. |
+| `SIZE` | The size of the log file. |
+
+A log whose `<id>.json` is missing or can't be read is listed with its ID and size, `-` in the
+other columns, as `unfinished`. An app without logs prints `no deploy logs for <app>`.
+
+| Exit status | Meaning |
+|---|---|
+| `0` | The list or the log was printed, or the app has no logs. |
+| `1` | `config.yaml` can't be read or is refused, the app has no log with that ID (`mooring deploy-logs: deploy log <id> of <app> not found`), or a log can't be read. When this user may not read a file, the message ends in `(run it with sudo)`. |
+| `2` | No app, a name that is not an app slug, an ID that is not a whole number from 1 up, more than two arguments, or an unknown flag. |
+
+```console
+$ sudo mooring deploy-logs shop
+ID  STARTED                  TRIGGER   BY        COMMIT        RESULT                  DURATION  SIZE
+5   2026-12-22 17:40:02 UTC  manual    operator  9b8a7c6d5e4f  unfinished              -         12.6 KiB
+4   2026-12-22 16:12:45 UTC  webhook   webhook   9b8a7c6d5e4f  deployed                2m11s     38.4 KiB
+3   2026-12-22 15:03:10 UTC  manual    operator  1a2b3c4d5e6f  failed                  3m5s      1.2 MiB
+2   2026-12-21 11:20:31 UTC  rollback  operator  0c9d8e7f6a5b  deployed with problems  46s       12.1 KiB
+1   2026-12-20 09:14:58 UTC  manual    operator  7e6d5c4b3a29  deployed                1m42s     41.0 KiB
+$ sudo mooring deploy-logs shop 3
+deploy shop @ 1a2b3c4d5e6f (manual, by operator), started 2026-12-22T15:03:10Z
+…
+result: failed: docker compose build failed: exit status 1, finished 2026-12-22T15:06:15Z after 3m5s
 ```
 
 ---

@@ -1,7 +1,7 @@
 # Deploy from Git
 
-How to connect a Git repository to Mooring, deploy a commit, turn on auto-deploy, roll back, run a
-preview per pull request and delete an app.
+How to connect a Git repository to Mooring, deploy a commit, turn on auto-deploy, roll back, read
+deploy logs, run a preview per pull request and delete an app.
 
 See also: [Write a `mooring.yaml`](./app-guide.md) · [`mooring.yaml` reference](./definition-file.md)
 · [The HTTP API](./api.md) · [Security](./security.md)
@@ -184,6 +184,7 @@ to set them. A deploy fails when no language can be detected.
 
 Success: the log ends with `deployed <commit>` and **Deployed commit** shows that commit. A deploy
 in which some services did not become healthy ends with `[done — deployed with problems]`.
+The output stays readable after the page is closed, in the app's [deploy logs](#deploy-logs).
 
 The deploy uses the commit shown as **Staged commit**. The log lines of each step are listed in
 [What happens on a deploy](./app-guide.md#what-happens-on-a-deploy).
@@ -230,8 +231,8 @@ nothing is written; the app's state is `update_blocked`, and **Deploy history** 
    built it or it was unchanged. On a server with 2 CPUs or fewer, images are built one at a time;
    `server.build_concurrency` (`serial` or `parallel`) overrides this.
 5. Runs the [release command](./app-guide.md#release-commands), if `spec.release` is set. Its
-   output is in the log, each line prefixed `release: `; a long output shows its first 200 and last
-   300 lines.
+   output is in the log, each line prefixed `release: ` and cut to 4 KiB; a long output shows its
+   first 200 and last 300 lines.
 6. Removes the containers of services no longer in `mooring.yaml`, then starts the services one at
    a time, dependencies (`depends_on`) first. See [Paced starts](#paced-starts). A running service
    whose configuration and image did not change is left running. When the deploy ends, each
@@ -541,6 +542,107 @@ Success: the log ends with `deployed <commit>` and that entry is marked **(curre
 The current deploy cannot be deleted. Deleting an entry frees no disk space; old build images are
 removed on the [Server tab](./server-tab.md#reclaiming-disk).
 
+## Deploy logs
+
+Mooring saves the output of each git deploy to a file on the server, the deploy log, and keeps the
+last 5 of each app. A deploy removes the app's oldest logs beyond 5.
+
+Saved: **Deploy**, **Roll back to this**, auto-deploys from the webhook, API deploys and PR preview
+deploys. A preview is an app of its own (`<app>-pr<n>`) with its own 5 logs. Not saved: **Start**,
+**Stop**, **Restart** and **Redeploy**.
+
+### Read a deploy log
+
+1. Open the app's **Repository** page, then **Deploy logs**, next to **Deploy history**. The
+   **Repository & updates** section of the app's page links to it too.
+2. Click **View** to read a log on the page, or **Download** to get it as
+   `<app>-deploy-<id>.log`.
+
+The list shows each log's ID, start time (UTC), trigger, user, commit, result, duration and size.
+The result is `deployed`, `deployed with problems`, `failed`, or `unfinished` while the deploy runs,
+when Mooring stopped during it, and when the end of the deploy could not be recorded
+([files](#files)). Without logs the tab shows
+`No deploy logs yet. Mooring keeps the last 5 deploys of this app.`
+
+- The tab, the link, **View** and **Download** need the `deploy` permission: roles `owner` and
+  `deployer`. A `viewer` does not see the tab or the link, and gets `403` when opening a log's URL.
+- Each view and download is an audit event: `deploy_log_view` or `deploy_log_download`, target
+  `<app>#<id>`.
+- On the server, `sudo mooring deploy-logs <app>` lists the logs and
+  `sudo mooring deploy-logs <app> <id>` prints one ([`mooring deploy-logs`](./cli.md#mooring-deploy-logs)).
+
+### Files
+
+| Item | Detail |
+|---|---|
+| Folder | `<data_dir>/deploy-logs/<app>/`, by default `/var/lib/mooring/deploy-logs/<app>/`. |
+| Files | `<id>.log`, the output, and `<id>.json`: trigger, user, commit, start and end time, result. IDs count up from 1 for each app. |
+| Modes | Folders `0700`, files `0600`, owned by `mooring`. |
+| Written | Line by line while the deploy runs, from its first line. A deploy that fails before its first step has a log too. |
+| Size | The first 2 MiB and the last 2 MiB of the output. The lines between them are replaced by one line, `… <n> lines left out …`. The last 2 MiB are written when the deploy ends, so an unfinished log longer than 2 MiB holds only its first 2 MiB. A line longer than 16 KiB is cut and ends in `…`. |
+| Characters | A line that holds line breaks is written as several lines. A carriage return is written as a space. Every other control character except a tab is written as `?`. In a terminal escape sequence only the control character is replaced: `ESC[31m` is written as `?[31m`. In the error of a failed deploy, on the result line and in `<id>.json`, a line break is written as a space. |
+| Unfinished | A log is listed as `unfinished` when Mooring stopped during the deploy, and when the end of the deploy could not be written to `<id>.json` (the disk was full). The lines written so far are kept. When Mooring stopped, the log has no result line. |
+| Removed | With the app ([Delete an app](#delete-an-app)), and with a PR preview when the preview is removed. |
+
+When the log can't be started (`<data_dir>/deploy-logs` can't be written, or the disk is full), the
+deploy goes on without one and its output has `warning: this deploy's log is not saved: <error>`.
+
+The first and the last line of a log:
+
+```text
+deploy shop @ 1a2b3c4d5e6f (manual, by operator), started 2026-12-22T15:03:10Z
+…
+result: failed: docker compose build failed: exit status 1, finished 2026-12-22T15:06:15Z after 3m5s
+```
+
+| Line | Form |
+|---|---|
+| First | `deploy <app> @ <commit> (<trigger>, by <user>[, all at once]), started <time>`. `<commit>` is its first 12 characters. `<trigger>` is `manual`, `rollback`, `webhook`, `api` or `preview`. `<user>` is the dashboard user, `webhook` for an auto-deploy and a PR preview, `api:<token id>` for an API deploy. `all at once` follows when **all at once** was ticked. |
+| Last | `result: deployed`, `result: deployed with problems` or `result: failed: <error>`, followed by `, finished <time> after <duration>`. |
+
+Times are UTC, in RFC 3339.
+
+### What is masked
+
+Each line is masked before it is written. These are replaced with `[redacted]`:
+
+- The values of the app's secrets, and its plain env values that look like a secret
+  ([pasted secrets](./config-files-and-secrets.md#pasted-secrets)). A value is also masked
+  percent-encoded, and a value of several lines, such as a generated keypair, line by line.
+  Secrets the deploy itself creates (`generate:`) are masked too. The values masked are the ones the
+  deploy read for the env file, the secret files and the config files, and the values stored when
+  the deploy started.
+- Text shaped like a credential, as in the messages of the
+  [security logs](./security-logs.md#secrets): JSON Web Tokens, `Bearer` and `Basic` credentials,
+  PEM private keys, AWS access key IDs, GitHub, Slack and Stripe live keys, the password in a URL,
+  and the value of a `key=value`, `key: value` or `"key":"value"` pair whose key is a secret name.
+
+The value of a pair whose key names personal data is replaced too: by its hash (`h:` and 16 hex
+characters) for a key such as `email`, `phone` or `device_id`, and by `[redacted]` for a key such
+as `location`, `latitude`, `coordinates` or `gps`. The names are the built-in lists of the
+[security logs](./security-logs.md#personal-data); the `security_logs.pii` lists do not apply to
+deploy logs.
+
+- A secret or env value shorter than 6 characters is not masked.
+- A value longer than 64 KiB is not masked; for a value of several lines, a line longer than
+  64 KiB. A stored file (base64) whose content is not text is masked only in its base64 form.
+- Docker's output lines reach Mooring cut at 8 KiB, before masking. A secret that the cut splits
+  keeps its start in the log.
+- The error on the result line is masked the same way. The first line is not masked.
+- The output the **Repository** page shows while a deploy runs is not masked, except the release
+  command's lines (below).
+- The lines that webhook, API and PR preview deploys write to Mooring's log
+  (`sudo journalctl -u mooring`), and the error of a failed PR preview deploy there, are masked the
+  same way.
+- The error or `deployed with problems` text of a git deploy is masked the same way in the audit
+  log, in the `finished with problems` lines of Mooring's log, and in the summary of the
+  `deploy_problems` alert, with the values the deploy read and the values stored when it ends. The
+  text is masked whole before it is shortened. When reading the app's stored values takes longer
+  than 5 seconds, that text is replaced with `[redacted]` whole.
+- A line of the release command's output is masked whole before it is cut to 4 KiB. When reading
+  the app's stored values takes longer than 5 seconds, each such line is `release: [redacted]`.
+  These lines are masked in the output the **Repository** page shows while the deploy runs too.
+
 ## Start, stop and restart services
 
 The app's page has **Start**, **Stop**, **Restart** and **Redeploy** for the whole app. A service's
@@ -696,6 +798,7 @@ What is removed:
   the repository.
 - Its stored settings: env values and secrets, config files, cert bindings, routes, scaling,
   self-healing and ops settings, deploy history.
+- Its [deploy logs](#deploy-logs) (`<data_dir>/deploy-logs/<slug>/`).
 - The scope `deploy:write:<app>` from every API token. A token left without scopes is revoked.
 
 What is kept: the repository at its remote, the GitHub connection, and Mooring's backups. A backup

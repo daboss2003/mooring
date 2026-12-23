@@ -48,7 +48,7 @@ var (
 )
 
 // The job's output in the deploy log: the first releaseLogHead lines as they arrive, then the last
-// releaseLogTail when it ends, each cut to releaseLineMax bytes.
+// releaseLogTail when it ends, each masked, then cut to releaseLineMax bytes.
 const (
 	releaseLogHead = 200
 	releaseLogTail = 300
@@ -641,6 +641,11 @@ func (s *Server) runReleaseJob(ctx context.Context, r releaseRun, onLine func(st
 	job := releaseJob(r.base, r.rel)
 	onLine(fmt.Sprintf("$ docker compose run --rm --no-deps -T -- %s %s  (release job, timeout %s)",
 		r.rel.Service, deployText(strings.Join(r.rel.Command, " "), 500), rolloutRound(timeout)))
+	// Intentional: the job's mask is built here, on the deploy's goroutine, at once and not at the first line (as
+	// deployTextMasker would): the lines arrive on docker's output reader, and a wait for the env store there
+	// could hold docker's output past cmd.WaitDelay. Built before the docker slot is taken, so the slot is never
+	// held while the store is read (awaitDeployMasker waits at most maskDeployTextWait).
+	out := &releaseOutput{onLine: onLine, mask: s.awaitDeployMasker([]string{r.slug})}
 	sem := s.runner.Semaphore()
 	if err := sem.Acquire(ctx); err != nil {
 		s.restoreRelease(ctx, r, false, onLine)
@@ -648,7 +653,6 @@ func (s *Server) runReleaseJob(ctx context.Context, r releaseRun, onLine func(st
 	}
 	defer sem.Release()
 	start := time.Now()
-	out := &releaseOutput{onLine: onLine}
 	// Detached from ctx: the job runs to its own timeout (deployTimeout leaves room for the longest).
 	jctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	runErr := s.runner.RunHeld(jctx, job, out.add)
@@ -806,23 +810,27 @@ func withoutServices(svcs, drop []string) []string {
 	return slices.DeleteFunc(slices.Clone(svcs), func(s string) bool { return slices.Contains(drop, s) })
 }
 
-// releaseOutput forwards the job's output to the deploy log, each line prefixed "release: " and cut to
-// releaseLineMax: the first releaseLogHead lines as they arrive, the last releaseLogTail by flush, with a count
-// of the lines left out in between.
+// releaseOutput forwards the job's output to the deploy log, each line masked, cut to releaseLineMax and prefixed
+// "release: " (line): the first releaseLogHead lines as they arrive, the last releaseLogTail by flush, with a
+// count of the lines left out in between.
 type releaseOutput struct {
-	onLine  func(string)
+	onLine func(string)
+	// mask masks one line of the job's output: the app's deploy mask (awaitDeployMasker), never nil. It must not
+	// wait: add runs on docker's output reader.
+	mask    func(string) string
 	head    int
-	tail    []string
+	tail    []string // the last lines, as the job wrote them: masked and cut by flush
 	omitted int
 }
 
 func (o *releaseOutput) add(l string) {
-	l = "release: " + deployText(l, releaseLineMax)
 	if o.head < releaseLogHead {
 		o.head++
-		o.onLine(l)
+		o.onLine(o.line(l))
 		return
 	}
+	// Intentional: kept as written (docker cuts a line at 8 KiB) and masked by flush, so a line left out is never
+	// masked: a job that writes a lot isn't slowed down by masking what the log doesn't keep.
 	o.tail = append(o.tail, l)
 	if len(o.tail) > releaseLogTail {
 		o.tail = o.tail[1:]
@@ -835,9 +843,15 @@ func (o *releaseOutput) flush() {
 		o.onLine(fmt.Sprintf("release: … %d lines omitted", o.omitted))
 	}
 	for _, l := range o.tail {
-		o.onLine(l)
+		o.onLine(o.line(l))
 	}
 	o.tail, o.omitted = nil, 0
+}
+
+// line is l as the deploy log gets it: masked whole, then cut to releaseLineMax, so a stored secret at the cut is
+// masked and doesn't keep its start.
+func (o *releaseOutput) line(l string) string {
+	return "release: " + deployText(o.mask(l), releaseLineMax)
 }
 
 // sortedKeys returns m's keys, sorted.

@@ -153,7 +153,11 @@ func (s *Server) startPendingDeploy() bool {
 		defer s.gitDeploy.Release()
 		defer func() {
 			if rec := recover(); rec != nil { // queued deploy work is driven by untrusted repo content
-				s.log.Error("queued deploy panic recovered", "project", d.project, "pr", d.pr, "panic", rec)
+				var pr []any
+				if d.pr > 0 {
+					pr = []any{"pr", d.pr}
+				}
+				s.logDeployPanic("queued deploy", d.project, rec, pr...) // its type and stack: the value may quote the repository
 			}
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), s.repoDeployTimeout())
@@ -177,10 +181,7 @@ func (s *Server) startPendingDeploy() bool {
 		if cfg, exists, _ := s.gitStore.Get(d.project); !exists || !cfg.PreviewEnabled {
 			return
 		}
-		onLine := func(l string) { s.log.Info("preview", "base", d.project, "pr", d.pr, "line", l) }
-		if err := s.createOrUpdatePreview(ctx, d.project, d.pr, onLine); err != nil {
-			s.log.Warn("preview deploy failed", "base", d.project, "pr", d.pr, "err", err)
-		}
+		s.previewDeploy(ctx, d.project, d.pr)
 	}()
 	return true
 }

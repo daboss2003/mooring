@@ -827,7 +827,7 @@ func TestDeployVerdict(t *testing.T) {
 	}
 	for i, tc := range cases {
 		lines = nil
-		outcome, detail := deployVerdict(emit, tc.atOnce, tc.problems, tc.err)
+		outcome, detail := deployVerdict(emit, tc.atOnce, tc.problems, tc.err, nil)
 		if len(lines) != 1 || lines[0] != tc.line || detail != tc.detail || outcome != tc.outcome {
 			t.Errorf("case %d: lines %q detail %q outcome %q", i, lines, detail, outcome)
 		}

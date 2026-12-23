@@ -131,7 +131,7 @@ func (l *Logger) Log(ctx context.Context, e Event) error {
 	)
 	if err != nil && l.log != nil {
 		l.log.Error("audit write failed",
-			"action", e.Action, "outcome", string(e.Outcome),
+			"action", e.Action, "target", e.Target, "outcome", string(e.Outcome),
 			"actor", e.Actor, "ip", e.IP, "err", err)
 	}
 	// Intentional: the sink runs even when the INSERT failed — a security event must still reach

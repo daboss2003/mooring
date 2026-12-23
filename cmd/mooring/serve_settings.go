@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -622,4 +623,11 @@ func edgeRedactTokens(cfg *config.Config, wildcards []edge.WildcardCert) []strin
 		out = append(out, c.APIToken)
 	}
 	return out
+}
+
+// caddyStderr is the writer serve gives the Caddy child as its Stderr, in front of w (the journal): the dns01 tokens
+// and every webhook path's URL token are rewritten (edge.NewRedactWriter), then Caddy's three start notices are
+// dropped (edge.NewNoticeFilter). Its Flush writes out a final partial line.
+func caddyStderr(w io.Writer, tokens []string) io.Writer {
+	return edge.NewNoticeFilter(edge.NewRedactWriter(w, tokens))
 }

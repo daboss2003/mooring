@@ -23,7 +23,7 @@ know: [Glossary](./glossary.md).
 |---|---|
 | Write the `mooring.yaml` of an app, with examples | [App guide](./app-guide.md) |
 | Look up a `mooring.yaml` key | [`mooring.yaml` reference](./definition-file.md) |
-| Connect a repository, deploy, roll back, use PR previews | [Deploy from Git](./gitops.md) |
+| Connect a repository, deploy, roll back, read deploy logs, use PR previews | [Deploy from Git](./gitops.md) |
 | Give an app secrets, env values and config files | [Config files and secrets](./config-files-and-secrets.md) |
 | Import an existing `.env` file | [Importing a `.env` file](./env-import.md) |
 | Run a command on a schedule | [Scheduled tasks](./scheduled-tasks.md) |

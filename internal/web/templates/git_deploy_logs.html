@@ -1,0 +1,43 @@
+{{template "top" .}}
+{{template "nav" .}}
+<main class="wrap">
+  {{with .Git}}
+  <p><a href="/apps/{{pathEscape .Project}}/git">← Repository</a></p>
+  <h1>Deploy logs — {{.Project}}</h1>
+  {{template "git_subnav" .}}
+  {{$proj := .Project}}
+  {{if .DeployLogs}}
+  <section class="panel">
+    <p class="muted">The output of this app's last 5 deploys, as the deploy wrote it. Secret values are shown as [redacted].</p>
+    <div class="table-scroll"><table class="grid">
+      <thead><tr><th>ID</th><th>Started (UTC)</th><th>Trigger</th><th>By</th><th>Commit</th><th>Result</th><th>Duration</th><th>Size</th><th></th></tr></thead>
+      <tbody>
+        {{range .DeployLogs}}
+        <tr>
+          <td class="mono">{{.ID}}</td>
+          <td class="mono">{{.Started}}</td>
+          <td>{{.Trigger}}</td>
+          <td>{{.By}}</td>
+          <td class="mono">{{.Commit}}</td>
+          <td><span class="pill {{.ResultClass}}">{{.Result}}</span></td>
+          <td class="mono">{{.Duration}}</td>
+          <td class="mono">{{.Size}}</td>
+          <td class="row-actions">
+            <div class="queue-actions">
+              <a class="btn btn-sm btn-ghost" href="/apps/{{pathEscape $proj}}/git/deploy-logs/{{.ID}}">View</a>
+              <a class="btn btn-sm btn-ghost" href="/apps/{{pathEscape $proj}}/git/deploy-logs/{{.ID}}/download">Download</a>
+            </div>
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table></div>
+  </section>
+  {{else}}
+  <section class="panel">
+    <p class="muted">No deploy logs yet. Mooring keeps the last 5 deploys of this app.</p>
+  </section>
+  {{end}}
+  {{end}}
+</main>
+{{template "bottom" .}}

@@ -292,6 +292,10 @@ func (r *Redactor) stored(c class, s string) (v string, keep bool) {
 // secret in it is [redacted] too; everything else is unchanged.
 func (r *Redactor) SearchText(text string) string { return r.text(text, true) }
 
+// Text redacts free text with no personal-data pass: credential patterns, URL passwords and
+// key=value pairs by key name (a hash-class key's value is still hashed).
+func (r *Redactor) Text(text string) string { return r.text(text, false) }
+
 // SecretField reports whether field (an F key, as typed after "f." in a search, or "actor") is
 // stored as a secret, i.e. its value is replaced by [redacted], under the same element rules
 // Apply uses. A signature field counts: its long values are redacted.

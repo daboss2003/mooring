@@ -620,12 +620,27 @@ Caddy's own log lines are in the journal of the `mooring` service
 Mooring leaves three warnings that Caddy prints at every start out of the journal:
 `admin endpoint on open interface; host checking disabled` for the admin socket, and
 `HTTP/2 skipped because it requires TLS` and `HTTP/3 skipped because it requires TLS` for the
-`:80` listener. Every other line Caddy prints is passed on unchanged, including the admin warning
-for an admin endpoint that is not a unix socket.
+`:80` listener. Every other line Caddy prints is passed on, including the admin warning for an
+admin endpoint that is not a unix socket, with these changes:
+
+- The API token of each `dns01` credential is written as `[redacted]`.
+- A webhook path is written as `/webhook/…`, or `/webhook/pr/…` when its next segment is `pr`.
+  A webhook path is a path whose first segment is `webhook`, in any letter case and with extra
+  slashes ignored: a request's `uri`, or the path of a URL in any field or message. What follows
+  it is dropped up to the next space, quote (`"`, `'` or `` ` ``), backslash, `<`, `>` or control
+  character: the rest of the path, its query and its fragment, and in a plain-text line any
+  punctuation after them. `POST /webhook/<token>, retrying` is written as
+  `POST /webhook/… retrying`.
+- A URL whose host is `webhook` is rewritten the same way: `http://webhook/health` is written as
+  `http:/webhook/…`.
 
 The same two warnings for `:443` are logged. They mean the HTTPS port is serving without TLS.
 They appear at each edge start and each config change while the server has no route and no
 dashboard hostname, and stop once it has one.
+
+Lines written by versions before 0.39.0 can hold a webhook URL token. **Rotate webhook**
+([Turn on auto-deploy and the webhook](./gitops.md#turn-on-auto-deploy-and-the-webhook)) issues a
+new URL, and the old token stops working.
 
 ## Configuration keys
 

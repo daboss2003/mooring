@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/daboss2003/mooring/internal/webhookpath"
 )
 
 // Admin talks to the child Caddy's admin API — the SINGLE source of truth for its
@@ -1093,15 +1095,14 @@ func redactTokens(err error, ws []WildcardCert) error {
 }
 
 // NewRedactWriter returns a writer that passes everything to w with each secret (in every tokenForms
-// form) replaced by "[redacted]". Output is held back until the end of a line, so a secret split across
-// two writes is still caught; a line longer than 64 KiB is passed on unredacted at that point. Flush
-// writes out a final partial line. With no non-empty secret it returns w itself.
+// form) replaced by "[redacted]", then every webhook path rewritten as webhookpath.Redact has it
+// (/webhook/… or /webhook/pr/…: see hookRewriter), so neither a dns01 token nor a webhook URL token
+// Caddy logs reaches the journal. Output is held back until the end of a line, so a secret split across
+// two writes is still caught; a line longer than 64 KiB is passed on at that point, where a secret the
+// cut splits is missed but a webhook path is not (the path rewrite carries over to the next part). Flush
+// writes out a final partial line. It wraps w also when no secret is given.
 func NewRedactWriter(w io.Writer, secrets []string) io.Writer {
-	forms := secretForms(secrets)
-	if len(forms) == 0 {
-		return w
-	}
-	return &redactWriter{w: w, forms: forms}
+	return &redactWriter{w: w, forms: secretForms(secrets)}
 }
 
 // secretForms is every tokenForms form of each secret, longest first (so a form containing another is
@@ -1128,6 +1129,7 @@ type redactWriter struct {
 	w     io.Writer
 	forms []string
 	buf   []byte
+	hooks hookRewriter
 }
 
 const redactLineMax = 64 << 10
@@ -1143,30 +1145,216 @@ func (r *redactWriter) Write(p []byte) (int, error) {
 		}
 		cut = len(r.buf)
 	}
-	err := r.emit(r.buf[:cut])
+	err := r.emit(r.buf[:cut], false)
 	r.buf = append(r.buf[:0], r.buf[cut:]...)
 	return len(p), err
 }
 
-// Flush writes out (redacted) whatever partial line is held back.
+// Flush writes out (redacted) whatever partial line is held back, and ends the webhook path rewrite there
+// (the next write starts a new text).
 func (r *redactWriter) Flush() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.buf) == 0 {
-		return nil
-	}
-	err := r.emit(r.buf)
+	err := r.emit(r.buf, true)
 	r.buf = r.buf[:0]
 	return err
 }
 
-func (r *redactWriter) emit(b []byte) error {
+// emit passes b on: the secrets replaced first, then the webhook paths rewritten. With end, b is the end of the
+// text: a path the rewrite still holds back is decided and passed on.
+// Intentional: secrets first. A secret holding something that reads as a webhook path would otherwise be cut by
+// the path rewrite, and the part left would no longer be recognised as the secret.
+func (r *redactWriter) emit(b []byte, end bool) error {
 	s := string(b)
 	for _, f := range r.forms {
 		s = strings.ReplaceAll(s, f, "[redacted]")
 	}
-	_, err := io.WriteString(r.w, s)
+	out := r.hooks.rewrite(make([]byte, 0, len(s)+16), s)
+	if end {
+		out = r.hooks.end(out)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	_, err := r.w.Write(out)
 	return err
+}
+
+// hookSegMax is the longest path segment the webhook path rewrite holds back to decide on. It is longer than every
+// segment webhookpath.Redact matches ("webhook" and "pr" in any letter case), so a longer segment is decided on its
+// first hookSegMax bytes.
+const hookSegMax = 16
+
+type hookState uint8
+
+const (
+	hookText      hookState = iota // outside a path
+	hookAuthority                  // a URL's host part, after "<scheme>://": its first "/" starts the URL's path
+	hookLead                       // the "/" run a path starts with (held back as a count)
+	hookFirst                      // the path's first segment (held back)
+	hookGap                        // the "/" run after a first segment Redact recognised
+	hookSecond                     // the segment after that gap (held back)
+	hookDrop                       // the rest of a webhook path: dropped up to the byte that ends it
+)
+
+// hookRewriter rewrites the webhook paths in a text passed to it in parts, so a path cut by any part boundary is
+// still found. A path starts at a "/" at the start of the text or after a byte that can't continue a path (any byte
+// but an ASCII letter or digit, "-", ".", "_", "~", "%", "/" or a byte ≥ 0x80 — a JSON quote, a space, "=", "?",
+// ":", "," …), and at the first "/" after a URL's "<scheme>://<host>"; it runs to the first byte that ends it (an
+// ASCII control byte, space, DEL, `"`, "'", "\", "<", ">" or "`" — in a JSON string, its closing quote or an escape).
+// When webhookpath.Redact recognises the path (up to "?" or "#"), the whole run — the rest of the path, the query and
+// the fragment too — is replaced by Redact's result; any other byte is passed on as it is. So a request's "uri" in
+// Caddy's error lines, a full URL in any key, a URL quoted inside a message and a path in plain text are all
+// rewritten. Work is constant per byte and memory bounded: only a "/" count and two segments of at most hookSegMax
+// bytes are held back.
+// Intentional: a path is also found after "=", "?" or "," inside another URI (a webhook URL in a query string is
+// rewritten too); with Redact's rule, a path elsewhere in a URI ("/hooks/webhook/x") is never one.
+type hookRewriter struct {
+	st      hookState
+	inPath  bool // the last byte passed on can continue a path: a "/" after it starts none
+	last    byte // the last byte passed on
+	colon   bool // the path being decided started right after ":" (with two "/", a URL's host follows)
+	slashes int  // the "/" run held back at the start of that path
+	first   []byte
+	second  []byte
+}
+
+// rewrite appends src to dst with its webhook paths rewritten. What it holds back to decide on goes out with a
+// later part, or with end.
+func (h *hookRewriter) rewrite(dst []byte, src string) []byte {
+	for i := 0; i < len(src); {
+		c := src[i]
+		segEnd := c == '/' || c == '?' || c == '#' || hookEnds(c)
+		switch h.st {
+		case hookText, hookAuthority:
+			if c == '/' && (h.st == hookAuthority || !h.inPath) {
+				h.st, h.colon, h.slashes = hookLead, h.last == ':', 1
+				h.first, h.second = h.first[:0], h.second[:0]
+				i++
+				continue
+			}
+			if h.st == hookAuthority && segEnd {
+				h.st = hookText
+			}
+			dst = h.pass(dst, c)
+			i++
+		case hookLead:
+			if c == '/' {
+				h.slashes++
+				i++
+				continue
+			}
+			if segEnd {
+				dst = h.notHook(dst) // only slashes: no segment to be "webhook"
+				continue             // c again, outside the path
+			}
+			h.st = hookFirst
+		case hookFirst:
+			if !segEnd {
+				if len(h.first) == hookSegMax {
+					dst = h.notHook(dst)
+					continue
+				}
+				h.first = append(h.first, c)
+				i++
+				continue
+			}
+			r, ok := webhookpath.Redact("/" + string(h.first))
+			if !ok {
+				dst = h.notHook(dst)
+				continue
+			}
+			if c == '/' {
+				h.st = hookGap
+				i++
+				continue
+			}
+			dst = append(dst, r...)
+			h.st = hookDrop // c again: dropped, or the end of the path
+		case hookGap:
+			if c == '/' {
+				i++
+				continue
+			}
+			if segEnd {
+				dst = h.decide(dst)
+				continue
+			}
+			h.st = hookSecond
+		case hookSecond:
+			if segEnd || len(h.second) == hookSegMax {
+				dst = h.decide(dst)
+				continue
+			}
+			h.second = append(h.second, c)
+			i++
+		case hookDrop:
+			if hookEnds(c) {
+				h.st = hookText // c again: passed on
+				continue
+			}
+			i++
+		}
+	}
+	return dst
+}
+
+// end appends what rewrite holds back at the end of the text, decided as if the text ended the path, and starts
+// over: the next part begins a new text.
+func (h *hookRewriter) end(dst []byte) []byte {
+	switch h.st {
+	case hookLead, hookFirst:
+		if r, ok := webhookpath.Redact("/" + string(h.first)); ok {
+			dst = append(dst, r...)
+		} else {
+			dst = h.notHook(dst)
+		}
+	case hookGap, hookSecond:
+		dst = h.decide(dst)
+	}
+	*h = hookRewriter{first: h.first[:0], second: h.second[:0]}
+	return dst
+}
+
+// pass appends c, passed on as it is.
+func (h *hookRewriter) pass(dst []byte, c byte) []byte {
+	h.last, h.inPath = c, hookPathByte(c)
+	return append(dst, c)
+}
+
+// notHook passes on the held-back start of a path that is no webhook path. After "<scheme>:" and exactly two "/",
+// what follows is a URL's host, whose first "/" starts the URL's path.
+func (h *hookRewriter) notHook(dst []byte) []byte {
+	for n := h.slashes; n > 0; n-- {
+		dst = h.pass(dst, '/')
+	}
+	for _, c := range h.first {
+		dst = h.pass(dst, c)
+	}
+	h.st = hookText
+	if h.colon && h.slashes == 2 {
+		h.st = hookAuthority
+	}
+	return dst
+}
+
+// decide appends Redact's result for a webhook path from its two held-back segments; the rest of it is dropped.
+func (h *hookRewriter) decide(dst []byte) []byte {
+	r, _ := webhookpath.Redact("/" + string(h.first) + "/" + string(h.second))
+	h.st = hookDrop
+	return append(dst, r...)
+}
+
+// hookEnds reports whether c ends a path in a log line: an ASCII control byte, space or DEL, a quote, a backslash (a
+// JSON escape), or a byte that brackets a URL in text.
+func hookEnds(c byte) bool {
+	return c <= ' ' || c == 0x7f || c == '"' || c == '\'' || c == '\\' || c == '<' || c == '>' || c == '`'
+}
+
+// hookPathByte reports whether c can continue a path, so that a "/" after it is inside one.
+func hookPathByte(c byte) bool {
+	return c >= 0x80 || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+		c == '-' || c == '.' || c == '_' || c == '~' || c == '%' || c == '/'
 }
 
 // tokenForms is how a token can appear in Caddy's JSON error body: as is, JSON-escaped, and trimmed. A

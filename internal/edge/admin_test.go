@@ -1071,7 +1071,5 @@ func TestRedactWriter(t *testing.T) {
 	if got != want {
 		t.Errorf("got  %q\nwant %q", got, want)
 	}
-	if NewRedactWriter(&out, []string{"", " "}) != io.Writer(&out) {
-		t.Error("no secret: the writer itself must be returned")
-	}
+	// With no secret the writer still rewrites webhook paths: TestRedactWriterWithoutSecrets.
 }

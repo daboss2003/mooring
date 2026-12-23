@@ -23,6 +23,10 @@ One entry per route (a hostname and path prefix), under its app:
 - The entries come from the edge's access log. They show the request and the status, not the
   app's own error text; that is in the service's logs.
 - A request whose `Host` matches no route is not recorded.
+- The path is recorded without its query. A path whose first segment is `webhook`, in any letter
+  case and with extra slashes ignored, is recorded as `/webhook/…`, or `/webhook/pr/…` when its next
+  segment is `pr`, on every host: the rest of such a path can be a webhook URL token. Entries
+  recorded by versions before 0.39.0 hold such paths in full until they expire.
 - The **app logs** links need [log history](./service-trends-and-logs.md#log-history-and-search),
   which is on by default.
 - Entries are kept for 24 hours, in a file of their own, not in Mooring's database.

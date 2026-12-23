@@ -31,6 +31,7 @@ import (
 	"github.com/daboss2003/mooring/internal/cronstore"
 	"github.com/daboss2003/mooring/internal/crypto"
 	"github.com/daboss2003/mooring/internal/definition"
+	"github.com/daboss2003/mooring/internal/deploylog"
 	"github.com/daboss2003/mooring/internal/docker"
 	"github.com/daboss2003/mooring/internal/dockerexec"
 	"github.com/daboss2003/mooring/internal/edge"
@@ -56,6 +57,7 @@ import (
 	"github.com/daboss2003/mooring/internal/startgate"
 	"github.com/daboss2003/mooring/internal/store"
 	"github.com/daboss2003/mooring/internal/updatecheck"
+	"github.com/daboss2003/mooring/internal/webhookpath"
 )
 
 // maxConcurrentLogStreams caps simultaneous live log streams (each holds a
@@ -145,6 +147,12 @@ type Deps struct {
 	Backups      *backupstore.Store          // encrypted Mooring-state backups (may be nil)
 	BackupS3     func() BackupS3Status       // the backups.s3 destination's state for the Backups page (nil: not set)
 	CronStore    *cronstore.Store            // scheduled-task last-run bookkeeping (may be nil → cron disabled)
+
+	// DeployLogs keeps the last deploy logs of each app (<data_dir>/deploy-logs; nil: deploys keep none).
+	DeployLogs *deploylog.Store
+	// DeployLogText masks credential patterns in deploy-log lines and in the deploy lines Mooring's log gets
+	// (the security-log redactor's Text; nil: only the app's stored secrets are masked).
+	DeployLogText func(string) string
 
 	// EdgeDNSPlugins is the per-provider Caddy DNS plugin state (nil when no namespace uses dns01 or the
 	// edge isn't owned). The catch-all deploy gate, the catch-all watch and the Edge page read it.
@@ -288,6 +296,21 @@ type Server struct {
 	edgeErrors     *edgeerr.Store               // per-route edge 4xx/5xx error log (may be nil)
 	pendingApps    atomic.Pointer[[]pendingApp] // undeployed mooring.*.yaml siblings found in connected repos
 
+	deployLogs    *deploylog.Store        // per-app deploy logs (nil: deploys keep none)
+	deployLogText func(string) string     // credential-pattern masking of deploy lines (nil: stored secrets only)
+	deployLogSeam func(step, line string) // test seam: called at every deployMasker build ("build"; the log's, the journal's and the text maskers'), at the steps of saving a deploy line ("cut", "line") and in publishDeployMasks between the values and the epoch ("publish"); a test makes one panic or holds the database there
+	// deployMaskEpoch moves each time a deploy publishes the values of the env it has read (publishDeployMasks):
+	// every deploy masker then takes them in on its next line.
+	deployMaskEpoch atomic.Uint64
+	// deployMaskMu guards deployMaskPub: per app, the secret values (deploySecretValues) of the env its running
+	// deploy has read (publishDeployMasks), since that deploy began (resetDeployMasks).
+	// Intentional: an app's entry lives only while its deploy runs. Each deploy entry point (the dashboard's deploy
+	// and rollback, runAPIDeploy, autoDeploy, previewDeploy) drops it with a resetDeployMasks deferred before the
+	// deploy, so it runs last, after a panic too: once the deploy's audit entry, warnings and alert are written,
+	// masked with it. beginDeployLog drops a leftover when a deploy begins.
+	deployMaskMu  sync.Mutex
+	deployMaskPub map[string][]string
+
 	securityLogs    SecurityLogs                      // security-log search/export/status (nil when off)
 	detections      siem.DetectionService             // Detections/Rules pages (nil when detection is off)
 	detectReporter  siem.Reporter                     // where the app /ops alerts report (nil when detection is off)
@@ -374,6 +397,7 @@ func New(cfg *config.Config, d Deps) (*Server, error) {
 		logStreams:     make(chan struct{}, maxConcurrentLogStreams),
 	}
 	s.edgeDNSPlugins = d.EdgeDNSPlugins
+	s.deployLogs, s.deployLogText = d.DeployLogs, d.DeployLogText
 	if s.envStore != nil {
 		s.envStore.SetKeepVersions(EnvKeepVersions(s.gitStore)) // a preview keeps fewer env versions
 	}
@@ -844,6 +868,10 @@ func (s *Server) fullMux() *http.ServeMux {
 	mux.HandleFunc("POST /git/add-definition", capBody(loginBodyLimit, s.requirePerm("admin", s.requireCSRF(s.handleAddDefinition))))
 	mux.HandleFunc("GET /apps/{project}/git", s.requireAuth(s.withCSRFToken(s.handleGitGet)))
 	mux.HandleFunc("GET /apps/{project}/git/history", s.requireAuth(s.withCSRFToken(s.handleGitHistory)))
+	// A deploy's output, masked (deploylogs.go): for the roles that may deploy, as the live output is.
+	mux.HandleFunc("GET /apps/{project}/git/deploy-logs", s.requirePerm("deploy", s.withCSRFToken(s.handleDeployLogs)))
+	mux.HandleFunc("GET /apps/{project}/git/deploy-logs/{id}", s.requirePerm("deploy", s.withCSRFToken(s.handleDeployLog)))
+	mux.HandleFunc("GET /apps/{project}/git/deploy-logs/{id}/download", s.requirePerm("deploy", s.handleDeployLogDownload))
 	mux.HandleFunc("GET /apps/{project}/git/connection", s.requireAuth(s.withCSRFToken(s.handleGitConnection)))
 	mux.HandleFunc("GET /apps/{project}/git/automation", s.requireAuth(s.withCSRFToken(s.handleGitAutomation)))
 	mux.HandleFunc("POST /apps/{project}/git", capBody(64<<10, s.requirePerm("admin", s.requireCSRF(s.handleGitSave))))
@@ -1076,6 +1104,17 @@ func (s *Server) auditDeny(r *http.Request, peer, client netip.Addr, why string)
 	}
 	_ = s.audit.Log(r.Context(), audit.Event{
 		IP: peer.String(), Action: "allowlist_deny", Outcome: audit.Deny, Level: audit.Security,
-		Target: r.URL.Path, Detail: "resolved client " + client.String() + why + note, UA: r.UserAgent(),
+		Target: denyTarget(r.URL.Path), Detail: "resolved client " + client.String() + why + note, UA: r.UserAgent(),
 	})
+}
+
+// denyTarget is the target an allowlist denial of a request for path records: path, except for a path whose first
+// non-empty segment is "webhook" in any letter case, which is "/webhook/…", or "/webhook/pr/…" when its next
+// non-empty segment is "pr" in any letter case (webhookpath.Redact).
+// Intentional: what follows is dropped, not kept: it may be a webhook's URL token, which the database stores only as
+// a hash. The rule is wider than webhookPath on purpose: some denials (the edge listener's, a trusted proxy's) come
+// before the path is checked, and a delivery's path may arrive in another case or with an extra slash.
+func denyTarget(path string) string {
+	r, _ := webhookpath.Redact(path)
+	return r
 }

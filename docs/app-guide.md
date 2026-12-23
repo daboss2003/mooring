@@ -735,6 +735,9 @@ deploy log shows them in this order:
 - There is no automatic rollback. To go back, use the deploy history; see
   [deploy from Git](./gitops.md).
 - Services are built on the server. A build has 45 minutes.
+- The output of the last 5 deploys is kept. To read the output of a failed deploy, open the app's
+  **Repository** page, then **Deploy logs**, or run `sudo mooring deploy-logs <app>` on the server
+  ([deploy logs](./gitops.md#deploy-logs)).
 
 `mooring validate` runs the checks of step 1 and the compose and route checks. Stored secret
 values, other apps' hostnames and ports, certificates and the build are checked only at deploy.

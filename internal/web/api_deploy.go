@@ -168,7 +168,7 @@ func (s *Server) handleAPIDeploy(w http.ResponseWriter, r *http.Request) {
 		defer s.gitDeploy.Release()
 		defer func() {
 			if rec := recover(); rec != nil { // a deploy is driven by untrusted repo content
-				s.log.Error("api deploy panic recovered", "project", project, "via", actor, "panic", rec)
+				s.logDeployPanic("api deploy", project, rec, "via", actor) // its type and stack: the value may quote the repository
 			}
 		}()
 		dctx, cancel := context.WithTimeout(context.Background(), s.repoDeployTimeout())
@@ -268,17 +268,20 @@ func (s *Server) planAPIDeploy(ctx context.Context, project, actor string) apiDe
 // caller holds the gitDeploy gate.
 func (s *Server) runAPIDeploy(ctx context.Context, cfg gitstore.Config, sha, actor, ip string) {
 	project := cfg.Project
-	onLine := func(line string) { s.log.Info("git api deploy", "project", project, "via", actor, "line", line) }
+	defer s.resetDeployMasks(project) // first, so it runs last: after the audit entry, and after a panic
+	onLine := s.deployJournal("git api deploy", []string{project}, "project", project, "via", actor)
 	// Always paced, like every automatic deploy.
 	problems, err := s.deployRepoApp(ctx, cfg, sha, "api", actor, false, false, onLine)
-	outcome, detail := deployVerdict(onLine, false, problems, err)
+	mask := s.deployTextMasker(project)
+	outcome, detail := deployVerdict(onLine, false, problems, err, mask)
 	switch {
 	case err != nil:
+		detail = mask(detail) // whole: audit.Log cuts it after
 		s.log.Warn("git api deploy failed", "project", project, "via", actor)
 	case len(problems) > 0:
-		s.log.Warn("git api deploy finished with problems", "project", project, "via", actor, "problems", deployProblemsText(problems))
+		s.log.Warn("git api deploy finished with problems", "project", project, "via", actor, "problems", deployProblemsText(problems, mask))
 	}
-	_ = s.audit.Log(context.Background(), audit.Event{Actor: actor, IP: ip, Action: "git_deploy", Target: project + "@" + shortSha(sha), Outcome: outcome, Level: audit.Security, Detail: detail})
+	s.auditDeployEnd(ctx, audit.Event{Actor: actor, IP: ip, Action: "git_deploy", Target: project + "@" + shortSha(sha), Outcome: outcome, Level: audit.Security, Detail: detail})
 }
 
 // pausedAfterRollback reports whether the app's API deploys are paused after a rollback: auto-deploy is off

@@ -337,8 +337,14 @@ sudo journalctl -u mooring | grep git_stderr
 
 ### The deploy button and the deploy log
 
+The output of the last 5 deploys of each app is kept: open the app's **Repository** page, then
+**Deploy logs**, or run `sudo mooring deploy-logs <app>` on the server
+([deploy logs](./gitops.md#deploy-logs)).
+
 | You see | Cause | Fix |
 |---|---|---|
+| `warning: this deploy's log is not saved: <error>` | Mooring could not start the deploy's log: `<data_dir>/deploy-logs` can't be written, or the disk is full. The deploy itself goes on. | Check that `/var/lib/mooring/deploy-logs` and the folders in it are owned by `mooring` with mode `0700` (`sudo ls -la /var/lib/mooring/deploy-logs`), and free disk space (`df -h /var/lib/mooring`). Each deploy tries again. |
+| A deploy that has ended is listed as `unfinished` in **Deploy logs** | Mooring stopped during the deploy, or the disk was full when the deploy ended and its end could not be recorded. The lines written before are kept. | Free disk space (`df -h /var/lib/mooring`). |
 | `Write plane unavailable: … Deploy is disabled.` | The server has under 900 MiB of RAM and swap together. | Add swap ([Small servers](./installation.md#small-servers)), then `sudo systemctl restart mooring`. |
 | `a deploy is already in progress — …` | One deploy runs at a time on the server. | Wait for it. **Deploy history** shows the result. |
 | A message with `mooring.yaml:<line>:<column>:` and a `hint` | The file is refused. | Fix the line, push, **Fetch now**, deploy again. Check first with `mooring validate`. |

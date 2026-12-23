@@ -11,6 +11,7 @@ import (
 
 	"github.com/daboss2003/mooring/internal/audit"
 	"github.com/daboss2003/mooring/internal/siem"
+	"github.com/daboss2003/mooring/internal/webhookpath"
 )
 
 // caddyAccess is the part of a Caddy access-log entry the SIEM keeps. Intentional: of the request
@@ -43,7 +44,8 @@ type caddyAccess struct {
 
 // EdgeAccess parses one Caddy access-log JSON line (logger http.log.access.*) into a
 // KindHTTPRequest event; IP is request.client_ip (the real client behind trusted proxies), else
-// remote_ip. ok is false for a line that isn't an access log entry.
+// remote_ip. A webhook path (webhookpath.Redact) is recorded redacted, with no query. ok is false
+// for a line that isn't an access log entry.
 func EdgeAccess(raw []byte, now time.Time) (siem.Event, bool) {
 	if !bytes.Contains(raw, []byte(`"http.log.access`)) {
 		return siem.Event{}, false // Caddy's other loggers (tls, admin, …) share the pipe
@@ -66,6 +68,12 @@ func EdgeAccess(raw []byte, now time.Time) (siem.Event, bool) {
 		e.IP = parseIP(r.RemoteIP)
 	}
 	path, query, _ := strings.Cut(r.URI, "?")
+	// Intentional: a webhook path is kept only as /webhook/… or /webhook/pr/…, on every host and without its query:
+	// what follows the prefix is a webhook's URL token (stored by Mooring only as a hash), and these events are
+	// searchable and archived for a year. An app's own /webhook/ paths lose their detail too.
+	if p, ok := webhookpath.Redact(path); ok {
+		path, query = p, ""
+	}
 	f := make(map[string]any, 12)
 	setStr(f, "method", r.Method)
 	setStr(f, "host", r.Host)

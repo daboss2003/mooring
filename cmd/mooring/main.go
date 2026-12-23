@@ -54,6 +54,10 @@ Definition file (mooring.yaml — same validation as the dashboard):
   secret import    Import a .env into an app's encrypted store (§7.9: classify,
                    literal-secret hard stop, by-reference; values from the file).
 
+Deploy logs (root; the last 5 deploys of each app, kept in <data_dir>/deploy-logs):
+  deploy-logs      List an app's deploy logs (deploy-logs APP), or print one
+                   (deploy-logs APP ID). No database or running service needed.
+
 Disaster recovery:
   restore          Restore Mooring's database from an encrypted backup archive
                    (.mbk). Run with the service stopped; needs the same master key.
@@ -106,6 +110,8 @@ func main() {
 		err = cmdInit(args)
 	case "secret":
 		err = cmdSecret(args)
+	case "deploy-logs":
+		err = cmdDeployLogs(args)
 	case "settings":
 		err = cmdSettings(args)
 	case "token":

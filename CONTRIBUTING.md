@@ -38,7 +38,8 @@ CI runs `scripts/security-gate.sh` on every push to `main` and every pull reques
 
 - `go vet`, `go build` and the tests, including the abuse tests (allowlist/XFF bypass,
   SSRF-to-metadata, the edge-editor abuse tests, the git checkout-time RCE tests, the setup-sandbox
-  escape test), and a short run of each fuzz target.
+  escape test), the deploy-log tests again with `-race` (they need cgo), and a short run of each
+  fuzz target.
 - `govulncheck` (no reachable vulnerability), `staticcheck` and `gosec` — clean. A `gosec` finding that
   is not a problem gets an inline `// #nosec Gxxx -- reason`.
 - `gitleaks` over the full history, and `trivy fs` with no High or Critical finding. A test value

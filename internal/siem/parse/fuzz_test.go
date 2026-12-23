@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/daboss2003/mooring/internal/webhookpath"
 )
 
 func FuzzAppLine(f *testing.F) {
@@ -41,6 +43,8 @@ func FuzzEdgeAccess(f *testing.F) {
 	f.Add([]byte(`{"logger":"http.log.access.x","request":{"headers":{"User-Agent":[""]},"uri":"?"}}`))
 	f.Add([]byte(`{"logger":"http.log.access.x","request":{"headers":{"Sec-Fetch-Site":[" Cross-Site "]}}}`))
 	f.Add([]byte(`{"logger":"http.log.access.x","request":{"headers":{"Sec-Fetch-Site":["evil<script>","none"]}}}`))
+	f.Add(caddyAccessLine(1795440881.5, "mooring.example.com", "//WebHook//pR/"+hookToken+"?t="+hookToken, 401))
+	f.Add([]byte(`{"logger":"http.log.access","request":{"method":"POST","host":"h","uri":"/webhook?x"}}`))
 	allowed := map[string]bool{"method": true, "host": true, "path": true, "query": true, "proto": true, "status": true,
 		"dur_ms": true, "size": true, "bytes_read": true, "ua": true, "sni": true, "user_id": true, "fetch_site": true}
 	now := time.Unix(1795440881, 0)
@@ -61,6 +65,12 @@ func FuzzEdgeAccess(f *testing.F) {
 		}
 		if d := e.TS.Sub(now); d > window || d < -window {
 			t.Fatalf("TS %v outside the window", e.TS)
+		}
+		// A webhook path is stored only as its redaction, without a query: no URL token is kept.
+		if p, has := e.F["path"].(string); has {
+			if r, hook := webhookpath.Redact(p); hook && (r != p || e.F["query"] != nil) {
+				t.Fatalf("webhook path stored as %q (query %v)", p, e.F["query"])
+			}
 		}
 	})
 }

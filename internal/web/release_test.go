@@ -854,7 +854,8 @@ func TestReleaseDeps(t *testing.T) {
 // of what was left out between them.
 func TestReleaseOutputIsBounded(t *testing.T) {
 	var got []string
-	out := &releaseOutput{onLine: func(l string) { got = append(got, l) }}
+	noMask := func(l string) string { return l }
+	out := &releaseOutput{onLine: func(l string) { got = append(got, l) }, mask: noMask}
 	long := strings.Repeat("x", 10_000)
 	total := releaseLogHead + releaseLogTail + 1500
 	for i := 1; i <= total; i++ {
@@ -879,7 +880,7 @@ func TestReleaseOutputIsBounded(t *testing.T) {
 		}
 	}
 	got = nil
-	short := &releaseOutput{onLine: func(l string) { got = append(got, l) }}
+	short := &releaseOutput{onLine: func(l string) { got = append(got, l) }, mask: noMask}
 	short.add("one\r\ntwo")
 	short.flush()
 	if !slices.Equal(got, []string{"release: one  two"}) {

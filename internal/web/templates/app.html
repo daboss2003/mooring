@@ -96,6 +96,7 @@
         <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
         <button type="submit" class="btn btn-sm">Check for updates</button>
       </form>
+      {{if and $.CanDeploy (not $.Protected)}}<a href="/apps/{{pathEscape .Project}}/git/deploy-logs" class="btn btn-sm btn-ghost">Deploy logs</a>{{end}}
       {{if and (not .WriteDisabledReason) (not $.Protected)}}
       {{if and (or (eq .UpdateState "update_available") (eq .UpdateState "history_rewritten")) .StagedCommit}}
       <button type="button" class="btn btn-sm btn-primary lc-btn" data-lc-confirm="Deploy commit {{.StagedCommit}} to {{.Project}}?" data-lc-url="/apps/{{pathEscape .Project}}/git/deploy?sha={{.StagedCommit}}">Deploy update</button>

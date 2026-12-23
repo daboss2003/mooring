@@ -121,6 +121,7 @@
 <nav class="subnav">
   <a href="/apps/{{pathEscape .Project}}/git"{{if eq .Tab "overview"}} class="active"{{end}}>Overview</a>
   <a href="/apps/{{pathEscape .Project}}/git/history"{{if eq .Tab "history"}} class="active"{{end}}>Deploy history</a>
+  {{if .CanDeploy}}<a href="/apps/{{pathEscape .Project}}/git/deploy-logs"{{if eq .Tab "deploylogs"}} class="active"{{end}}>Deploy logs</a>{{end}}
   <a href="/apps/{{pathEscape .Project}}/git/connection"{{if eq .Tab "connection"}} class="active"{{end}}>Connection</a>
   <a href="/apps/{{pathEscape .Project}}/git/automation"{{if eq .Tab "automation"}} class="active"{{end}}>Automation</a>
 </nav>

@@ -54,8 +54,9 @@ type Supervisor struct {
 	// so nothing here affects error visibility.
 	AccessLine func(line []byte)
 	// Stderr receives Caddy's own logs and errors (nil = os.Stderr → journald). Serve passes a
-	// NewRedactWriter so the dns01 tokens Caddy echoes when it refuses a provider config never reach the
-	// journal. A writer with a Flush() error method is flushed when the child exits.
+	// NewRedactWriter so the dns01 tokens Caddy echoes when it refuses a provider config, and the webhook
+	// URL tokens in the request paths and URLs it logs, never reach the journal. A writer with a Flush()
+	// error method is flushed when the child exits.
 	Stderr io.Writer
 	// OnLaunch, when set, runs (in its own goroutine) each time a Caddy child has been started. A
 	// (re)launched child boots on InitialCfg — the route-less base — so the owner must push the full

@@ -2,6 +2,7 @@ package audit
 
 import (
 	"context"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -96,6 +97,23 @@ func TestSinkCalledWhenInsertFails(t *testing.T) {
 	got := rec.all()
 	if len(got) != 1 || got[0].e.Action != "login" || got[0].e.UA != "x" {
 		t.Fatalf("sink after a failed insert got %+v, want the login event", got)
+	}
+}
+
+// A failed insert is logged with the event's target, so a missing row (a deploy's entry) says which app it was.
+func TestFailedInsertLogsTheTarget(t *testing.T) {
+	db := openDB(t)
+	var logs strings.Builder
+	l := New(db, slog.New(slog.NewTextHandler(&logs, nil)))
+	if _, err := db.Exec(`DROP TABLE events`); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Log(context.Background(), Event{Action: "git_deploy", Target: "shop@0123456789ab", Level: Security}); err == nil {
+		t.Fatal("Log must return the insert error")
+	}
+	out := logs.String()
+	if !strings.Contains(out, "audit write failed") || !strings.Contains(out, "target=shop@0123456789ab") {
+		t.Fatalf("log of the failed insert = %q, want the target", out)
 	}
 }
 

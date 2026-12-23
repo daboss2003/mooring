@@ -9,6 +9,7 @@ import (
 
 	"github.com/daboss2003/mooring/internal/alert"
 	"github.com/daboss2003/mooring/internal/edgemetrics"
+	"github.com/daboss2003/mooring/internal/webhookpath"
 )
 
 // Alerter is the subset of the alert store the collector needs (enqueue an infra alert). Kept as an
@@ -75,9 +76,13 @@ func (c *Collector) IngestRecord(rec edgemetrics.AccessRecord) {
 		return // no route serves this host — unattributed (e.g. a bogus-Host 404)
 	}
 	now := c.now()
+	// Intentional: a webhook path is recorded as /webhook/… or /webhook/pr/…, on every host, as the security logs
+	// record it: what follows the prefix is a webhook's URL token, and the Errors page is open to every role. The
+	// route above is still chosen on the full path.
+	path, _ := webhookpath.Redact(rec.Path)
 	c.store.Record(Entry{
 		At: now, App: key.App, Service: key.Service, Host: host, Prefix: prefix,
-		Method: rec.Method, Path: rec.Path, Status: rec.Status, RemoteIP: rec.RemoteIP, DurMs: rec.DurMs,
+		Method: rec.Method, Path: path, Status: rec.Status, RemoteIP: rec.RemoteIP, DurMs: rec.DurMs,
 	})
 	if rec.Status >= 500 {
 		c.noteServerError(RouteKey(key.App, host, prefix), key.App, key.Service, host, prefix, now)

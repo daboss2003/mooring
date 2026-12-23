@@ -57,6 +57,8 @@ type envSnapshot struct {
 	read    bool
 	entries map[string]envstore.Entry
 	err     error
+	// onRead, when set, is handed the entries of the store's read, once, right after a read that succeeded.
+	onRead func([]envstore.Entry)
 }
 
 func (s *Server) newEnvSnapshot(project string) *envSnapshot {
@@ -75,6 +77,9 @@ func (e *envSnapshot) get(name string) (envstore.Entry, bool, error) {
 			e.entries = make(map[string]envstore.Entry, len(cur))
 			for _, en := range cur {
 				e.entries[en.Key] = en
+			}
+			if e.onRead != nil {
+				e.onRead(cur)
 			}
 		}
 	}
@@ -761,6 +766,9 @@ func (e *textErr) Unwrap() error { return e.err }
 // (cert_bindings sync is a follow-on — it integrates with the edge cert issuance.)
 func (s *Server) materializeManaged(ctx context.Context, repo *git.Repo, sha, rd, project string, def *definition.Definition) error {
 	snap := s.newEnvSnapshot(project) // the store read once for every file below
+	// The deploy's masks (its log, Mooring's log) take in what the files below are filled in from, before any
+	// later line can show it: the store may have changed since the deploy read its env.
+	snap.onRead = func(cur []envstore.Entry) { s.publishDeployMasks(project, cur) }
 	names := make([]string, 0, len(def.Spec.Compose.Services))
 	for n := range def.Spec.Compose.Services {
 		names = append(names, n)

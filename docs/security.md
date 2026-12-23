@@ -107,8 +107,8 @@ Each state-changing route requires a role. The check runs on the server after au
 | Role | Can |
 |---|---|
 | `owner` | Everything, including revealing secrets, deleting apps, backups, setup scripts, revoking API tokens, the [dashboard settings](#dashboard-settings) and restarting Mooring from them. |
-| `deployer` | Deploy, roll back, start and stop, edit env, config files, scaling and alert channels. |
-| `viewer` | Read only. |
+| `deployer` | Deploy, roll back, start and stop, read the deploy logs, edit env, config files, scaling and alert channels. |
+| `viewer` | Read only, except the deploy logs. |
 
 Deleting an app also requires the owner's password again, and a TOTP code when the owner has one.
 
@@ -165,7 +165,7 @@ Sign-ins, lockouts, allowlist and role denials, config reloads, deploys, secret 
 
 | Rule | Value |
 |---|---|
-| Request refused by the allowlist | One `allowlist_deny` event, with the path as target and the resolved client address in the detail. |
+| Request refused by the allowlist | One `allowlist_deny` event, with the path as target and the resolved client address in the detail. A path whose first segment is `webhook`, in any letter case and with extra slashes ignored, is recorded as `/webhook/…`, or `/webhook/pr/…` when its next segment is `pr`: the rest of the path, which can be a webhook URL token, is not recorded. |
 | `allowlist_deny` events | 5 per minute per address (an IPv6 /48 counts as one address), and 60 per minute in total. A request over a limit gets the same `404` and no event. |
 | Webhook calls with an unknown token | Their `git_webhook` events (`unknown token`) count against the same two limits. |
 | Other refused webhook calls from outside `ip_allowlist` | `git_webhook` events for a bad signature, a replayed nonce and previews not enabled count against the same two limits. |
@@ -173,6 +173,7 @@ Sign-ins, lockouts, allowlist and role denials, config reloads, deploys, secret 
 | Other events | Events caused from inside `ip_allowlist`, except the two kinds in the first rows, and events of a caller whose token verified are all recorded. |
 | Last event before a limit | Its detail ends with `more from this address are not recorded for up to a minute`, or `more refused requests from outside ip_allowlist are not recorded for up to a minute`. |
 | Long text | A target over 256 bytes and a detail over 1024 bytes are cut and end in `…[cut]`. |
+| End of a git deploy | The `git_deploy` and `version_rollback` events written when a dashboard, rollback or API deploy ends wait at most 5 seconds for the database. An event not written in time is missing from the `events` table, and Mooring's log has `audit write failed` at level `ERROR`, with the event's action and target (`<app>@<commit>`). The event still goes to the [security logs](./security-logs.md) when they are on. |
 
 ## Configuration file
 
@@ -232,7 +233,8 @@ The Settings page and `sudo mooring settings` set the `config.yaml` keys listed 
 | Reveal is explicit | Showing an env secret is an owner-only `POST` that returns `text/plain` with `Cache-Control: no-store` and writes an audit event. |
 | Secrets passed to containers | For each `docker compose` command Mooring writes a `0600` file under `<data_dir>/envfiles`, passes it with `--env-file`, then removes it. It holds the app's stored values, or, for an app with none, a byte-for-byte copy of the run dir's `.env`, read once. With neither, the file is `/dev/null`. Compose never reads the run dir's `.env` itself. Mooring refuses a `.env` that is a symbolic link, not a regular file, or larger than 1 MiB, and `.env` values larger than 1 MiB each or 4 MiB together once their variables are filled in, as Mooring reads the file, as Docker Compose reads it and read line by line. It also refuses a `.env` whose `${NAME:-…}`-style references would make Docker Compose read more than 1 MiB of it again or copy more than 64 MiB, each `$` that starts a variable and each `$$` counted as 64 bytes ([work limits](./config-files-and-secrets.md#work-limits)), and a `.env` with more than 16384 comment lines in a row. A deploy checks these before it stops a container or checks out the commit. Mooring's reads of the run dir's `.env` take at most 1 MiB and follow no link. Files a killed Mooring left in `envfiles` are removed at start. See [the `.env` file in the app's directory](./config-files-and-secrets.md#the-env-file-in-the-apps-directory). |
 | Tamper check on stored definitions | Each stored `mooring.yaml` version carries an HMAC-SHA256 keyed from the master key over the YAML and its commit. A row that fails the check is not used for a deploy or rollback. |
-| Webhook tokens | The database stores a hash of the URL token. The signing secret is encrypted. |
+| Webhook tokens | The database stores a hash of the URL token. The signing secret is encrypted. An `allowlist_deny` event for a webhook path, a security-log `http.request` event, an [Errors](./errors.md) page entry and Caddy's own error lines in Mooring's log record such a path as `/webhook/…` or `/webhook/pr/…`, without the token. Audit events, security-log events and archives, and lines in Mooring's log (`journalctl -u mooring`), written by versions before 0.39.0 can hold a webhook URL token; **Rotate webhook** ([Turn on auto-deploy and the webhook](./gitops.md#turn-on-auto-deploy-and-the-webhook)) issues a new URL, and the old token stops working. |
+| Deploy logs | The output of the last 5 git deploys of each app is kept in `<data_dir>/deploy-logs/<app>/`, not encrypted: folders `0700`, files `0600`, owned by `mooring`. Before a line is written, the app's secret values, its plain env values that look like a secret, and credential-shaped text are replaced with `[redacted]`; a value shorter than 6 characters is not. The values masked are the ones the deploy read for the env file, the secret files and the config files, so secrets the deploy creates (`generate:`) are masked too. The error or problems text of a git deploy is masked the same way in the audit log, in Mooring's log and in the `deploy_problems` alert. The value of a pair whose key names personal data is hashed (`email=…`) or replaced with `[redacted]` (`location=…`) by the built-in lists of the [security logs](./security-logs.md#personal-data); the `security_logs.pii` lists do not apply to deploy logs. In the dashboard the logs need the `deploy` permission (`owner`, `deployer`); a `viewer` does not see the **Deploy logs** tab or the link to it and gets `403`. Each view and download is an audit event (`deploy_log_view`, `deploy_log_download`). The output a running deploy streams to the dashboard is not masked, except the lines of the release command. See [Deploy logs](./gitops.md#deploy-logs). |
 | CLI input | `hash-password` reads the password from the terminal, not from an argument. |
 
 Rendered config files, secret files and certificate copies inside an app's run dir are mode `0644`, so that the container's own user can read them. The run dir and its parent are `0700` and owned by `mooring`.
@@ -615,7 +617,7 @@ App volume backups are off by default (`backups.enabled`). See [Backup and recov
 | Artifacts | Per architecture a `.tar.gz`, a `.deb` and an `.rpm`, plus `checksums.txt`. |
 | Signature | `checksums.txt` has a detached GPG signature (`checksums.txt.sig`). |
 | APT repository | Built from the release's `.deb` files and signed with the same GPG key. |
-| Security gate | `scripts/security-gate.sh` runs `go vet`, `go build`, `go test ./...`, a short fuzz pass on each fuzz target, and the scanners `govulncheck`, `staticcheck`, `gosec`, `gitleaks` (full history) and `trivy fs`. The `ci` workflow runs it on every push to `main` and every pull request; the maintainer also runs it before each release. |
+| Security gate | `scripts/security-gate.sh` runs `go vet`, `go build`, `go test ./...`, the deploy-log tests again with the race detector (`go test -race`), a short fuzz pass on each fuzz target, and the scanners `govulncheck`, `staticcheck`, `gosec`, `gitleaks` (full history) and `trivy fs`. The `ci` workflow runs it on every push to `main` and every pull request; the maintainer also runs it before each release. |
 | External scanners | CI installs each scanner at a pinned version (the downloaded `gitleaks` and `trivy` archives are checked against their SHA-256). Run locally, the gate reports a missing scanner as skipped. |
 | Workflow actions | Both workflows reference every GitHub Action by commit, not by tag. |
 
@@ -648,6 +650,7 @@ sha256sum --check --ignore-missing checksums.txt
 - `compose_validation.mode: review` and `MOORING_DEV_INSECURE_PERMS=1` each turn off a check described on this page.
 - The integrity check of the dashboard settings detects a changed version, not a removed one. Someone who can write `mooring.db` can delete the newest versions, and the newest one left that verifies is then in force.
 - `settings_lock` limits the Settings page only. Root on the server changes every dashboard setting with `mooring settings`.
+- Deploy logs mask the values Mooring knows and credential-shaped text. A secret value shorter than 6 characters, one printed in another form (base64, or broken over two lines), and a credential that matches no pattern are written as they are. So are a stored value longer than 64 KiB (for a value of several lines, a line longer than 64 KiB) and the content of a stored file (base64) that is not text; the base64 form is masked. Docker's output lines reach Mooring cut at 8 KiB, before masking: a secret that the cut splits keeps its start in the log and in the lines webhook, API and PR preview deploys write to Mooring's log. The logs keep what build steps print until the app's next 5 deploys replace them.
 - Mooring's size and work limits on a `.env` copy and on a compose file follow its own reading and Docker Compose v5.6's (compose-go v2.16.1). Another Compose version can read the file differently. A `docker compose` process that uses too much memory is killed alone, with `OOMPolicy=continue`.
 
 ## Reporting a vulnerability

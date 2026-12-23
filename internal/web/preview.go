@@ -442,16 +442,14 @@ func (s *Server) handlePRWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		defer func() {
 			if rec := recover(); rec != nil { // a webhook processes untrusted input — never crash on it
-				s.log.Error("preview webhook panic recovered", "base", base, "pr", ev.Number, "panic", rec)
+				// Its type and stack: the value may quote the pull request's content.
+				s.logDeployPanic("preview webhook", base, rec, "pr", ev.Number)
 			}
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), s.repoDeployTimeout())
 		defer cancel()
-		onLine := func(l string) { s.log.Info("preview", "base", base, "pr", ev.Number, "line", l) }
 		if open {
-			if err := s.createOrUpdatePreview(ctx, base, ev.Number, onLine); err != nil {
-				s.log.Warn("preview deploy failed", "base", base, "pr", ev.Number, "err", err)
-			}
+			s.previewDeploy(ctx, base, ev.Number)
 		} else { // closed — teardownApp takes the docker gate itself
 			if err := s.teardownPreview(ctx, base, ev.Number); err != nil {
 				s.log.Warn("preview teardown failed", "base", base, "pr", ev.Number, "err", err)

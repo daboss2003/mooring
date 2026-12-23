@@ -33,6 +33,12 @@ hr "In-repo gates (always run; fail-closed)"
 run "go vet ./..."            go vet ./...
 run "go build ./..."          go build ./...
 run "go test ./..."           go test ./... -count=1
+# The deploy-log masker runs on several goroutines at once (the deploy's own and docker's output readers): these
+# tests run again under the race detector, which catches unsynchronised access the tests alone can't see. The test
+# names in internal/web/deploylogs_*_test.go match this pattern.
+deploylog_race='Deploy(Log|Mask|Journal|Problems|Audit|SecretValues|Line|Text)|MaskDeployText|PreviewDeployError|PreviewJournal|StoreEnvEntries|ResetDeployMasks'
+run "go test -race (deploy logs)"         go test -race -count=1 ./internal/deploylog/
+run "go test -race (deploy-log masking)"  go test -race -count=1 -run "$deploylog_race" ./internal/web/ ./cmd/mooring/
 
 hr "Phase-3 fuzz smoke (${FUZZTIME} each; zero panics/OOM/hangs)"
 fuzz() { # fuzz <pkg> <FuzzName>
@@ -70,6 +76,7 @@ fuzz internal/edge        FuzzCaddySums
 fuzz internal/edge        FuzzCaddySumsSigned
 fuzz internal/edge        FuzzRenderRedirect
 fuzz internal/edge        FuzzRenderAPIDeploy
+fuzz internal/edge        FuzzRedactWriterWebhookPaths
 fuzz internal/yamldiag    FuzzExplain
 fuzz internal/settingsstore FuzzVerify
 fuzz internal/config      FuzzEffective

@@ -1,0 +1,34 @@
+{{template "top" .}}
+{{template "nav" .}}
+<main class="wrap">
+  {{with .Git}}
+  {{$proj := .Project}}
+  <p><a href="/apps/{{pathEscape $proj}}/git/deploy-logs">← Deploy logs</a></p>
+  {{with .DeployLog}}
+  <h1>Deploy log {{.ID}} — {{$proj}}</h1>
+  {{end}}
+  {{template "git_subnav" .}}
+  {{with .DeployLog}}
+  <section class="panel">
+    <div class="table-scroll"><table class="grid"><tbody>
+      <tr><td>Started</td><td class="mono">{{.Started}}</td></tr>
+      <tr><td>Trigger</td><td>{{.Trigger}}</td></tr>
+      <tr><td>By</td><td>{{.By}}</td></tr>
+      <tr><td>Commit</td><td class="mono">{{.FullCommit}}</td></tr>
+      <tr><td>Result</td><td><span class="pill {{.ResultClass}}">{{.Result}}</span></td></tr>
+      {{if .Error}}<tr><td>Error</td><td class="health-unhealthy wrap-cell">{{.Error}}</td></tr>{{end}}
+      <tr><td>Duration</td><td class="mono">{{.Duration}}</td></tr>
+      <tr><td>Lines</td><td class="mono">{{.Lines}}</td></tr>
+      <tr><td>Left out</td><td>{{if .LeftOut}}{{.LeftOut}} lines from the middle of the log{{else}}none{{end}}</td></tr>
+      <tr><td>Size</td><td class="mono">{{.Size}}</td></tr>
+    </tbody></table></div>
+  </section>
+  <section class="panel">
+    <h2><span>Output</span> <a class="btn btn-sm btn-ghost" href="/apps/{{pathEscape $proj}}/git/deploy-logs/{{.ID}}/download">Download</a></h2>
+    {{if .Cut}}<p class="muted small">The log is longer than this page shows. Download it to read all of it.</p>{{end}}
+    <pre class="stream mono">{{.Text}}</pre>
+  </section>
+  {{end}}
+  {{end}}
+</main>
+{{template "bottom" .}}

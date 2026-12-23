@@ -548,17 +548,21 @@ const deployProblemsKind = "deploy_problems"
 // reportDeployProblems streams one "⚠ <service>: <reason>" line per rollout problem and raises the app's
 // WARNING deploy_problems alert.
 func (s *Server) reportDeployProblems(slug string, problems []rolloutProblem, onLine func(string)) {
+	// Each reason and the alert's summary (it goes out to the notification channels) are masked whole, then cut:
+	// a secret at the cut can't keep its start.
+	mask := s.deployTextMasker(slug)
 	for _, p := range problems {
-		onLine("⚠ " + p.Service + ": " + deployText(p.Reason, 500))
+		onLine("⚠ " + p.Service + ": " + deployText(mask(p.Reason), 500))
 	}
 	if s.alertStore == nil {
 		return
 	}
+	summary := slug + " deployed with problems: " + deployProblemsText(problems, mask)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = s.alertStore.EnqueueInfra(ctx, alert.Outbox{
 		Target: slug, Kind: deployProblemsKind, Level: alert.LevelWarning, Transition: "firing",
-		Summary:   slug + " deployed with problems: " + deployProblemsText(problems),
+		Summary:   summary,
 		DedupeKey: "deploy:" + slug,
 	})
 }
@@ -585,13 +589,18 @@ func (s *Server) resolveDeployProblems(slug string) {
 	})
 }
 
-// deployProblemsText is a one-line, bounded list of rollout problems: "<service>: <reason>; …".
-func deployProblemsText(problems []rolloutProblem) string {
+// deployProblemsText is problems as one line, "<service>: <reason>; …", masked whole with mask, then cut to 1000
+// bytes. mask must not be nil at a production call site; nil (tests only) is no masking.
+func deployProblemsText(problems []rolloutProblem, mask func(string) string) string {
 	parts := make([]string, 0, len(problems))
 	for _, p := range problems {
 		parts = append(parts, p.Service+": "+p.Reason)
 	}
-	return deployText(strings.Join(parts, "; "), 1000)
+	text := strings.Join(parts, "; ")
+	if mask != nil {
+		text = mask(text)
+	}
+	return deployText(text, 1000)
 }
 
 // deployText flattens s onto one line and bounds it to max bytes (cut on a rune boundary).
@@ -612,8 +621,9 @@ func deployText(s string, max int) string {
 }
 
 // deployVerdict writes a deploy stream's last line — "[failed: …]", "[done — deployed with problems]" or
-// "[done]" — and returns the audit outcome and detail for it.
-func deployVerdict(emit func(string), atOnce bool, problems []rolloutProblem, err error) (audit.Outcome, string) {
+// "[done]" — and returns the audit outcome and detail for it. The problems text is masked with mask
+// (deployProblemsText); a failure's detail is its error as it is, for the caller to mask whole.
+func deployVerdict(emit func(string), atOnce bool, problems []rolloutProblem, err error, mask func(string) string) (audit.Outcome, string) {
 	outcome, detail := audit.OK, ""
 	switch {
 	case err != nil:
@@ -621,7 +631,7 @@ func deployVerdict(emit func(string), atOnce bool, problems []rolloutProblem, er
 		outcome, detail = audit.Error, err.Error()
 	case len(problems) > 0:
 		emit("\n[done — deployed with problems]")
-		detail = "deployed with problems: " + deployProblemsText(problems)
+		detail = "deployed with problems: " + deployProblemsText(problems, mask)
 	default:
 		emit("\n[done]")
 	}

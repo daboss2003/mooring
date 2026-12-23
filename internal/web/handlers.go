@@ -126,6 +126,9 @@ type tmplData struct {
 	// CanAdmin is the session's role allowing admin actions (the owner): the shell's owner-only
 	// links. render sets it from the request's session; a handler's value is ignored.
 	CanAdmin bool
+	// CanDeploy is the session's role allowing deploys (owner, deployer): the links to pages only those roles
+	// may open (deploy logs). render sets it, and Git.CanDeploy, from the request's session.
+	CanDeploy bool
 
 	// SettingsRefresh: the page reloads /settings after 10 s (the Restart Mooring page).
 	SettingsRefresh bool
@@ -389,6 +392,10 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, dat
 	}
 	// From the live users on every render, so a reload that changes a role applies on the next page.
 	data.CanAdmin = s.canAdmin(sessionUser(r))
+	data.CanDeploy = s.canDeploy(sessionUser(r))
+	if data.Git != nil {
+		data.Git.CanDeploy = data.CanDeploy
+	}
 	var buf bytes.Buffer
 	if err := s.templates.ExecuteTemplate(&buf, name, data); err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -399,6 +406,17 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, dat
 	// page) must not be retained by the browser bfcache or any cache (review #19).
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = buf.WriteTo(w)
+}
+
+// canDeploy reports whether username's role may deploy (owner, deployer), from the live users, as
+// requirePerm("deploy") decides (render's tmplData.CanDeploy).
+func (s *Server) canDeploy(username string) bool {
+	sec := s.security()
+	if sec == nil {
+		return false
+	}
+	role, ok := sec.role(username)
+	return ok && role.Can("deploy")
 }
 
 // renderPartial renders a named {{define}} block (a fragment for live polling).

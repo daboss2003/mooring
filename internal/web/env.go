@@ -1293,14 +1293,29 @@ func (s *Server) composeEnv(app *monitor.App) compose.Env {
 // read is a map holding only envStoreErrorKey, with why: mergeEnv turns it into an env every compose call
 // refuses (renderEnvFile), so nothing runs with the .env values alone, without the app's stored variables.
 func (s *Server) storeEnv(project string) map[string]string {
+	env, _ := s.storeEnvEntries(project)
+	return env
+}
+
+// storeEnvEntries is storeEnv and the stored entries it was rendered from, from one read of the store: nil
+// entries when the store can't be read or has none.
+func (s *Server) storeEnvEntries(project string) (map[string]string, []envstore.Entry) {
 	if s.envStore == nil {
-		return nil
+		return nil, nil
 	}
-	rendered, err := s.envStore.Render(project)
+	entries, _, err := s.envStore.Current(project)
 	if err != nil {
-		return map[string]string{envStoreErrorKey: s.envStoreReadProblem(project, err)}
+		return map[string]string{envStoreErrorKey: s.envStoreReadProblem(project, err)}, nil
 	}
-	return rendered
+	// As envstore.Render renders them.
+	rendered := make(map[string]string, len(entries))
+	for _, e := range entries {
+		rendered[e.Key] = e.Value.Reveal()
+	}
+	if len(entries) == 0 {
+		entries = nil
+	}
+	return rendered, entries
 }
 
 // mergeEnv builds the env compose interpolates the generated compose with — what the validator

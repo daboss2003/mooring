@@ -45,6 +45,7 @@ The same binary is the CLI (`mooring doctor`, `setup`, `config`, `validate`, `to
 | `/etc/mooring/config.yaml` | Server configuration. `config.yaml.last-good` is the file `mooring config edit` last replaced. |
 | `/var/lib/mooring` | State dir (`data_dir`). See [Data stores](#data-stores). |
 | `/var/lib/mooring/bin/caddy` | Caddy build with DNS provider plugins, downloaded when a base domain uses `dns01`. Used instead of the system `caddy` when present. |
+| `/var/lib/mooring/deploy-logs/<slug>/` | The app's last 5 [deploy logs](./gitops.md#deploy-logs): `<id>.log` and `<id>.json`. Files `0600`, folders `0700`. |
 | `/var/lib/mooring/compose/<slug>/docker-compose.yml` | The app's generated compose file. File `0600`, folders `0700`. Every `docker compose` command for the app uses this file and the app's run dir as project directory, both found from the app's name, never from container labels. |
 | `/var/lib/mooring-apps/<slug>` | One run dir per app: the files of the deployed commit, `.dockerignore` and `.mooring/`. The compose project directory. The apps dir is always `<data_dir>-apps`. |
 | `/var/lib/mooring-apps/<slug>/.mooring` | Generated Dockerfiles (`Dockerfile.<service>`) and their ignore files (`Dockerfile.<service>.dockerignore`), rendered config files, secret files, certificate copies, file digests. |
@@ -114,6 +115,8 @@ Every deploy runs the same function, whatever started it.
 | Pull request webhook | Creates or updates a preview app. Only with previews turned on. |
 
 The git poller (`git.poll_interval`, default 2m, only while a dashboard tab is focused) fetches and never deploys.
+
+Each line the deploy writes is saved, masked, to its [deploy log](./gitops.md#deploy-logs) from the start, a failure before step 1 included. When the log can't be started, the deploy goes on without it.
 
 Steps:
 
@@ -228,6 +231,7 @@ Everything is under the state dir (`/var/lib/mooring`), owned by `mooring`, mode
 | `envfiles/` | Text, `0600` | Env file of a running `docker compose` command (`<slug>-<digits>.env`): the app's stored env values, or a copy of its `.env`. Removed afterwards, and at start the files a killed Mooring left. |
 | `compose/<slug>/docker-compose.yml` | YAML, `0600` | Each app's generated compose file. Removed when the app is deleted. |
 | `compose/<slug>/problems.json` | JSON, `0600` | The rules a deploy checks that the app's deployed `mooring.yaml` breaks, and whether the app is blocked by them, or why the app can't be started (no usable compose file, a refused `.env`). Written at start and after each deploy; absent when there is no problem. Read by the app's page and `mooring doctor`. |
+| `deploy-logs/<slug>/` | Text and JSON, `0600` | The last 5 deploy logs of each app: `<id>.log`, the masked output, and `<id>.json`, its record. Removed when the app is deleted. |
 | `socket-proxy/`, `ntfy/`, `l4/` | Generated config | Compose files of Mooring's own projects and the `nginx` config. |
 | `bin/caddy` | Binary | See [Paths](#paths). |
 
@@ -324,6 +328,7 @@ Code is under `internal/`. `cmd/mooring` holds the CLI and `serve`.
 |---|---|
 | `eventlog` | Activity tab store. |
 | `servicelog` | Captured container output. |
+| `deploylog` | Deploy logs on disk: masking, the size cap, the last 5 per app. |
 | `siem` | Security logs: parse, redact, enrich, store, query, detect, respond, archive. |
 | `imagescan` | Trivy scans of images, checkouts and the server. |
 | `imageupdate` | Image update check. |
