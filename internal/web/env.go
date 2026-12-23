@@ -1,6 +1,8 @@
 package web
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,21 +50,42 @@ type fileSecretView struct {
 	Mode    string
 }
 
+// envPage is env.html's model: the shell, the environment, and what only this page shows.
+type envPage struct {
+	tmplData
+	// EnvFlagged is the keys of the plain variables whose values look like secrets (looksLikeSecret), for a
+	// warning: such a value is stored and shown in clear.
+	EnvFlagged []string
+	// EnvImport is set on the answer to an import that would change existing secrets and was not confirmed.
+	EnvImport *envImportConfirm
+}
+
+// envImportConfirm is the panel of an import that nothing was saved of because it would change existing secrets.
+type envImportConfirm struct {
+	Text string   // "This import would change these secrets: A, B (B stops being a secret). Nothing was saved."
+	Keys []string // the secrets it would change (envimport.DiffResult.Rotations), sent back as confirm_keys
+	// Changed: the import was confirmed, for another list (the environment changed after the panel was shown).
+	Changed bool
+}
+
 func (s *Server) handleEnvGet(w http.ResponseWriter, r *http.Request) {
 	if s.envStore == nil {
 		http.Error(w, "env store unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	project := r.PathValue("project")
+	s.renderEnvPage(w, r, http.StatusOK, s.envPageFor(r.PathValue("project")))
+}
+
+// envPageFor reads project's environment for its page.
+func (s *Server) envPageFor(project string) *envPage {
 	entries, version, err := s.envStore.Current(project)
-	data := tmplData{
+	p := &envPage{tmplData: tmplData{
 		Title:      "Env — " + project,
-		CSRFToken:  CSRFToken(r.Context()),
-		Username:   sessionUser(r),
 		Project:    project,
 		BackURL:    s.appBackURL(project),
 		EnvVersion: version,
-	}
+	}}
+	data := &p.tmplData
 	vs, _ := s.envStore.Versions(project)
 	data.EnvVersions = vs
 	if err != nil {
@@ -71,8 +95,7 @@ func (s *Server) handleEnvGet(w http.ResponseWriter, r *http.Request) {
 		if len(vs) > 0 {
 			data.EnvVersion = vs[0].Version
 		}
-		s.render(w, r, "env.html", data)
-		return
+		return p
 	}
 	var literals []string
 	for _, e := range entries {
@@ -81,16 +104,325 @@ func (s *Server) handleEnvGet(w http.ResponseWriter, r *http.Request) {
 		} else {
 			literals = append(literals, e.Key+"="+e.Value.Reveal())
 			data.EnvLiterals = append(data.EnvLiterals, envEntryView{Key: e.Key, Value: e.Value.Reveal()})
+			if looksLikeSecret(e.Key, e.Value.Reveal()) {
+				p.EnvFlagged = append(p.EnvFlagged, e.Key)
+			}
 		}
 	}
 	sort.Strings(literals)
+	sort.Strings(p.EnvFlagged)
 	data.EnvLiteralText = strings.Join(literals, "\n")
 	data.FileSecrets = s.fileSecretsForApp(project)
-	s.render(w, r, "env.html", data)
+	return p
+}
+
+// renderEnvPage renders env.html with status.
+func (s *Server) renderEnvPage(w http.ResponseWriter, r *http.Request, status int, p *envPage) {
+	// Intentional: the same shell backfill as render (handlers.go), which only takes tmplData; this page
+	// carries its own model beside it.
+	p.CSRFToken = CSRFToken(r.Context())
+	p.Username = sessionUser(r)
+	p.EdgeMode = string(s.cfg.Edge.Mode)
+	p.IdleTimeoutMs = s.Live().Session.IdleTimeout.D().Milliseconds()
+	p.UpdateBanner = s.updateBanner()
+	p.CanAdmin = s.canAdmin(p.Username)
+	var buf bytes.Buffer
+	if err := s.templates.ExecuteTemplate(&buf, "env.html", p); err != nil {
+		if s.log != nil {
+			s.log.Warn("env page: template failed", "err", err)
+		}
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = buf.WriteTo(w)
+}
+
+// looksLikeSecret reports whether value, given as the plain variable key, is one the import refuses as a plain
+// value (envimport.ValidateForIngest): the same rule as the single Add / update form (cfgfile.LiteralSecretLint).
+func looksLikeSecret(key, value string) bool {
+	return envimport.ValidateForIngest([]envimport.Entry{{Key: key, Value: secret.New(value)}}) != nil
+}
+
+// pastedSecretKeys is the keys of literals (the bulk edit's text) whose value is new or changed — not the
+// plain value cur holds for that key — and looks like a secret, sorted.
+// Intentional: a stored plain value left as it is in the text is not checked. It was saved before the check
+// existed; refusing it would refuse every bulk edit until it moved, and the page lists it in a warning.
+func pastedSecretKeys(cur []envstore.Entry, literals map[string]string) []string {
+	plain := make(map[string]string, len(cur))
+	for _, e := range cur {
+		if !e.Secret {
+			plain[e.Key] = e.Value.Reveal()
+		}
+	}
+	var out []string
+	for k, v := range literals {
+		if old, ok := plain[k]; ok && old == v {
+			continue
+		}
+		if looksLikeSecret(k, v) {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Intentional: the refusals of a pasted (bulk edit) or uploaded (import) .env text name lines, never a key, not
+// even one that is a variable name (owner's decision, 2026-12-22): a line that isn't NAME=value (a URL with a
+// password in it, a token pasted on its own, which compose.ParseEnvFile splits at its first "=") would carry a
+// secret into the answer as its "key". The single forms (Add, Secret) keep their own texts.
+
+// pastedSecretText is the bulk edit's refusal of the values of keys, keys of the text whose lines are lines
+// (envKeyLines): their lines, never a key or a value.
+func pastedSecretText(keys []string, lines map[string]int) string {
+	list, many := envLinesList(envLinesOfKeys(keys, lines))
+	if !many {
+		return "nothing saved: the value on " + list + " looks like a secret (a token, a key, or a URL with a password in it). Add it under Secrets instead, so it is stored encrypted and shown masked."
+	}
+	return "nothing saved: the values on " + list + " look like secrets (a token, a key, or a URL with a password in it). Add them under Secrets instead, so they are stored encrypted and shown masked."
+}
+
+// envLinesOfKeys is the lines (lines: envKeyLines) of keys, those that have one.
+func envLinesOfKeys(keys []string, lines map[string]int) []int {
+	var at []int
+	for _, k := range keys {
+		if n, ok := lines[k]; ok {
+			at = append(at, n)
+		}
+	}
+	return at
+}
+
+// envLinesShown is the most line numbers envLinesList lists.
+const envLinesShown = 10
+
+// envLinesList names the lines at (any order) for a refusal: "line 3", or "lines 3, 7" with the first
+// envLinesShown and how many more ("lines 1, …, 10 and 15 more"); many when there is more than one. No line at
+// all (never the case: every key of a text has one) is "a line".
+func envLinesList(at []int) (text string, many bool) {
+	at = slices.Clone(at)
+	slices.Sort(at)
+	at = slices.Compact(at)
+	switch len(at) {
+	case 0:
+		return "a line", false
+	case 1:
+		return "line " + strconv.Itoa(at[0]), false
+	}
+	shown := make([]string, 0, min(len(at), envLinesShown))
+	for _, n := range at[:min(len(at), envLinesShown)] {
+		shown = append(shown, strconv.Itoa(n))
+	}
+	text = "lines " + strings.Join(shown, ", ")
+	if more := len(at) - len(shown); more > 0 {
+		text += " and " + strconv.Itoa(more) + " more"
+	}
+	return text, true
+}
+
+// envLinesText names the lines at for a refusal of their keys: "key on line 3 is" or "keys on lines 3, 7 are"
+// (envLinesList).
+func envLinesText(at []int) string {
+	list, many := envLinesList(at)
+	if many {
+		return "keys on " + list + " are"
+	}
+	return "key on " + list + " is"
+}
+
+// envCredentialKeyText refuses the keys on the lines at that look like credentials (looksLikeCredentialKey).
+func envCredentialKeyText(at []int) string {
+	list, many := envLinesList(at)
+	if many {
+		return "the keys on " + list + " look like credentials, not variable names — write them as NAME=value"
+	}
+	return "the key on " + list + " looks like a credential, not a variable name — write it as NAME=value"
+}
+
+// envBadValueText refuses the values on the lines at that the store can't keep (envBadValueLines).
+func envBadValueText(at []int) string {
+	list, many := envLinesList(at)
+	if many {
+		return "the values on " + list + " must not contain NUL or newlines"
+	}
+	return "the value on " + list + " must not contain NUL or newlines"
+}
+
+// looksLikeCredentialKey reports whether key, the text of a .env line before its first "=", looks like a
+// credential rather than a variable name: 24 characters or more with a lower-case letter, an upper-case letter
+// and a digit and no underscore, 24 characters or more of base32 (capitals and the digits 2–7, at least one
+// digit), or 32 hex digits or more. A base64 or base32 token pasted on a line of its own ends in "=", so its
+// "key" can pass the name rule, and saved it would be shown in clear as a variable name.
+// Intentional: a long CamelCase name with a digit and no underscore (S3BucketNameForUserUploads) is refused
+// too, in the bulk edit and the import only: the owner's rule (2026-12-22); NAME_WITH_UNDERSCORES passes.
+func looksLikeCredentialKey(key string) bool {
+	hex, base32, lower, upper, digit := true, true, false, false, false
+	for i := 0; i < len(key); i++ {
+		switch c := key[i]; {
+		case '0' <= c && c <= '9':
+			digit = true
+			base32 = base32 && '2' <= c && c <= '7'
+		case 'a' <= c && c <= 'z':
+			lower = true
+			hex = hex && c <= 'f'
+			base32 = false
+		case 'A' <= c && c <= 'Z':
+			upper = true
+			hex = hex && c <= 'F'
+		case c == '_':
+			return false
+		default:
+			hex, base32 = false, false
+		}
+	}
+	return len(key) >= 32 && hex || len(key) >= 24 && (lower && upper && digit || base32 && digit)
+}
+
+// envKeyAt is a line of a .env text that sets a key: its number (counted from 1) and the key.
+type envKeyAt struct {
+	line int
+	key  string
+}
+
+// envKeysAt is every line of a .env text that sets a key, in order, as compose.ParseEnvFile reads the text: the
+// same lines, under the same rules and limits. A key set on several lines is on each.
+func envKeysAt(text []byte) []envKeyAt {
+	var out []envKeyAt
+	sc := bufio.NewScanner(bytes.NewReader(text))
+	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	for n := 1; sc.Scan(); n++ {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export ") {
+			line = strings.TrimSpace(line[len("export "):])
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			continue
+		}
+		out = append(out, envKeyAt{line: n, key: strings.TrimSpace(line[:eq])})
+	}
+	return out
+}
+
+// envKeyLines is the line (counted from 1) of each key of a .env text as compose.ParseEnvFile reads it, the
+// last line that sets it (the value ParseEnvFile keeps).
+func envKeyLines(text []byte) map[string]int {
+	lines := map[string]int{}
+	for _, k := range envKeysAt(text) {
+		lines[k.key] = k.line
+	}
+	return lines
+}
+
+// envLinesWhere is the lines of at whose key refused reports, every line a key is set on.
+func envLinesWhere(at []envKeyAt, refused func(key string) bool) []int {
+	var out []int
+	for _, k := range at {
+		if refused(k.key) {
+			out = append(out, k.line)
+		}
+	}
+	return out
+}
+
+// envBadValueLines is the lines (lines: envKeyLines) of the values of env the store refuses (envstore.ErrBadValue:
+// a NUL byte, a carriage return or a newline).
+func envBadValueLines(env compose.Env, lines map[string]int) []int {
+	var keys []string
+	for k, v := range env {
+		if strings.ContainsAny(v, "\x00\r\n") {
+			keys = append(keys, k)
+		}
+	}
+	return envLinesOfKeys(keys, lines)
+}
+
+// envPlainSecretLines is the lines (lines: envKeyLines) of the plain entries the import's hard stop refuses
+// (envimport.ValidateForIngest): values that look like secrets.
+func envPlainSecretLines(entries []envimport.Entry, lines map[string]int) []int {
+	var keys []string
+	for _, e := range entries {
+		if envimport.ValidateForIngest([]envimport.Entry{e}) != nil {
+			keys = append(keys, e.Key)
+		}
+	}
+	at := envLinesOfKeys(keys, lines)
+	slices.Sort(at)
+	return at
+}
+
+// envPlainSecretText refuses the plain values on the lines at that look like secrets (envPlainSecretLines).
+func envPlainSecretText(at []int) string {
+	list, many := envLinesList(at)
+	if many {
+		return "the values on " + list + " look like secrets and cannot be stored as plain values — they must be secrets (this cannot be overridden)"
+	}
+	return "the value on " + list + " looks like a secret and cannot be stored as a plain value — it must be a secret (this cannot be overridden)"
+}
+
+// notEnvName reports whether key is not a variable name (the store's rule).
+func notEnvName(key string) bool { return !envKeyRe.MatchString(key) }
+
+// notImportName reports whether key is not a name the import takes (envimport.ValidKey).
+func notImportName(key string) bool { return !envimport.ValidKey(key) }
+
+// envSecretKeyText refuses the plain variables on the lines at whose keys are stored secrets'.
+func envSecretKeyText(at []int) string {
+	list, many := envLinesList(at)
+	if many {
+		return "the keys on " + list + " are already secrets — set them under Secrets, or remove the secrets first"
+	}
+	return "the key on " + list + " is already a secret — set it under Secrets, or remove the secret first"
+}
+
+// bulkEnvRefusal is why the bulk edit's text (keysAt, its parsed literals, their lines: envKeyLines) can't
+// replace the plain variables of cur, the environment the save reads; "" when it can. In this order: a new key
+// that looks like a credential, a key that isn't a variable name, a value the store can't keep, a new or changed
+// value that looks like a secret, a stored secret's key. Each names every line it applies to, never a key. It
+// runs in the store's transaction and runs no SQL.
+// Intentional: a key already stored is not checked for looking like a credential (owner's decision,
+// 2026-12-22): one saved before the check, or a long CamelCase name the rule takes for one, would otherwise
+// refuse every bulk edit while the textarea shows it. The import checks every line: it always adds.
+func bulkEnvRefusal(cur []envstore.Entry, keysAt []envKeyAt, literals compose.Env, lines map[string]int) string {
+	stored := make(map[string]bool, len(cur))
+	secrets := map[string]bool{}
+	for _, e := range cur {
+		stored[e.Key] = true
+		if e.Secret {
+			secrets[e.Key] = true
+		}
+	}
+	if bad := envLinesWhere(keysAt, func(k string) bool { return !stored[k] && looksLikeCredentialKey(k) }); len(bad) > 0 {
+		return "invalid env: " + envCredentialKeyText(bad)
+	}
+	if bad := envLinesWhere(keysAt, notEnvName); len(bad) > 0 {
+		return "invalid env: the " + envLinesText(bad) + " invalid " + envKeyRule
+	}
+	// The store refuses these too, but its text names the key.
+	if bad := envBadValueLines(literals, lines); len(bad) > 0 {
+		return "invalid env: " + envBadValueText(bad)
+	}
+	if flagged := pastedSecretKeys(cur, literals); len(flagged) > 0 {
+		return pastedSecretText(flagged, lines)
+	}
+	// The store refuses a plain variable beside the secret of its key (keepSecrets keeps them all), quoting the key.
+	if bad := envLinesWhere(keysAt, func(k string) bool { return secrets[k] }); len(bad) > 0 {
+		return "invalid env: " + envSecretKeyText(bad)
+	}
+	return ""
 }
 
 // handleEnvSaveLiterals replaces all NON-secret entries from a dotenv textarea,
-// preserving existing secret entries.
+// preserving existing secret entries. A new or changed value that looks like a secret refuses the
+// whole edit (422, naming the lines): the single form and the import refuse it too. Every refusal
+// names lines, never a key.
 func (s *Server) handleEnvSaveLiterals(w http.ResponseWriter, r *http.Request) {
 	if s.envStore == nil {
 		http.Error(w, "env store unavailable", http.StatusServiceUnavailable)
@@ -101,15 +433,31 @@ func (s *Server) handleEnvSaveLiterals(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	project := r.PathValue("project")
-	literals := compose.ParseEnvFile([]byte(r.PostFormValue("literals")))
-	s.changeEnv(w, r, project, "env_save_literals", func(cur []envstore.Entry) []envstore.Entry {
+	text := []byte(r.PostFormValue("literals"))
+	literals := compose.ParseEnvFile(text)
+	keysAt := envKeysAt(text)
+	lines := envKeyLines(text)
+	var refusal string
+	saved, ok := s.saveEnv(w, r, project, func(cur []envstore.Entry) ([]envstore.Entry, bool) {
+		// Checked against the environment this save reads, so "stored" and "unchanged" mean so now.
+		if refusal = bulkEnvRefusal(cur, keysAt, literals, lines); refusal != "" {
+			return nil, false
+		}
 		// keep existing secrets; replace literals with the parsed textarea
 		next := keepSecrets(cur)
 		for k, v := range literals {
 			next = append(next, envstore.Entry{Key: k, Value: secret.New(v), Secret: false})
 		}
-		return next
+		return next, true
 	})
+	if !ok {
+		return
+	}
+	if !saved {
+		http.Error(w, refusal, http.StatusUnprocessableEntity)
+		return
+	}
+	s.envChanged(w, r, project, "env_save_literals", "")
 }
 
 // withoutKey is entries less the one named key.
@@ -137,6 +485,10 @@ func (s *Server) handleEnvSetSecret(w http.ResponseWriter, r *http.Request) {
 	val := r.PostFormValue("value")
 	if key == "" || val == "" {
 		http.Redirect(w, r, "/apps/"+project+"/env", http.StatusSeeOther)
+		return
+	}
+	if !envKeyForm.MatchString(key) {
+		http.Error(w, envKeyFormRefusal, http.StatusUnprocessableEntity) // never the key: it may be a pasted value
 		return
 	}
 	entry := envstore.Entry{Key: key, Value: secret.New(val), Secret: true}
@@ -179,7 +531,7 @@ func (s *Server) handleEnvAddLiteral(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !envKeyForm.MatchString(key) {
-		http.Error(w, "invalid key: must match [A-Za-z_][A-Za-z0-9_]*", http.StatusUnprocessableEntity)
+		http.Error(w, envKeyFormRefusal, http.StatusUnprocessableEntity)
 		return
 	}
 	if reason, hit := cfgfile.LiteralSecretLint([]byte(val)); hit {
@@ -211,6 +563,15 @@ func (s *Server) handleEnvRemoveLiteral(w http.ResponseWriter, r *http.Request) 
 // `mooring secret import`, with the override-proof literal-secret HARD STOP — so an
 // obvious secret in the file is stored masked, never as a clear literal. Parsed
 // entries are upserted into the current set (existing keys updated, others kept).
+//
+// An import that would change an existing secret (another value, or the file gives it as a plain
+// value: envimport.DiffResult.Rotations) saves nothing, not even its other entries, until it is
+// confirmed: the answer is the Environment page (409) listing those secrets, with a "Confirm these
+// changes" box and the file input again. A confirmed import is applied whole only when every such
+// secret found in its transaction was among the confirmed keys (confirm_keys), so the confirmation
+// holds for the list that was shown.
+// Intentional: all or nothing, unlike `mooring secret import`, which applies the other entries and
+// holds the secret changes back until --confirm-rotations (owner's decision, 2026-12-22).
 func (s *Server) handleEnvImport(w http.ResponseWriter, r *http.Request) {
 	if s.envStore == nil {
 		http.Error(w, "env store unavailable", http.StatusServiceUnavailable)
@@ -228,16 +589,52 @@ func (s *Server) handleEnvImport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not read the file", http.StatusBadRequest)
 		return
 	}
+	// Refused here, by line, every line each rule refuses: envimport.Parse's and the store's refusals quote the
+	// key, and a line that isn't NAME=value (a URL with a password in it) would carry a secret into the answer.
+	// Parse reads the text as compose.ParseEnvFile does, as these checks do, so its own key and NUL refusals
+	// can't be reached after them; the file is under its size limit (LimitReader above).
+	keysAt := envKeysAt(raw)
+	lines := envKeyLines(raw)
+	if bad := envLinesWhere(keysAt, looksLikeCredentialKey); len(bad) > 0 {
+		http.Error(w, "import rejected: "+envCredentialKeyText(bad), http.StatusUnprocessableEntity)
+		return
+	}
+	if bad := envLinesWhere(keysAt, notImportName); len(bad) > 0 {
+		http.Error(w, "import rejected: env "+envLinesText(bad)+" invalid (must match ^[A-Z_][A-Z0-9_]*$)", http.StatusUnprocessableEntity)
+		return
+	}
+	if bad := envBadValueLines(compose.ParseEnvFile(raw), lines); len(bad) > 0 {
+		http.Error(w, "import rejected: "+envBadValueText(bad), http.StatusUnprocessableEntity)
+		return
+	}
 	entries, err := envimport.Parse(raw) // parse + hygiene + classify (biased secret)
 	if err != nil {
 		http.Error(w, "import rejected: "+err.Error(), http.StatusUnprocessableEntity)
 		return
 	}
 	if err := envimport.ValidateForIngest(entries); err != nil {
-		http.Error(w, "import rejected: "+err.Error(), http.StatusUnprocessableEntity) // literal-secret hard stop
+		// The literal-secret hard stop, by line: its own text names the key.
+		http.Error(w, "import rejected: "+envPlainSecretText(envPlainSecretLines(entries, lines)), http.StatusUnprocessableEntity)
 		return
 	}
-	s.changeEnv(w, r, project, "env_import_file", func(cur []envstore.Entry) []envstore.Entry {
+	// FormFile parsed the multipart form: its other fields are in PostForm.
+	confirmed := r.PostFormValue("confirm") == "on"
+	confirmKeys := map[string]bool{}
+	for _, k := range r.PostForm["confirm_keys"] {
+		confirmKeys[k] = true
+	}
+	var d envimport.DiffResult
+	saved, ok := s.saveEnv(w, r, project, func(cur []envstore.Entry) ([]envstore.Entry, bool) {
+		// The secrets the import would change are worked out from the environment this save reads (the
+		// CLI's comparison: values compared here, only key names leave).
+		curMap := make(map[string]envimport.Current, len(cur))
+		for _, e := range cur {
+			curMap[e.Key] = envimport.Current{Value: e.Value.Reveal(), Secret: e.Secret}
+		}
+		d = envimport.Diff(curMap, entries)
+		if !rotationsConfirmed(d.Rotations, confirmed, confirmKeys) {
+			return nil, false
+		}
 		merged := map[string]envstore.Entry{}
 		for _, e := range cur {
 			merged[e.Key] = e
@@ -249,8 +646,66 @@ func (s *Server) handleEnvImport(w http.ResponseWriter, r *http.Request) {
 		for _, e := range merged {
 			next = append(next, e)
 		}
-		return next
+		return next, true
 	})
+	if !ok {
+		return
+	}
+	if !saved {
+		p := s.envPageFor(project)
+		p.EnvImport = importConfirmPanel(d.Rotations, entries, confirmed)
+		s.renderEnvPage(w, r, http.StatusConflict, p)
+		return
+	}
+	// Counts only, as `mooring secret import` records them: neither values nor key names.
+	detail := fmt.Sprintf("%d added, %d changed, %d unchanged, %d applied", len(d.Added), len(d.Changed), len(d.Unchanged), len(entries))
+	if n := len(d.Rotations); n > 0 {
+		detail += fmt.Sprintf("; %d rotations confirmed", n)
+	}
+	s.envChanged(w, r, project, "env_import_file", detail)
+}
+
+// rotationsConfirmed reports whether an import may change the secrets rotations names: none to
+// change, or the import was confirmed and every one of them is among the confirmed keys.
+func rotationsConfirmed(rotations []string, confirmed bool, keys map[string]bool) bool {
+	if len(rotations) == 0 {
+		return true
+	}
+	if !confirmed {
+		return false
+	}
+	for _, k := range rotations {
+		if !keys[k] {
+			return false
+		}
+	}
+	return true
+}
+
+// importConfirmPanel is the panel of an import refused because it would change the secrets rotations names
+// (sorted); entries is the import, which says which of them it gives as plain values.
+func importConfirmPanel(rotations []string, entries []envimport.Entry, confirmed bool) *envImportConfirm {
+	plain := map[string]bool{}
+	for _, e := range entries {
+		if !e.Secret {
+			plain[e.Key] = true
+		}
+	}
+	var down []string
+	for _, k := range rotations {
+		if plain[k] {
+			down = append(down, k)
+		}
+	}
+	text := "This import would change these secrets: " + strings.Join(rotations, ", ")
+	switch len(down) {
+	case 0:
+	case 1:
+		text += " (" + down[0] + " stops being a secret)"
+	default:
+		text += " (" + strings.Join(down, ", ") + " stop being secrets)"
+	}
+	return &envImportConfirm{Text: text + ". Nothing was saved.", Keys: rotations, Changed: confirmed}
 }
 
 // handleEnvReveal returns one value as text/plain, no-store, audited (plan §5.5).
@@ -327,7 +782,7 @@ func (s *Server) handleEnvRollback(w http.ResponseWriter, r *http.Request) {
 			// Its text names no key or value and says what to do (roll back to a smaller version).
 			http.Error(w, "rollback failed: "+err.Error(), http.StatusUnprocessableEntity)
 		case isEnvValidationErr(err):
-			http.Error(w, "rollback failed: invalid env: "+err.Error(), http.StatusUnprocessableEntity)
+			http.Error(w, "rollback failed: invalid env: "+envValidationText(err), http.StatusUnprocessableEntity)
 		default:
 			// A database, decryption or decoding error: its text is for the log, never the page.
 			if s.log != nil {
@@ -582,18 +1037,33 @@ var envChangeHook func(project string)
 // before. An environment that can't be read is refused as envStoreUnreadable says; validation errors are shown
 // to the operator; internal errors are kept generic (no raw-error leak, review #9).
 func (s *Server) changeEnv(w http.ResponseWriter, r *http.Request, project, action string, change func(cur []envstore.Entry) []envstore.Entry) {
+	_, ok := s.saveEnv(w, r, project, func(cur []envstore.Entry) ([]envstore.Entry, bool) {
+		// Intentional: always saved, as every change was before Update, even one that leaves the entries as they
+		// were (the removal of a key that isn't there): a new version and an audit row for each change.
+		return change(cur), true
+	})
+	if ok {
+		s.envChanged(w, r, project, action, "")
+	}
+}
+
+// saveEnv is changeEnv's save without what follows it: change runs in the store's transaction (the same rules as
+// changeEnv's) and returns false to save nothing. ok=false: the change was refused and the answer written (as
+// changeEnv answers); saved says whether a version was saved.
+func (s *Server) saveEnv(w http.ResponseWriter, r *http.Request, project string, change func(cur []envstore.Entry) ([]envstore.Entry, bool)) (saved, ok bool) {
 	if !s.envEditable(w, project) {
-		return
+		return false, false
 	}
 	_, err := s.envStore.Update(r.Context(), project, sessionUser(r), func(cur []envstore.Entry) ([]envstore.Entry, bool) {
 		if envChangeHook != nil {
 			envChangeHook(project)
 		}
-		// Intentional: always saved, as every change was before Update, even one that leaves the entries as they
-		// were (the removal of a key that isn't there): a new version and an audit row for each change.
-		return change(cur), true
+		next, save := change(cur)
+		saved = save
+		return next, save
 	})
 	if err != nil {
+		saved = false
 		var re *envstore.ReadError
 		switch {
 		case errors.As(err, &re):
@@ -601,18 +1071,24 @@ func (s *Server) changeEnv(w http.ResponseWriter, r *http.Request, project, acti
 		case errors.Is(err, envstore.ErrTooLarge):
 			http.Error(w, "env not saved: "+err.Error(), http.StatusUnprocessableEntity)
 		case isEnvValidationErr(err):
-			http.Error(w, "invalid env: "+err.Error(), http.StatusUnprocessableEntity)
+			http.Error(w, "invalid env: "+envValidationText(err), http.StatusUnprocessableEntity)
 		default:
 			if s.log != nil {
 				s.log.Error("env save failed", "app", project, "err", err)
 			}
 			http.Error(w, "internal error", http.StatusInternalServerError)
 		}
-		return
+		return false, false
 	}
+	return saved, true
+}
+
+// envChanged finishes a saved change of project's environment: the audit row (detail: counts, never a key or a
+// value), the app rules record, and the redirect to the Env page.
+func (s *Server) envChanged(w http.ResponseWriter, r *http.Request, project, action, detail string) {
 	_ = s.audit.Log(r.Context(), audit.Event{
 		Actor: sessionUser(r), IP: ClientIP(r.Context()).String(),
-		Action: action, Target: project, Outcome: audit.OK, Level: audit.Security,
+		Action: action, Target: project, Outcome: audit.OK, Level: audit.Security, Detail: detail,
 	})
 	s.noteAppRulesAfterEnvChange(r.Context(), project)
 	http.Redirect(w, r, "/apps/"+project+"/env", http.StatusSeeOther)
@@ -626,6 +1102,24 @@ func isEnvValidationErr(err error) bool {
 		errors.Is(err, envstore.ErrBadValue) ||
 		strings.Contains(err.Error(), "duplicate key")
 }
+
+// envValidationText is an env validation error (isEnvValidationErr) as an answer shows it: the store's text,
+// which quotes the key, but without the key when it is not a variable name (envstore.ErrBadKey): it may be a
+// line pasted by mistake, a password in it. The handlers refuse such keys first, by line; this is the backstop.
+// The other errors' keys passed the name rule.
+func envValidationText(err error) string {
+	if errors.Is(err, envstore.ErrBadKey) {
+		return envstore.ErrBadKey.Error()
+	}
+	return err.Error()
+}
+
+// envKeyRule is the variable name rule as the bulk edit's refusal states it (envstore.ErrBadKey's words).
+const envKeyRule = "(use letters, digits, underscore; not starting with a digit)"
+
+// envKeyFormRefusal refuses a key typed in a single form (Add, Secret) that is not a variable name. It never
+// shows the key.
+const envKeyFormRefusal = "invalid key: must match [A-Za-z_][A-Za-z0-9_]*"
 
 // envStoreUnreadableText is why the app's environment can't be read, for any cause but its size (a database
 // or decryption error): the cause goes to Mooring's log, never to a page or a compose call's output.

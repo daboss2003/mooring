@@ -219,6 +219,16 @@ func (s *Store) ActiveCIDRUnion(ctx context.Context, now time.Time) ([]netip.Pre
 	return CIDRUnion(recs, now.Unix()), nil
 }
 
+// ActiveDeployCIDRUnion returns the address ranges of the currently-active tokens that may deploy
+// (DeployCIDRUnion): the ranges the edge forwards the API deploy endpoint from.
+func (s *Store) ActiveDeployCIDRUnion(ctx context.Context, now time.Time) ([]netip.Prefix, error) {
+	recs, err := s.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return DeployCIDRUnion(recs, now.Unix()), nil
+}
+
 func joinScopes(s []string) string { return strings.Join(s, " ") }
 
 func splitScopes(s string) []string {

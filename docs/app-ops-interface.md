@@ -71,6 +71,13 @@ for new apps. The app-level form can also be set in the dashboard:
 
 The secret is stored encrypted and is not shown again. Saving needs the `deployer` or `owner` role.
 
+The saved settings, without the secret's value, are also written into the app's stored
+`mooring.yaml`, when it has one. When another dashboard save or a deploy stores the app's
+`mooring.yaml` while the save runs, they are written into that newest version once more, with the
+ops settings as stored at that moment. When another save or deploy comes in between again, the
+settings apply but are not written there, and Mooring's log has
+`ops write-back: could not save canonical (ops config applied)`.
+
 ## What the service implements
 
 All paths are under `base_path`. Mooring treats every answer as untrusted: its size, its form and

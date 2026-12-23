@@ -43,8 +43,9 @@ import (
 // `setup` only performs SAFE, idempotent, well-understood mutations (install Caddy /
 // nginx+stream, upgrade a system caddy older than 2.11 from Caddy's apt repo, install the
 // Mooring-owned Caddy build at <data_dir>/bin/caddy when config.yaml needs one — those for the
-// managed edge only — cap Docker's logs, and add the mooring user to the adm group for security
-// logs). It NEVER auto-rewrites host DNS or frees :53 —
+// managed edge only — cap Docker's logs, add the mooring user to the adm group for security
+// logs, and load the loopback guard, on every host, apt or not: loopback_guard.go). It NEVER
+// auto-rewrites host DNS or frees :53 —
 // that broke a box once already — it prints those steps for you to run. The bind
 // capability + runtime/state dirs are provided by the unit + postinstall, not setup.
 const (
@@ -136,7 +137,8 @@ func cmdSetup(args []string) error {
 	if !have("apt-get") {
 		fmt.Println("mooring setup auto-installs via apt (Debian/Ubuntu). On other distros, install")
 		fmt.Println("Caddy (and nginx + the stream module for L4) per docs/installation.md, then `mooring doctor`.")
-		return nil
+		fmt.Println("Setup still loads the loopback guard here when systemd runs.")
+		return setupWithoutApt(*yes)
 	}
 	if *yes && os.Geteuid() != 0 {
 		return fmt.Errorf("applying changes needs root — run: sudo mooring setup --yes")
@@ -352,6 +354,8 @@ func plan(apply, l4, restart bool, cfg *config.Config, mode setupEdgeMode) []ste
 	if mode == setupEdgeManaged {
 		steps = managedEdgeSteps(apply, l4, cfg)
 	}
+	// Before the Docker restart below, which starts every container again.
+	steps = append(steps, loopbackGuardSteps(apply, true)...)
 	// CAP_NET_BIND_SERVICE is granted by the base unit now (no drop-in step needed).
 	if dockerLogsNeedCap() {
 		steps = append(steps,
@@ -643,7 +647,14 @@ var installOwnedCaddy = func(apply bool, cfg *config.Config, dnsPkgs, want []str
 		check = "lists its modules"
 	}
 	configCheck := setupBuildCheck(cfg)
+	expect := ""
+	if cfg != nil {
+		expect = cfg.Edge.CaddySHA256
+	}
 	fmt.Printf("       download %s\n", src)
+	if expect != "" {
+		fmt.Println("       check its SHA-256 equals edge.caddy_sha256 before running it")
+	}
 	fmt.Printf("       check it runs, is at least %s and %s; keep the current build as %s.bak\n", edge.MinCaddyVersion, check, owned)
 	if configCheck != nil {
 		settings := "the edge settings in config.yaml"
@@ -670,13 +681,16 @@ var installOwnedCaddy = func(apply bool, cfg *config.Config, dnsPkgs, want []str
 	if err != nil {
 		return err
 	}
-	path, err := installPluginBuild(ctx, edge.InstallOptions{DataDir: dataDir, Packages: pkgs, WantModules: want, Owner: owner, Check: configCheck, Pin: pin})
+	path, err := installPluginBuild(ctx, edge.InstallOptions{DataDir: dataDir, Packages: pkgs, WantModules: want, Owner: owner, Check: configCheck, Pin: pin, ExpectSHA256: expect})
 	if err != nil {
 		// Intentional: not fatal: failing here would abort the setup steps after this one (disabling the
 		// distro caddy.service, enabling mooring). Only a build for a dns01 provider's plugin is retried
 		// by Mooring at startup; the plugin-less build (for the 2.11 minimum) only by re-running setup.
 		hint := "Mooring retries it at startup; `sudo mooring doctor` shows the plugin's state."
 		switch {
+		case errors.Is(err, edge.ErrDigestMismatch):
+			// Mooring's own retry downloads the same build and refuses it the same way.
+			hint = "The current Caddy stays in use. Check the download, then set edge.caddy_sha256 to its SHA-256 or remove the key, and run `sudo mooring setup --yes` again."
 		case errors.Is(err, edge.ErrBuildCheckFailed):
 			// Mooring's own retry checks a build against the same configs, so it would be refused too.
 			hint = "The current Caddy stays in use. Fix what Caddy reports in config.yaml's edge settings, then run `sudo mooring setup --yes` again."
@@ -879,6 +893,7 @@ func preflight(l4 bool, cfg *config.Config, src config.Sources, runtimeChecks bo
 	r.add(checkDockerDaemons())
 	r.add(checkDockerInstalls())
 	r.add(checkDockerLogRotation())
+	r.add(checkLoopbackGuard())
 	r.add(checkDNS())
 	r.add(checkCapsActive(managed)) // L4 runs only under the managed edge, so --l4 adds no need of its own
 	r.add(checkStateDirs(cfg, managed))
@@ -909,6 +924,7 @@ func preflight(l4 bool, cfg *config.Config, src config.Sources, runtimeChecks bo
 		r.add(checkSocketProxy(cfg))
 		r.add(checkDaemonMatch(cfg))
 		r.results = append(r.results, checkAppRules(cfg)...)
+		r.results = append(r.results, edgeDatabaseChecks(cfg)...)
 	}
 	return r
 }

@@ -54,10 +54,30 @@ Needs the `deployer` or `owner` role.
 | **discord** | **Discord webhook URL** | |
 | **telegram** | **Bot token**, **Chat ID** | |
 | **Gmail** | **Gmail address**, **App password**, **Send alerts to** (optional) | See [Gmail](#gmail). |
-| **smtp** | **Host**, **Port**, **Username**, **Password**, **From**, **To** | Port 465 uses TLS from the start; other ports use STARTTLS. An unencrypted connection is refused. |
+| **smtp** | **Host**, **Port**, **Username**, **Password**, **From**, **To** | Port 465 uses TLS from the start; other ports use STARTTLS. An unencrypted connection is refused. See [SMTP](#smtp). |
 
 Passwords, tokens and secrets of a channel are stored encrypted and are not shown again. To change
 one, delete the channel and add it again. **delete** removes a channel.
+
+### SMTP
+
+The **smtp** and **Gmail** channels connect to the mail server through the same address check as
+the other channels:
+
+- An address on the server itself is refused: a loopback, link-local or unspecified address,
+  checked on the address connected to after DNS. A relay on `127.0.0.1` cannot be used. Addresses
+  on a private network are allowed. The error is
+  `alert: refusing to deliver to a loopback/link-local address (smtp host <host>)`.
+- Connecting may take 10 seconds. The whole exchange must end within 30 seconds.
+- An IPv6 address works as the **Host**.
+
+Saving a channel is refused with `alert: the SMTP host is required` without a host, and with
+`alert: the SMTP port must be between 1 and 65535 (587 for STARTTLS, 465 for TLS)` for another
+port.
+
+A failed send names the step: `alert: smtp dial failed`, `alert: smtp server did not greet`,
+`alert: smtp tls handshake failed`, `alert: smtp EHLO failed`, and so on, with ` (timed out)` added
+when the server did not answer in time.
 
 ### Gmail
 
@@ -115,6 +135,17 @@ Mooring raises these without a rule. Each goes to every enabled channel.
   condition that still holds can be alerted once more.
 - The `backup`, `security_log_archive_failed`, `caddy_build_refused` and `scheduled_task_skipped`
   alerts are sent once per outage and resolved once. A restart does not send them again.
+- After a restart, `edge_unroutable` and `edge_route_not_served` are not raised or resolved until
+  Mooring has read the edge alerts open before the restart. While it can't, each check logs at
+  level `WARN`
+  `edge alerts: the alerts open before the restart can't be read; no edge alert is raised or resolved until they can`
+  and tries again at the next check.
+- After a restart, `docker_daemon_mismatch` is not raised or resolved until Mooring has read the
+  alert open before the restart. While it can't, each comparison of the two Docker daemons (the
+  background check, and each deploy's check) logs at level `WARN`
+  `docker daemon alerts: the alert open before the restart can't be read; no daemon mismatch alert is raised or resolved until it can`
+  and tries again at the next one. Deploys are still refused, and restarts and scaling paused,
+  while the daemons differ.
 - While `alerting.enabled` is `false` the alerts are recorded and not sent.
 
 Apps and deploys:
@@ -123,6 +154,7 @@ Apps and deploys:
 |---|---|---|---|
 | `deploy_problems` | `warning` | A deploy ended with services that did not start or become healthy. Names them. | Yes, by the next deploy without problems. |
 | `edge_unroutable` | `warning` | A route has answered `503` for more than 60 seconds. Not during a deploy or for a stopped service. | Yes. |
+| `cert_binding_not_copied` | `critical` when the binding is refused, else `warning` | The hourly copy of a [cert binding](./edge-certificates.md#certificates-for-app-containers)'s certificate into the app was refused (the hostname is not allowed, or the binding is not registered) or failed (also when the app's registrations can't be read). Its service is not recreated. While a git operation runs, the copy is skipped and the alert stays as it is. One per app, service and hostname. | Yes, when it is copied again or the binding is removed. |
 | `route_error_rate` | `warning` | A route returned 10 server errors (5xx) within 5 minutes. At most once per 15 minutes per route. See [Errors](./errors.md). | No. |
 | `scheduled_task` | `warning` | A run of a [scheduled task](./scheduled-tasks.md) failed (gives the last output line), or was not run (`… was not run: <reason>`). A skipped run raises none; see `scheduled_task_skipped`. | No. |
 | `scheduled_task_skipped` | `warning` | A [scheduled task](./scheduled-tasks.md#when-a-task-waits) has been skipped for longer than its own `every`, counted from the first skipped attempt, because Mooring can't read the app's containers: `scheduled task "<task>" for <app> has not run since 2026-11-26 14:05 UTC: Mooring can't read the app's containers`. A skip during a deploy or restart of the app raises none. | Yes, when the task runs again, whatever the result (`scheduled task "<task>" for <app> ran again`), or when the start check reads the app's containers and refuses the run (`scheduled task "<task>" for <app> is no longer skipped: Mooring can read the app's containers again, and the start check refused the run`). A run refused before the start check resolves nothing. |
@@ -164,6 +196,7 @@ The edge:
 | `caddy_build_refresh_failed` | `warning` | That replacement failed. The installed build keeps running. At most once a day. | No. |
 | `caddy_build_refused` | `critical` | A file at `<data_dir>/bin/caddy` is not a build Mooring installed. Mooring does not run it; the edge uses the previous build or the system `caddy`, and a running Caddy is not stopped. | Yes, when the file is a recorded build again or is removed. |
 | `edge_catchall_dark` | `critical` | A base domain with a catch-all route does not serve its wildcard certificate. Names the base domain and the cause. | Yes. |
+| `edge_route_not_served` | `critical` | The edge leaves out a hostname of a route or cert binding: it is the dashboard hostname, or its `ca` is not in `edge.cas`. One per hostname, with the fix. See [Hostnames the edge leaves out](./edge-and-tls.md#hostnames-the-edge-leaves-out). | Yes. |
 
 Details: [Package upgrades of Caddy and nginx](./edge-and-tls.md#package-upgrades-of-caddy-and-nginx),
 [Updating the build](./edge-certificates.md#updating-the-build),

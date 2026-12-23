@@ -69,6 +69,7 @@ fuzz internal/edge        FuzzNoticeFilter
 fuzz internal/edge        FuzzCaddySums
 fuzz internal/edge        FuzzCaddySumsSigned
 fuzz internal/edge        FuzzRenderRedirect
+fuzz internal/edge        FuzzRenderAPIDeploy
 fuzz internal/yamldiag    FuzzExplain
 fuzz internal/settingsstore FuzzVerify
 fuzz internal/config      FuzzEffective

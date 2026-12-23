@@ -489,6 +489,13 @@ mooring.yaml:10:19: service "api" sets replicas and is under spec.scaling — us
 mooring.yaml:10:19: service "web" replicas 2: volume "/data" is writable — copies can't share it (mount it read_only or run one copy)
 ```
 
+An enabled `scaling` entry with `max` above 1 is refused for the same services, a writable volume,
+a published host port or a stateful image:
+
+```text
+mooring.yaml:24:12: service "web" scaling max 3: volume "/data" is writable — copies can't share it (mount it read_only or run one copy)
+```
+
 ## Release commands
 
 `spec.release` runs one command from a service's new image after the build and before any running
@@ -658,7 +665,17 @@ deploy log shows them in this order:
 
 1. The file is read from the repository at the commit and checked. A refused file is shown with its
    line and a hint.
-2. Hostnames are expanded from `subdomain`, and L4 route ports are checked against other apps.
+2. Hostnames are expanded from `subdomain`. The deploy fails here, before anything is built, when:
+   - a route is declared twice, or its hostname and path are another app's route;
+   - a route or cert binding is on the dashboard hostname;
+   - a route is on a hostname new to the app that another app has a cert binding for;
+   - a catch-all route is new to the app and serves a cert binding of another app that does not
+     route that hostname itself, or its base domain does not allow it;
+   - a route names a CA not in `edge.cas`;
+   - a cert binding is on a hostname another app routes or binds, or one another app's catch-all
+     serves and this file does not route;
+   - an L4 route's port is another app's;
+   - a `spec.scaling` entry breaks a rule, or the ops settings refuse the `ops_interface` block.
 3. Missing `generate` secrets are created (`minted secret NAME`), and every required secret is
    checked for a stored value. New secrets that would take the app's stored values over
    [16 MiB](./config-files-and-secrets.md#size-limit), and a `.env` over its
@@ -670,14 +687,15 @@ deploy log shows them in this order:
    (`extracting <commit> → run dir`), with the generated Dockerfiles, config files and secret
    files. The generated compose file is written to
    `/var/lib/mooring/compose/<slug>/docker-compose.yml`.
-5. For each cert binding, the deploy waits up to 2m30s for the edge to get the certificate.
+5. A cert binding no longer in the file is removed, with the certificate and key copied for it
+   (`removed the cert binding for <host> (no longer in mooring.yaml)`). For each cert binding, the
+   deploy waits up to 2m30s for the edge to get the certificate.
 6. Every `build` service is built (`$ docker compose build …`).
 7. The release command runs, if `spec.release` is set.
 8. Services start one at a time, dependencies first
    (`starting 2 service(s) one at a time: db, web`). Unchanged services are left running
    (`unchanged, left running: …`).
-9. Routes, scaling, self-healing and ops settings from the file are applied. A hostname that
-   another app already routes, or a scaling entry that breaks a rule, fails the deploy here.
+9. The file is stored, and its routes, scaling, self-healing and ops settings are applied.
 10. Each route is checked: `✓ <hostname> → <address> (container <id>)`.
 11. The log ends with `deployed <commit>`.
 
@@ -685,6 +703,33 @@ deploy log shows them in this order:
   are started again, or removed when they can't start next to what runs, and the compose file is
   put back as it was (a failed first deploy leaves none). The repository page shows the update as
   blocked.
+- In step 5, the deploy fails before the build when the app's cert binding registrations can't be
+  read, also for an app without cert bindings
+  (`could not read the app's cert binding records: …`), when a binding's registration can't be
+  written (`cert_binding "<host>" (service "<service>") could not be registered: …`), or when
+  Mooring can't record that the deploy registered them, also for an app without cert bindings
+  (`could not record that this deploy registered the app's cert bindings: …`). The registrations
+  are left as they were before the deploy.
+- A failure in steps 5 to 8 also removes each cert binding the stored file does not have, with
+  the certificate and key copied for it
+  (`removed the cert binding for <host> (the deploy failed, and the deployed mooring.yaml doesn't have it)`),
+  while no container of the new version may run. One may run once the release command in step 7
+  succeeded or started a dependency, once step 8 started a service or a failed start in step 8 left
+  a container of the new release (or the app's containers can't be read to tell, unless the start
+  check refused every start), or once an
+  **all at once** `up` ran Docker Compose, also when it failed. From then on the deploy's bindings
+  stay. A binding that had a registration before the deploy is kept and gets the values of that
+  registration back, for example a `ca` the deploy changed
+  (`put back the cert binding for <host> as it was before this deploy (the deploy failed)`), also
+  when the stored file can't be read ([When a deploy fails](./gitops.md#when-a-deploy-fails)).
+- When every start in step 8 failed but a failed start left a container of the new release, the
+  new compose file stays and the containers stopped in step 4 are removed, not started again
+  (`kept the new compose file: a container of the new release of …`). When the app's containers
+  can't be read to tell, the new compose file stays and the containers stopped in step 4 are
+  started again through the start check
+  (`kept the new compose file: this app's containers could not be read …`). Mooring reads the
+  containers from Docker at that moment, not from the dashboard's container view. The deploy
+  fails.
 - In step 8, a service that fails to start or become healthy is reported with `⚠`, and the other
   services still start. A deploy in which no service started is a failed deploy.
 - There is no automatic rollback. To go back, use the deploy history; see

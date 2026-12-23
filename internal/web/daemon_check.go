@@ -21,6 +21,14 @@ import (
 
 const daemonMismatchKey = "docker:daemon-mismatch"
 
+// openDaemonAlerts reads the docker_daemon_mismatch alerts still open in s's outbox
+// (alertstore.Store.OpenInfraAlerts).
+// Intentional: a package variable, like openEdgeAlerts, so tests can make the read fail while the store
+// still takes new alerts.
+var openDaemonAlerts = func(ctx context.Context, s *Server) (map[string]string, error) {
+	return s.alertStore.OpenInfraAlerts(ctx, "docker_daemon_mismatch")
+}
+
 // errReadPlaneInfo marks a failure to read the daemon identity through the socket-proxy.
 var errReadPlaneInfo = errors.New("read plane (socket-proxy)")
 
@@ -93,20 +101,26 @@ func (s *Server) recordDaemonCheck(ctx context.Context, read docker.Info, writeI
 	if !seeded && s.alertStore != nil {
 		// First comparison since boot: re-adopt an alert raised before a restart (the documented fix
 		// for a mismatch ends with restarting mooring), so it still gets resolved.
-		if open, err := s.alertStore.OpenInfraAlerts(bg, "docker_daemon_mismatch"); err == nil {
+		if open, err := openDaemonAlerts(bg, s); err == nil {
 			s.daemonMu.Lock()
 			if !s.daemonSeeded {
 				_, s.daemonAlerted = open[daemonMismatchKey]
 				s.daemonSeeded = true
 			}
 			s.daemonMu.Unlock()
+		} else if s.log != nil {
+			s.log.Warn("docker daemon alerts: the alert open before the restart can't be read; no daemon mismatch alert is raised or resolved until it can", "err", err)
 		}
 	}
 	s.daemonMu.Lock()
 	was := s.daemonMismatch
 	s.daemonMismatch, s.daemonDetail = mismatch, detail
-	fire := mismatch && !s.daemonAlerted
-	resolve := !mismatch && s.daemonAlerted
+	// Intentional: no alert fires or resolves until the re-adoption has read the outbox, though the verdict
+	// above still pauses or resumes writes. Firing before it duplicates an alert still open from before the
+	// restart, and resolving needs to know one is open. Every comparison tries again until a read succeeds;
+	// after that, never again.
+	fire := s.daemonSeeded && mismatch && !s.daemonAlerted
+	resolve := s.daemonSeeded && !mismatch && s.daemonAlerted
 	if fire {
 		s.daemonAlerted = true
 	}

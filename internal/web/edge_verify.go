@@ -117,8 +117,14 @@ func (s *Server) checkEdgeTargets(ctx context.Context, slug string,
 		return nil, nil
 	}
 	applied := map[string]edge.RouteStatus{}
-	for _, st := range s.edgeRecon.RouteStatuses() {
-		applied[statusKey(st.Hostname, st.PathPrefix)] = st
+	refused := map[string]edge.Refused{}
+	if es := edgeServingOf(s); es != nil {
+		for _, st := range es.RouteStatuses() {
+			applied[statusKey(st.Hostname, st.PathPrefix)] = st
+		}
+		for _, rf := range es.Refused() {
+			refused[strings.ToLower(strings.TrimSpace(rf.Hostname))] = rf
+		}
 	}
 	if s.docker == nil {
 		fail(slug, "no container view to verify against")
@@ -152,7 +158,11 @@ func (s *Server) checkEdgeTargets(ctx context.Context, slug string,
 			continue
 		}
 		st, found := applied[statusKey(rt.Hostname, rt.PathPrefix)]
+		reason, out := leftOutReason(rt.Hostname, st.State, st.Reason, refused)
 		switch {
+		case out:
+			fail(host, "not served: "+reason) // the edge leaves the hostname out (edge.RefusedHosts)
+			continue
 		case !found:
 			fail(host, "not applied to the edge")
 			continue

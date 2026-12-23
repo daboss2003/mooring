@@ -46,6 +46,16 @@ func (s *Server) provisionManagedNtfy(w http.ResponseWriter, r *http.Request, na
 		s.redirectAlertsErr(w, r, "Enter a valid hostname for ntfy (e.g. ntfy.example.com) pointed at this server.")
 		return
 	}
+	// Its route is stored directly, not through applyRoutes: refuse the dashboard hostname here.
+	if err := s.dashboardHostnameConflict(hostname); err != nil {
+		s.redirectAlertsErr(w, r, err.Error())
+		return
+	}
+	// …and a hostname another app has a cert binding for (that app holds its key).
+	if err := s.routeCertBindingConflict(r.Context(), ntfy.Project, hostname); err != nil {
+		s.redirectAlertsErr(w, r, err.Error())
+		return
+	}
 	// Single managed instance: the container + edge route are keyed to one fixed project,
 	// so a second one (with a different name) would clobber the first and break teardown.
 	// Enforce it server-side (the form also hides the option). A same-name resubmit is an

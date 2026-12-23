@@ -84,9 +84,57 @@ Success: the app's **Repository** page shows the fetched commit under **Staged c
 - Only `mooring.yaml` and `mooring.<variant>.yaml` at the repository root are read. A repository
   whose only mooring file is in a subfolder fails to deploy.
 - Credentials are stored encrypted and are not shown again.
-- When a fetch fails, the **Repository** page shows the reason under **Last fetch error**. For a
+- Leading and trailing spaces in the URL are removed. A URL that starts with `-` is refused
+  (`repo URL must not start with "-"`), and so is one with a space or another whitespace or control
+  character inside it:
+  - an `https://` or `ssh://` URL gets
+    `repo URL must not contain spaces or control characters (write a space in the path as %20)`.
+    Write a space in the path as `%20`.
+  - a URL in the scp form (`git@git.example.com:path`) gets
+    `repo URL must not contain spaces or control characters (for a path with a space, write it as ssh://user@host/path with the space as %20)`.
+    Git sends an scp-form path as written, `%20` included. On a plain SSH or git-shell server an
+    scp-form path without a leading `/` is relative to the SSH user's home folder, and an `ssh://`
+    path is absolute: `git@git.example.com:My Project/repo.git` becomes
+    `ssh://git@git.example.com/~/My%20Project/repo.git`. On GitHub, GitLab and Azure DevOps both
+    forms name the same path, without `~`: `ssh://git@git.example.com/My%20Project/repo.git`.
+- A percent-encoded control character (`%00` to `%1F`, or `%7F`, in either case) anywhere in the
+  URL, in every form, is refused:
+  `repo URL must not contain a percent-encoded control character (%00 to %1F, or %7F)`.
+- In an `https://` or `ssh://` URL, a user or host that starts with `-` once its `%XX` escapes are
+  decoded is refused:
+  `repo URL user or host must not start with "-" (also when percent-encoded as %2D)`. The part
+  between `://` and the next `/` is checked at its start and after every `@` in it (a `%40`
+  included), also inside brackets (`[-`).
+- The URL's host must be a DNS name (an international name in its `xn--` form) or an IP address.
+  An IPv6 address goes in brackets, in any form: `ssh://git@[2001:db8::1]/owner/repo.git`,
+  `git@[2001:db8::1]:owner/repo.git` or `[2001:db8::1]:owner/repo.git`. Brackets must hold an IPv6
+  address (`repo URL host in brackets must be an IPv6 address, as in git@[2001:db8::1]:owner/repo.git`),
+  and a zone (`%eth0`) is refused in every form (`repo URL host must not name an IPv6 zone (%…)`).
+  Before every fetch Mooring resolves the host and refuses one with a loopback, link-local,
+  multicast or unspecified address. The fetch then connects only to the checked addresses, at
+  most 8, in the order the resolver returned them
+  ([Git and webhooks](./security.md#git-and-webhooks)):
+  - HTTPS: Mooring passes the addresses to git on every fetch. Git 2.37 or later tries them in
+    order; older git ignores them, and curl resolves the name itself.
+  - SSH tries up to 4 of them in order, each with a 20-second connect timeout. It moves to the next
+    address only when ssh's own log ends with its failure to connect to that address; git's output,
+    which carries the server's messages, is not read for this. A host key, authentication or
+    repository error ends the fetch. When no address connects, the fetch fails with
+    `git: network error reaching the remote`.
+- A fetch or checkout that reaches its deadline or is cancelled stops git and the programs git
+  started, and returns within about 5 seconds. The fetch fails with `git: fetch timed out` or
+  `git: fetch cancelled`, also when the deadline or the cancel comes while the host's name is
+  being resolved.
+- When git's own output says a lock file in Mooring's copy of the repository is in the way (an
+  earlier git command was killed), Mooring removes the copy's `*.lock` files and fetches once
+  more. When the second fetch finds a lock too, the fetch fails with
+  `git: a previous git operation was interrupted and left a stale lock in the local clone (Mooring clears it and retries automatically)`.
+  ssh's own log is not read for this; git's output also carries the server's messages.
+- When a fetch fails, the **Repository** page shows the reason under **Last fetch error**. The
+  log's `git_stderr` field holds git's own output; over SSH, ssh's messages follow it. For a
   GitHub connection, **Reinstall deploy key** replaces the key when the fetch fails with
-  `repository or ref not found` although the repository and branch exist.
+  `repository or ref not found` although the repository and branch exist. It is offered for a repo
+  URL on `github.com`; a trailing `.git` in the URL, in any case, is ignored.
 
 ### Several apps from one repo
 
@@ -144,6 +192,15 @@ The deploy uses the commit shown as **Staged commit**. The log lines of each ste
 
 A deploy stops at the first step that fails.
 
+Before step 1 it reads the commit's `mooring.yaml` and checks it. It fails here when the file is
+refused, or when a route, a cert binding, an L4 route, a `spec.scaling` entry or the
+`ops_interface` block would be refused when applied, for example
+`hostname "…" is already in use by app "…" — pick a different one`,
+`apply scaling for "web": scaling policy invalid: …` or
+`apply ops_interface: shared secret must be at least 16 characters`. No container is stopped and
+nothing is written; the app's state is `update_blocked`, and **Deploy history** gets no entry. The messages are listed in
+[the deploy log](./troubleshooting.md#the-deploy-button-and-the-deploy-log).
+
 1. Checks the Docker daemon: the container list must be current, and it and the `docker` CLI must
    reach the same daemon. Otherwise the deploy is refused; run `sudo mooring doctor`.
 2. Stops each running container of the app whose bind mounts conflict with the new release: it
@@ -179,8 +236,8 @@ A deploy stops at the first step that fails.
    a time, dependencies (`depends_on`) first. See [Paced starts](#paced-starts). A running service
    whose configuration and image did not change is left running. When the deploy ends, each
    container from step 2 that still exists and is not running is removed.
-7. Applies the routes and checks each one: it must be served, and by this app's running containers
-   only. The log has one `✓` or `✗` line per route. See
+7. Stores the `mooring.yaml`, applies its routes, scaling, self-healing and ops settings, and
+   checks each route: it must be served, and by this app's running containers only. The log has one `✓` or `✗` line per route. See
    [Routes without a running container](./edge-and-tls.md#routes-without-a-running-container).
 
 Rollbacks, PR preview deploys, webhook and API deploys run the same steps. Every container start
@@ -233,13 +290,46 @@ There is no automatic rollback of a whole app. To go back, see [Roll back](#roll
 | A service fails to start, exits, reports unhealthy or is still starting when its time is up | It is listed with `⚠`. The other services still start. The deploy is recorded as deployed. |
 | No service started | The deploy failed. A deploy whose time ran out before any service started fails with `the deploy stopped before any service was started: …`. |
 | A route check fails (step 7) | The deploy failed. The containers it started keep running. |
+| The app's cert binding registrations can't be read (after step 3, for every app) | The deploy fails before step 4: `could not read the app's cert binding records: <error> — the deploy stopped before building anything; deploy again once Mooring's database can be read`. Nothing is registered. |
+| A cert binding's registration can't be written (after step 3) | The deploy fails before step 4: `cert_binding "<host>" (service "<service>") could not be registered: <error> — the deploy stopped before building anything; deploy again once Mooring's database accepts writes`. The registrations it wrote are put back as they were, none is removed and no certificate is copied. When one can't be put back, the log has `warning: the cert binding records this deploy wrote before the failure could not all be put back as they were: <host>: <error>`. |
+| Mooring can't record that the deploy registered the app's cert bindings (after step 3, for every app) | The deploy fails before step 4: `could not record that this deploy registered the app's cert bindings: <error> — the deploy stopped before building anything; deploy again once Mooring's database accepts writes`. The registrations it wrote are put back as they were, none is removed and no certificate is copied, with the same warning when one can't be put back. The record ends the [cert binding registration of the upgrade to v0.38.0](./installation.md#keep-mooring-up-to-date) for the app. |
+| The deploy fails after it registered its cert bindings (after step 3), before a container of the new version may run (below) | Each cert binding the stored `mooring.yaml` does not have is removed, with the certificate and key copied for it: `removed the cert binding for <host> (the deploy failed, and the deployed mooring.yaml doesn't have it)`. A binding that had a registration before the deploy is kept. On a first deploy, every binding without an earlier registration is removed ([Hostnames a cert binding may name](./edge-certificates.md#hostnames-a-cert-binding-may-name)). Each binding that stays and had a registration before the deploy gets the values of that registration back, for example a `ca` the deploy changed: `put back the cert binding for <host> as it was before this deploy (the deploy failed)`. This happens also when the stored `mooring.yaml` can't be read; then nothing is removed. The edge is then updated. When a registration can't be put back, the log has `warning: the cert binding records this deploy changed could not all be put back as they were: <host>: <error>`. |
+| The deploy fails once a container of the new version may run | The cert bindings it registered stay, with their certificates and keys. |
+
+A container of the new version may run once the release command (step 5) succeeded or started a
+dependency, once step 6 started a service, or once an **all at once** `up` ran Docker Compose,
+also when it failed. An **all at once** `up` that the start check refused, or that failed because
+the write plane is disabled ([the memory gate](./architecture.md#the-memory-gate)), did not run
+Docker Compose. A dependency of the release command whose start failed counts as started when it
+has a container afterwards whose state is `running`, `restarting` or `paused` and that was not in one
+of those states just before the start (any such container counts when Mooring could not read them
+then), or when Mooring can't read the app's containers. A dependency start that the start check
+refused counts as not started.
+Mooring reads them from Docker at that moment, not from the dashboard's container view.
+
+A paced start in step 6 in which every service it tried to start failed, and the start check
+refused each start before Docker Compose ran it, started nothing: the compose file the deploy
+replaced goes back, and the containers stopped in step 2 are started again. One in which a failed
+start left a container of the new release (Docker Compose creates the container before it starts
+it) is handled like a failed **all at once** `up`: a container of the new version may run. The new compose
+file and the new release's cert bindings stay, and the containers stopped in step 2 are removed,
+not started again. To tell, Mooring reads the app's containers from Docker before the paced start
+and again after the failed starts, not from the dashboard's container view. When it can't read
+them, the new compose file and the new release's cert bindings stay too, but the containers
+stopped in step 2 are started again through the start check, which refuses while it can't read the
+app's containers (below). The deploy still fails. The log has one of:
+
+| Line | Meaning |
+|---|---|
+| `kept the new compose file: a container of the new release of <service>[, <service>] exists although its start failed` | The app has a container of each listed service, in any state, that was not there before the paced start. |
+| `kept the new compose file: this app's containers could not be read to tell whether a failed start left a container of the new release` | Mooring could not read the app's containers before or after the paced start, for example because the socket proxy does not answer. Mooring's log has `deploy: could not tell whether a failed start left a container of the new release` (level `WARN`, with `project`, `reason` and `err`). |
 
 The app's compose file:
 
 | The deploy | The compose file |
 |---|---|
 | Fails before step 6 starts the new release's services | Is put back exactly as it was before the deploy. A first deploy removes the file it wrote, so a failed first deploy leaves no compose file. When the previous file can't be put back, the deploy's file is removed and the app has none. |
-| Starts nothing in step 6: every service of a paced start fails, the start check refuses the `up`, or the deploy's time runs out before any service started | The same, except after a release command: then the new file stays. |
+| Starts nothing in step 6: every service of a paced start fails, the start check refuses the `up`, or the deploy's time runs out before any service started | The same, except after a release command: then the new file stays. It stays too when a failed paced start left a container of the new release, or the app's containers can't be read (above) and the start check did not refuse every start. |
 | Fails after step 6 started a service | Stays. It is the file of what runs. |
 
 | Line | Meaning |
@@ -256,8 +346,8 @@ Containers stopped in step 2:
 
 | The deploy | Those containers |
 |---|---|
-| Ends before step 6 starts the new release's services, a failed release command included, or starts nothing in step 6 (as above) | Each is started again, one at a time, through the start check. A stopped container with a restart policy is not started. Then each one that is still stopped is removed when the start check would refuse its start next to the app's running containers: it conflicts with one of them, its own bind sources are inside one another, or a bind source goes through a symbolic link. The others stay stopped. Containers this deploy stopped are not counted against each other: two that nest both stay stopped. |
-| Started the new release's services in step 6, whatever the outcome | Each one that still exists and is not running is removed. One that the new release replaced gets no line. |
+| Ends before step 6 starts the new release's services, a failed release command included, or starts nothing in step 6 (as above) and does not log `kept the new compose file: a container of the new release of …` | Each is started again, one at a time, through the start check. A stopped container with a restart policy is not started. Then each one that is still stopped is removed when the start check would refuse its start next to the app's running containers: it conflicts with one of them, its own bind sources are inside one another, or a bind source goes through a symbolic link. The others stay stopped. Containers this deploy stopped are not counted against each other: two that nest both stay stopped. |
+| Started the new release's services in step 6, whatever the outcome, or logs `kept the new compose file: a container of the new release of … exists although its start failed` (above) | Each one that still exists and is not running is removed. One that the new release replaced gets no line. |
 
 The log has one line for each. When the deploy ended before it started the new release, `<ended>`
 is `the deploy ended before it started the new release`, or, when a release command started
@@ -555,6 +645,22 @@ What a preview gets:
 
 - The webhook is checked with GitHub's `X-Hub-Signature-256` over the request body. A call with a
   wrong signature answers `401`. Events other than `pull_request` answer `204`.
+- A `pull_request` event is then checked in this order. Each refusal is a `git_webhook` entry with
+  outcome `deny` in the audit log, with the reason:
+
+  | Check | Answer | Audit reason |
+  |---|---|---|
+  | `pull_request.updated_at` is at most 5 minutes old, at most 60 seconds ahead of the server's clock, and after Mooring last started. Not checked for `closed`. | `401` | `stale: the pull request was last updated more than 5 minutes ago (a redelivery of an old event)`, `stale: the pull request's updated_at is more than 60 seconds ahead of this server's clock`, `stale: the pull request was last updated before this Mooring process started`, or `stale: the event has no readable pull_request.updated_at` |
+  | `repository.full_name` and the pull request's base repository are the `owner/name` of the app's repo URL (case and a trailing `.git` in the URL are ignored; a pull request from a fork is accepted) | `422` `the pull request is not for this app's repository — if the repository was renamed or transferred, update the app's repo URL in Mooring`, or `the app's repo URL has no GitHub owner/name — update it in Mooring` when the repo URL has no `owner/name` | `event for repository "<repo>" (base "<base>"), not the app's repository <owner>/<name> — if the repository was renamed or transferred, update the app's repo URL in Mooring`, or `the app's repo URL has no owner/name to compare the event's repository with` |
+  | The same signed body was not accepted before | `409` `replay rejected` | `replayed delivery (the same signed body again)` |
+
+- For actions other than `closed`, GitHub's **Redeliver** button works only within 5 minutes of
+  the pull request's last update, and not for an event from before Mooring last started. A push to
+  the pull request sends a new event.
+- A `closed` event is accepted at any time, also after a restart, so a late or redelivered
+  `closed` removes the preview. A copy of it within 6 minutes of the accepted one answers `409`.
+- After the repository is renamed or moved to another owner, previews stop with `422` until the
+  app's repo URL is changed to the new name.
 - A preview is deployed on the `pull_request` actions `opened`, `reopened`, `synchronize` and
   `ready_for_review`, and removed on `closed`. These and every other action answer `202`.
 - An unknown token, previews turned off, or a path that is not exactly `/webhook/pr/<token>`

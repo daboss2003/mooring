@@ -718,7 +718,7 @@ func cmdServe(args []string) error {
 			dnsPlugins = edge.NewDNSPlugins(providers)
 			// The installer always exists when a namespace uses dns01: even when it can't install (as root),
 			// its Sync sets the plugin state from each launched binary.
-			dnsInstaller = ownedCaddyInstaller(ownedDir, caddyPin, dnsPlugins, log)
+			dnsInstaller = ownedCaddyInstaller(ownedDir, caddyPin, cfg.Edge.CaddySHA256, dnsPlugins, log)
 			dnsInstaller.Providers = providers
 			missing = dnsInstaller.Check(ctx)
 			if len(missing) > 0 && asRoot {
@@ -789,7 +789,7 @@ func cmdServe(args []string) error {
 				hosts := cfgStore.AllCertHosts()
 				out := make([]edge.CertHost, len(hosts))
 				for i, h := range hosts {
-					out[i] = edge.CertHost{Hostname: h.Hostname, CA: h.CA}
+					out[i] = edge.CertHost{Hostname: h.Hostname, CA: h.CA, AppID: h.Project}
 				}
 				return out
 			})
@@ -895,7 +895,7 @@ func cmdServe(args []string) error {
 			refresher := dnsInstaller
 			if refresher == nil && ownedDir != "" {
 				if fi, serr := os.Lstat(edge.OwnedCaddyPath(ownedDir)); serr == nil && fi.Mode().IsRegular() {
-					refresher = ownedCaddyInstaller(ownedDir, caddyPin, edge.NewDNSPlugins(nil), log)
+					refresher = ownedCaddyInstaller(ownedDir, caddyPin, cfg.Edge.CaddySHA256, edge.NewDNSPlugins(nil), log)
 					refresher.OnSwap, refresher.CheckBuild, refresher.RefusedRender = sup.Restart, checkBuild, refusedRender
 				}
 			}
@@ -913,19 +913,8 @@ func cmdServe(args []string) error {
 							return
 						case rerr != nil:
 							log.Warn("edge: refreshing the Mooring-owned Caddy build failed", "path", owned, "err", rerr.Error())
-							retry := ". Mooring tries again after the next scan (at most once a day); to retry now: sudo rm " + owned + " && sudo mooring setup --yes"
-							switch {
-							case errors.Is(rerr, edge.ErrHeldByConfig):
-								retry = ". The current build keeps running; Mooring tries again after a scan once Caddy accepts the edge config"
-							case errors.Is(rerr, edge.ErrBuildCheckFailed):
-								// Intentional: no rm + setup hint — setup checks a build only against config.yaml's edge
-								// settings, not the routes the edge serves, so it could install the refused build and the
-								// edge would restart onto a binary that rejects its config.
-								retry = ". The current build keeps running; Mooring tries again after the next scan (at most once a day)"
-							}
 							o = alert.Outbox{Kind: "caddy_build_refresh_failed", DedupeKey: "caddyrefresh:fail:" + day,
-								Summary: "The Mooring-owned Caddy build (" + owned + ") has a vulnerability with a fix available, but installing a current build failed: " +
-									rerr.Error() + retry}
+								Summary: caddyRefreshFailedSummary(owned, rerr)}
 						default:
 							log.Info("edge: installed a current Mooring-owned Caddy build after the host scan found a fixed vulnerability", "path", owned)
 							o = alert.Outbox{Kind: "caddy_build_refreshed", DedupeKey: "caddyrefresh:ok:" + day,
@@ -1310,12 +1299,21 @@ func cmdServe(args []string) error {
 	var edgePool scale.EdgeReconciler
 	if edgeRecon != nil {
 		edgeRecon.SetPoolDiscoverer(srv.DiscoverEdgePools)
+		// POST /api/v1/apps/<app>/deploy on the dashboard hostname is open at the edge to the address
+		// ranges of active deploy tokens (the dashboard still checks the token).
+		edgeRecon.SetAPIDeployRanges(srv.APIDeployRanges)
 		edgeRecon.SetStatusHook(srv.OnEdgeRouteStatus)
 		edgePool = edgeRecon
 		// Alerts (and flags on the Edge page) while a stored catch-all serves no certificate.
 		wg.Add(1)
 		go func() { defer wg.Done(); srv.RunCatchAllWatch(ctx) }()
 	}
+	// Once per database, the cert-binding records older releases left out are written (renewal copies a
+	// binding's key only while it has its record), and at each later start those of the apps whose stored
+	// mooring.yaml couldn't be read then, once they read (a deploy ends it for its app): before the first
+	// renewal and before anything can deploy, and after the edge hooks above, so the reconcile it asks for
+	// renders the routes with their containers.
+	srv.RegisterCertBindingRecords(ctx)
 
 	// Self-healing supervisor (M13, plan §8.5): a bounded watcher at the poll cadence
 	// that acts ONLY through the gated write path (srv.Remediate via RunHeld) behind
@@ -2042,9 +2040,31 @@ func serveCaddyPin(ctx context.Context, cfg *config.Config, marker edge.Adoption
 
 // ownedCaddyInstaller is the installer of Mooring-owned Caddy builds (the DNS plugin install loop, the
 // refresh after a host scan), always with the guard: it resolves the Caddy it inspects through pin and
-// records every build it installs.
-func ownedCaddyInstaller(ownedDir string, pin *edge.BinPin, state *edge.DNSPlugins, log *slog.Logger) *edge.DNSPluginInstaller {
-	return &edge.DNSPluginInstaller{DataDir: ownedDir, State: state, Log: log, Pin: pin}
+// records every build it installs. expectSHA256 is config.yaml's edge.caddy_sha256 ("" = no pin): a
+// download with another SHA-256 is refused before anything runs it.
+func ownedCaddyInstaller(ownedDir string, pin *edge.BinPin, expectSHA256 string, state *edge.DNSPlugins, log *slog.Logger) *edge.DNSPluginInstaller {
+	return &edge.DNSPluginInstaller{DataDir: ownedDir, State: state, Log: log, Pin: pin, ExpectSHA256: expectSHA256}
+}
+
+// caddyRefreshFailedSummary is the caddy_build_refresh_failed text for err, the failed refresh of the
+// owned build at owned: what happened and what to do.
+func caddyRefreshFailedSummary(owned string, err error) string {
+	retry := ". Mooring tries again after the next scan (at most once a day); to retry now: sudo rm " + owned + " && sudo mooring setup --yes"
+	switch {
+	case errors.Is(err, edge.ErrDigestMismatch):
+		// The download is not the build edge.caddy_sha256 names; every download is, until the key changes
+		// (the build server serves its latest build). The key is read at start, hence the restart.
+		retry = ". The current build keeps running. To install a newer build, check it, set edge.caddy_sha256 to its SHA-256 and run `sudo systemctl restart mooring`; Mooring tries again after the next scan (at most once a day)"
+	case errors.Is(err, edge.ErrHeldByConfig):
+		retry = ". The current build keeps running; Mooring tries again after a scan once Caddy accepts the edge config"
+	case errors.Is(err, edge.ErrBuildCheckFailed):
+		// Intentional: no rm + setup hint — setup checks a build only against config.yaml's edge
+		// settings, not the routes the edge serves, so it could install the refused build and the
+		// edge would restart onto a binary that rejects its config.
+		retry = ". The current build keeps running; Mooring tries again after the next scan (at most once a day)"
+	}
+	return "The Mooring-owned Caddy build (" + owned + ") has a vulnerability with a fix available, but installing a current build failed: " +
+		err.Error() + retry
 }
 
 // caddyBuildRefusedError is pinnedRelaunchCheck's refusal: the restart is held back because of the file

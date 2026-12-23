@@ -23,6 +23,7 @@ import (
 	"github.com/daboss2003/mooring/internal/compose"
 	"github.com/daboss2003/mooring/internal/crypto"
 	"github.com/daboss2003/mooring/internal/definition"
+	"github.com/daboss2003/mooring/internal/dockerexec"
 	"github.com/daboss2003/mooring/internal/git"
 	"github.com/daboss2003/mooring/internal/gitstore"
 )
@@ -1031,6 +1032,23 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		s.gitStore.SetState(bg, slug, "update_blocked")
 		return nil, err
 	}
+	// A route on the dashboard hostname fails the deploy before anything is built (applyRoutes, which
+	// runs after the rollout, re-checks on every ingest path).
+	if err := s.dashboardRouteConflict(def); err != nil {
+		s.gitStore.SetState(bg, slug, "update_blocked")
+		return nil, err
+	}
+	// So does a route on a hostname another app has a cert binding for.
+	if err := s.routesCertBindingConflict(ctx, slug, def); err != nil {
+		s.gitStore.SetState(bg, slug, "update_blocked")
+		return nil, err
+	}
+	// So does a cert binding on the dashboard hostname or on another app's (registerCertBindings and every
+	// key copy check again). The app's own routes are the ones it deploys: they are stored after the rollout.
+	if err := s.defCertBindingConflict(ctx, slug, def); err != nil {
+		s.gitStore.SetState(bg, slug, "update_blocked")
+		return nil, err
+	}
 	// A catch-all needs its namespace's DNS plugin for its wildcard certificate: refuse ADDING one while
 	// the plugin is known missing, before anything is built (applyRoutes re-checks on every ingest path).
 	catchAllWarns, cerr := s.catchAllWildcardCheck(slug, def)
@@ -1044,6 +1062,12 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	// A listener another app's L4 route holds fails the deploy here, before anything starts (applyRoutes
 	// stores the routes only after the rollout).
 	if err := s.checkL4Collisions(ctx, slug, def); err != nil {
+		s.gitStore.SetState(bg, slug, "update_blocked")
+		return nil, err
+	}
+	// So does every other refusal applyDefinition (after the rollout) would make: a scaling or ops_interface
+	// entry those stores refuse, and the rest of the route checks.
+	if err := s.checkApply(ctx, slug, def); err != nil {
 		s.gitStore.SetState(bg, slug, "update_blocked")
 		return nil, err
 	}
@@ -1185,6 +1209,15 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		s.gitStore.SetState(bg, slug, "update_blocked")
 		return nil, err
 	}
+	// The cert-binding rows before this deploy registers its own. The clean-up of a failure below keeps their
+	// bindings (an earlier deploy that started its version and then failed leaves its bindings, which the stored
+	// mooring.yaml doesn't name, and that version's containers mount their copies) and gives each row it keeps
+	// these values back (this deploy may have rewritten it: a changed CA).
+	prevRecords, herr := s.certBindingRecordsOf(slug)
+	if herr != nil {
+		s.gitStore.SetState(bg, slug, "update_blocked")
+		return nil, certBindingsUnreadable(herr)
+	}
 	// Register cert_bindings so the managed edge issues each hostname's cert, then
 	// sync the issued leaf into the run dir (blocks until issued). Replaces the
 	// docker.sock cert-reloader: no container holds the socket.
@@ -1192,6 +1225,27 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		s.gitStore.SetState(bg, slug, "update_blocked")
 		return nil, err
 	}
+	// newVersionRuns is set once a container of this deploy's version may run (or start from its compose file
+	// left in place): its cert bindings are then that version's, and its containers mount their copies.
+	newVersionRuns := false
+	// From here a failure leaves this deploy's mooring.yaml unstored (applyDefinition stores it after the
+	// rollout): until its version may run, the cert bindings it registered that the stored one doesn't have go
+	// again, with their copies (those with a row before it keep theirs), and the rows that stay get their values
+	// from before it back (dropFailedDeployCertBindings).
+	// Intentional: skipped when the deploy panics (retErr is still nil while the panic unwinds through here,
+	// the recover above sets it later): the panic may have left the single DB connection busy, as for the app
+	// rules record. Its own panic is logged and leaves the deploy's outcome as it was.
+	defer func() {
+		if retErr == nil || newVersionRuns {
+			return
+		}
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.logDeployPanic("cert binding clean-up", slug, rec)
+			}
+		}()
+		s.dropFailedDeployCertBindings(ctx, slug, prevRecords, onLine)
+	}()
 	// Wait for ACME to finish issuing each cert_binding (the edge was just told to),
 	// then copy the leaf in. This makes one deploy self-complete instead of failing
 	// closed and forcing a manual re-deploy.
@@ -1314,6 +1368,12 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		// The job's dependencies it started run the new version even if the deploy ends here (finishMountStops
 		// judges what it stopped against them, and says so).
 		mounts.releaseDepsStarted(rr.started)
+		// Intentional: a job that ran keeps the new version's bindings even when nothing else starts below: no
+		// failure after it puts the compose file back (rel != nil), so restarts, scale-ups and scheduled tasks
+		// start containers of this version from it.
+		if len(rr.started) > 0 || rerr == nil {
+			newVersionRuns = true
+		}
 		if rerr != nil {
 			return nil, failed(rerr)
 		}
@@ -1349,12 +1409,37 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		// Every rollout step's `up` goes through runUpWithConflictReap, which counts it.
 		noneStarted := rerr != nil && stepsRun() == len(out.failedToStart(out.steps))
 		if out.allFailed() || noneStarted {
-			// Nothing started, so the OLD containers are still running: undo as for a failed whole-project up
-			// (a volume a dependency the job started uses keeps the new owner), and the containers the mount step
-			// stopped are started again (finishMountStops), as before the boundary.
-			mounts.newReleaseNotStarted()
+			// Every start that ran failed: undo as for a failed whole-project up (a volume a dependency the job
+			// started uses keeps the new owner). Compose creates a service's new container before it starts it, so a
+			// failed start may still have left one of the new release (failedStartsLeftContainers, which reads the
+			// app's containers from the read plane). Then the deploy may run it, as after a failed whole-project up
+			// that may have started containers (upMayHaveStarted): the new release's compose file and cert bindings
+			// stay, and what the mount step stopped is compose's (finishMountStops removes it). Otherwise nothing of
+			// the new release exists and the OLD containers still run: the compose file this deploy replaced is put
+			// back, and what the mount step stopped is started again, as before the boundary.
+			left, read := s.failedStartsLeftContainers(ctx, slug, out)
+			// Intentional: when the app's containers can't be read (the socket proxy is down), the new compose file
+			// and cert bindings stay, as if a container of the new release were left: keeping a compose file and a
+			// binding nothing runs costs less than taking the key from a container that mounts it. What the mount
+			// step stopped is still started again, as when none is left: the start goes through the start guard,
+			// which reads the containers itself (it refuses while they can't be read), and one that can't start next
+			// to what runs is removed instead (removeLeftStoppedHeld). Only a container the read lists makes it
+			// compose's.
+			mayRun := !read || len(left) > 0
+			switch {
+			case !read:
+				onLine("kept the new compose file: this app's containers could not be read to tell whether a failed start left a container of the new release")
+			case len(left) > 0:
+				onLine("kept the new compose file: a container of the new release of " + strings.Join(left, ", ") + " exists although its start failed")
+			}
+			if mayRun {
+				newVersionRuns = true
+			}
+			if len(left) == 0 {
+				mounts.newReleaseNotStarted()
+			}
 			s.rollbackVolumeOwnership(bg, volumesNotUsedBy(def, slug, reconciledVols, relStarted), onLine)
-			if rel == nil {
+			if rel == nil && !mayRun {
 				s.putBackCompose(ctx, prevCompose, "", onLine)
 			}
 			s.streamOOMHint(ctx, slug, declared, onLine)
@@ -1366,6 +1451,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 			}
 			return nil, failed(fmt.Errorf("the deploy stopped before any service was started: %w", rerr))
 		}
+		newVersionRuns = true // a copy of the new version started
 		problems = withReleaseProblems(relProblems, out.problems, out.steps)
 		if len(problems) > 0 {
 			// Intentional: the deploy carries on past a service that failed to start or settle, so the rest of
@@ -1398,6 +1484,12 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		// The deploy never waits on the start gate (it may be the fix for the unhealthy service), but the
 		// autoscaler and self-heal wait for what it started to settle before starting more.
 		s.recordStart(slug, "", upStart, false)
+		// Intentional: a failed up counts as started unless it was refused before compose ran. Compose may have
+		// started some services before it failed, and they mount the new bindings' copies; keeping a binding no
+		// container uses costs less than taking the key from one that does.
+		if runErr == nil || upMayHaveStarted(runErr) {
+			newVersionRuns = true
+		}
 		if refusal := (*StartRefusal)(nil); errors.As(runErr, &refusal) {
 			// The start guard refused the first `up` before compose ran: nothing of the new release was created or
 			// started (a refused retry after a name-conflict reap carries no *StartRefusal: the first up ran).
@@ -1528,6 +1620,14 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		pcancel()
 	}
 	return problems, nil
+}
+
+// upMayHaveStarted reports whether a whole-project `up` that failed with err may have started a container:
+// always, unless it was refused before compose ran (the start guard's *StartRefusal on the first up, or the
+// write plane being off).
+func upMayHaveStarted(err error) bool {
+	var refusal *StartRefusal
+	return !errors.As(err, &refusal) && !errors.Is(err, dockerexec.ErrWritePlaneDisabled)
 }
 
 // pruneDeletedTrackedFiles removes from the run dir the git-tracked files present in

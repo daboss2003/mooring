@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"testing"
+	"time"
 
 	"github.com/daboss2003/mooring/internal/definition"
 )
@@ -49,6 +50,23 @@ func TestParsePREvent(t *testing.T) {
 	for _, bad := range []string{`not json`, `{}`, `{"action":"opened"}`, `{"number":5}`, `{"action":"opened","number":0}`, `{"action":"opened","number":-1}`} {
 		if _, ok := parsePREvent([]byte(bad)); ok {
 			t.Errorf("bad payload %q should not parse", bad)
+		}
+	}
+	// The freshness and repository fields (v0.38.0): read whether or not the action is one acted on.
+	full := `{"action":"closed","number":3,"pull_request":{"updated_at":"2026-12-22T10:00:00Z","head":{"ref":"f","repo":{"full_name":"forker/shop"}},"base":{"repo":{"full_name":"Acme/Shop"}}},"repository":{"full_name":"Acme/Shop"}}`
+	ev, ok = parsePREvent([]byte(full))
+	want := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	if !ok || !ev.UpdatedAt.Equal(want) || ev.Repo != "Acme/Shop" || ev.BaseRepo != "Acme/Shop" {
+		t.Errorf("full payload: %+v ok=%v", ev, ok)
+	}
+	ev, ok = parsePREvent([]byte(`{"number":0,"pull_request":{"updated_at":"2026-12-22T10:00:00+01:00"},"repository":{"full_name":"o/r"}}`))
+	if ok || !ev.UpdatedAt.Equal(want.Add(-time.Hour)) || ev.Repo != "o/r" {
+		t.Errorf("fields of an event not acted on: %+v ok=%v", ev, ok)
+	}
+	for _, bad := range []string{`"yesterday"`, `""`, `0`, `"2026-12-22 10:00:00"`} {
+		ev, _ := parsePREvent([]byte(`{"action":"opened","number":1,"pull_request":{"updated_at":` + bad + `}}`))
+		if !ev.UpdatedAt.IsZero() {
+			t.Errorf("updated_at %s read as %v, want zero", bad, ev.UpdatedAt)
 		}
 	}
 }

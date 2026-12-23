@@ -7,3 +7,5 @@ services:
         environment:
             - DATABASE_URL=${DATABASE_URL}
             - MOORING_COMMIT=0123456789abcdef0123456789abcdef01234567
+        cap_drop:
+            - NET_RAW

@@ -49,12 +49,22 @@ type edgeRefusedView struct {
 	Reason string // Caddy's error (dns01 tokens redacted), truncated
 }
 
+// edgeNotServedView is a hostname the edge leaves out entirely (edge.RefusedHosts).
+type edgeNotServedView struct {
+	Hostname string
+	AppID    string // "" when no app is known
+	CertOnly bool   // a cert binding's hostname, not a route's
+	Reason   string
+	Fix      string // notServedFix: "ca" | "dashboard" | ""
+}
+
 type edgeView struct {
-	Reason  string // non-empty when the edge isn't owned (banner)
-	Dark    []edgeDarkView
-	Plugins []edgePluginView
-	Refused []edgeRefusedView
-	Routes  []edgeRouteView
+	Reason    string // non-empty when the edge isn't owned (banner)
+	Dark      []edgeDarkView
+	NotServed []edgeNotServedView
+	Plugins   []edgePluginView
+	Refused   []edgeRefusedView
+	Routes    []edgeRouteView
 }
 
 // pluginView maps a provider's plugin state to its Edge page row.
@@ -84,6 +94,12 @@ func (s *Server) handleEdge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ev := &edgeView{Reason: s.edgeReason, Dark: s.darkCatchAlls()}
+	if es := edgeServingOf(s); es != nil {
+		for _, rf := range es.Refused() {
+			ev.NotServed = append(ev.NotServed, edgeNotServedView{Hostname: rf.Hostname, AppID: rf.AppID, CertOnly: rf.CertOnly,
+				Reason: deployText(rf.Reason, 300), Fix: notServedFix(rf.Reason)})
+		}
+	}
 	for _, st := range s.edgeDNSPlugins.Snapshot() {
 		ev.Plugins = append(ev.Plugins, pluginView(st))
 	}

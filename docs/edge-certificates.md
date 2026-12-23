@@ -246,9 +246,35 @@ record is protected by an HMAC keyed from `encryption_key`. Mooring does not run
 - After `encryption_key` is rotated with `encryption_key_previous` set, Mooring rewrites the record
   under the new key at its next start.
 - The record holds the digest of what was downloaded over TLS. Caddy's download server publishes no
-  checksum or signature, so the record does not prove where a build came from.
+  checksum or signature, so the record does not prove where a build came from. To accept only a
+  build you checked, set `edge.caddy_sha256` ([Pin the download](#pin-the-download)).
 - The system `caddy` package is not checked by Mooring. It is owned by root and updated by the
   package manager.
+
+### Pin the download
+
+`edge.caddy_sha256` in `config.yaml` is the SHA-256 of the one Caddy build Mooring may install.
+With it set, every download (by `setup`, by the plugin install at start, by the refresh after a
+scan) is compared with it before anything runs the file. A download with another SHA-256 is deleted
+and the current Caddy keeps running. Without the key nothing is compared.
+
+```yaml
+edge:
+  caddy_sha256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+```
+
+- The value is 64 lowercase hexadecimal characters, as `sha256sum <file>` prints them. Another
+  value is refused:
+  `edge.caddy_sha256: must be the SHA-256 of a Caddy build: 64 lower-case hexadecimal characters (sha256sum <file>)`.
+- It is set in `config.yaml` only, and read at start.
+- The download server returns its newest build. After a Caddy or plugin release the download no
+  longer matches the key.
+
+| Where | When the download does not match |
+|---|---|
+| `sudo mooring setup --yes` | The plan has the line `check its SHA-256 equals edge.caddy_sha256 before running it`. Setup prints a `WARNING` with `the downloaded build's SHA-256 is <got>, edge.caddy_sha256 is <want>; keeping the current Caddy` and ``The current Caddy stays in use. Check the download, then set edge.caddy_sha256 to its SHA-256 or remove the key, and run `sudo mooring setup --yes` again.``, then runs the next step. |
+| The DNS plugin install at start | Nothing more is downloaded until Mooring restarts. The provider's error under **DNS-01 plugins** ends with `; nothing more is downloaded until Mooring restarts: set edge.caddy_sha256 in config.yaml to the build you expect, or remove it, then restart Mooring`. The log has `edge: the downloaded Caddy build is not the one edge.caddy_sha256 names, so it was deleted unrun; …` at level `ERROR`. Wildcards that need the plugin stay off. |
+| The refresh after a scan | The `caddy_build_refresh_failed` alert ends with ``. The current build keeps running. To install a newer build, check it, set edge.caddy_sha256 to its SHA-256 and run `sudo systemctl restart mooring`; Mooring tries again after the next scan (at most once a day)``. |
 
 ### Updating the build
 
@@ -404,6 +430,22 @@ Rules:
 - A claimed hostname is never served by the catch-all. A request to a path its own routes do not
   serve (`api.<domain>/other` when `api` routes only `/v1`) gets `404`.
 - `subdomain: "*"` is valid on a route only, not on a cert binding.
+- A catch-all the app does not have yet is refused while another app has a cert binding exactly
+  one label below the base domain:
+  `catch-all route "*.<domain>" would serve "<host>", a cert binding of app "<app>" — remove that binding first or pick a different namespace`.
+  The message names the first such binding, in order of app name, whose app does not route that
+  hostname itself.
+  When the cert bindings can't be read:
+  `catch-all route "*.<domain>": could not check the other apps' cert bindings: <error>`; when the
+  routes can't be read:
+  `catch-all route "*.<domain>": could not check the other apps' edge routes: <error>`. Not
+  refused: a catch-all the app already has, the app's own cert bindings, a cert binding whose own
+  app routes that exact hostname (on any path), a cert binding on the base domain itself and one
+  two or more labels below it. The check runs in a deploy, before
+  the build, and at every dashboard save that stores the app's definition.
+- Another app's cert binding exactly one label below the base domain is refused while the
+  catch-all exists, unless that app routes the hostname itself
+  ([Hostnames a cert binding may name](#hostnames-a-cert-binding-may-name)).
 - A deploy is refused when the base domain has no `dns01`
   (`… needs dns01 on namespace …`) or no `catch_all: true` (`… needs operator consent: set catch_all: true …`).
 - A deploy that adds a catch-all is refused while the wildcard is known to be off (the plugin
@@ -498,8 +540,10 @@ everything else uses `edge.acme_ca`.
   `dns01`.
 - Routes that share a hostname share one certificate: give them the same `ca`. When they differ,
   the route whose `path_prefix` sorts first decides.
-- When a CA is removed from `edge.cas` while a deployed route still names it, the edge requests
-  that hostname's certificate from `edge.acme_ca` after the restart.
+- When a CA is removed from `edge.cas` while a deployed route or cert binding still names it, the
+  edge leaves that hostname out after the restart: no route and no certificate. Mooring raises the
+  `edge_route_not_served` alert until the CA is back in `edge.cas` (and Mooring restarted) or the
+  `ca` is changed and the app deployed ([Hostnames the edge leaves out](./edge-and-tls.md#hostnames-the-edge-leaves-out)).
 
 ## Certificates for app containers
 
@@ -557,6 +601,21 @@ absolute path in the container) and an optional `ca`. The key table is in the
 
 During a deploy:
 
+- Before it builds, the deploy reads the app's registrations, also for an app without cert
+  bindings, then registers each binding. When the registrations can't be read, the deploy fails:
+  `could not read the app's cert binding records: <error> — the deploy stopped before building anything; deploy again once Mooring's database can be read`.
+  When a registration can't be written, the deploy fails:
+  `cert_binding "<host>" (service "<service>") could not be registered: <error> — the deploy stopped before building anything; deploy again once Mooring's database accepts writes`.
+  Then it records that it registered the app's bindings, also for an app without cert bindings,
+  which ends the registration of the first start of v0.38.0 for the app (below). When that can't
+  be written, the deploy fails:
+  `could not record that this deploy registered the app's cert bindings: <error> — the deploy stopped before building anything; deploy again once Mooring's database accepts writes`.
+  After either failure the registrations it wrote are put back as they were, none is removed and
+  no certificate is copied. When one can't be put back, the deploy log has
+  `warning: the cert binding records this deploy wrote before the failure could not all be put back as they were: <host>: <error>`
+  (one `<host>: <error>` per registration, separated by `; `), and the Mooring log has
+  `deploy: could not put back the cert binding records a failed registration wrote` (level `WARN`).
+  Either way the app's state is `update_blocked`.
 - Mooring waits up to 150 seconds for the edge to obtain each certificate. The deploy log shows
   `waiting for the edge to issue the TLS cert for <hostname> via ACME (automatic; up to 2m30s)…` and
   a progress line every 15 seconds.
@@ -565,13 +624,55 @@ During a deploy:
 
 Renewal:
 
-- Every hour Mooring copies each deployed app's certificates from the edge again. When a
-  certificate changed, the services that mount it are recreated, one at a time when deploys use
-  [paced starts](./gitops.md#paced-starts).
-- A deploy that runs at the same time goes first; the renewal is done at the next hourly check.
+- Every hour Mooring copies each deployed app's certificates from the edge again, for the cert
+  bindings of the app's stored `mooring.yaml`. When a certificate changed, the services that mount
+  it are recreated, one at a time when deploys use [paced starts](./gitops.md#paced-starts). A
+  service whose compose file does not mount the binding's folder yet (a binding added on the
+  dashboard) is not recreated for it.
+- A binding is copied only while it is registered. A deploy or a dashboard add registers it;
+  removing it from `mooring.yaml` and deploying, or deleting it on the dashboard, removes the
+  registration. A binding of the stored `mooring.yaml` without a registration (a deploy that
+  removed it failed, a dashboard add could not write it, or the upgrade to v0.38.0 left it out,
+  below) is refused: Mooring removes the `tls.crt` and `tls.key` it copied for it and raises the
+  `critical` `cert_binding_not_copied` alert with
+  `cert_binding "<host>" is not registered for this app (a deploy that removed it from mooring.yaml failed, or it could not be registered)`.
+- On the first start of v0.38.0, Mooring registers each binding of an app's stored `mooring.yaml`
+  that has no registration: a binding whose registration an older release gave to another binding
+  of the app under the same name, and a binding added on the dashboard that no deploy has
+  registered yet. It copies no certificate and recreates no service. A binding a deploy would
+  refuse, or whose registration Mooring's store refuses (its name, hostname or certificate folder),
+  is left out and logged; any other error writing a registration stops the registration. An app
+  whose stored `mooring.yaml` fails its integrity check is skipped and listed. This runs once per
+  database; after a database error it runs again at the next start. At each later start, Mooring
+  registers the missing bindings of the listed apps whose stored `mooring.yaml` now reads, the
+  same way, and only of those apps; such an app leaves the list. Deleting an app takes it off the
+  list. Once a deploy has registered an app's bindings, no start registers them again, also when
+  the first start's registration has not finished, and a listed app leaves the list
+  ([Keep Mooring up to date](./installation.md#keep-mooring-up-to-date)).
+- When the app's registrations can't be read, nothing is copied or removed for the app. Each
+  binding raises the `warning` alert with
+  `cert_binding "<host>": could not read the app's cert bindings: <error>`.
+- When the hourly check finds a deploy or another git operation running, it copies nothing for
+  that app and the apps after it in that check, also when the operation ends meanwhile. Their
+  `cert_binding_not_copied` alerts stay as they are. The log has
+  `cert-renew: a git operation is running; this tick copies nothing (the next tick retries)` (level
+  `INFO`, with `app=<app>`). The next hourly check copies them.
 - A service the operator stopped is not recreated. A service that only runs scheduled tasks is not
   recreated; it reads the new files at its next run.
 - Self-healing does not act on the service while it is recreated.
+- Each binding is copied on its own. A binding that is not copied is logged at level `WARN` as
+  `cert-renew: a cert binding was not copied` and raises the `cert_binding_not_copied` alert; its
+  service is not recreated. The app's other bindings are renewed.
+
+The `cert_binding_not_copied` alert, one per app, service and hostname, raised once while it lasts:
+
+| Level | Text |
+|---|---|
+| `critical` (the binding is refused) | `app <app>, service <service>: <message>. Mooring removed the certificate and key it had copied into the app; fix the cert binding in mooring.yaml and deploy.` When the files could not be removed, it ends `. Fix the cert binding in mooring.yaml and deploy.` |
+| `warning` (the certificate could not be read or written, or the app's registrations could not be read) | `app <app>, service <service>: the certificate for <host> could not be copied into the app: <error>. The service keeps the copy it has; Mooring tries again every hour.` |
+
+It resolves with `the certificate for <host> is copied into app <app> (service <service>) again`,
+or `<host> is no longer a cert binding of app <app> (service <service>)`.
 
 Limits:
 
@@ -581,6 +682,129 @@ Limits:
   labels below it, or a `ca`.
 - Cert bindings need `edge.mode: managed`.
 - [PR previews](#hostnames-of-pr-previews) drop every cert binding.
+
+### Hostnames a cert binding may name
+
+A cert binding names one of the app's own route hostnames, or a hostname no other app uses.
+Hostnames are compared in any case, with one trailing dot ignored. Refused:
+
+| Message | Cause |
+|---|---|
+| `cert_binding "<host>" is the dashboard hostname — pick a different one` | The hostname is the dashboard hostname. |
+| `cert_binding "<host>" is used by app "<other>" — a cert binding can only name this app's own hostnames or one no other app uses` | Another app has a route on the hostname (any path, managed ntfy included) or a cert binding for it. |
+| `cert_binding "<host>" is served by app "<other>"'s catch-all route "*.<domain>" — a cert binding can only name this app's own hostnames or one no other app uses` | The hostname is exactly one label below the base domain of another app's [catch-all route](#catch-all-routes), and this app has no route on the hostname. A route of this app on the hostname, on any path, allows the binding. A deploy reads this app's routes from the `mooring.yaml` it deploys: a route and a binding added in one commit deploy, and a commit that removes the route but keeps the binding is refused. When the deploy that adds them fails before a container of the new version may run, the binding is removed again (below). The dashboard form and the hourly copy read the routes the app's last deploy stored. |
+| `cert_binding "<host>": could not check the edge routes: …`, `cert_binding "<host>": could not check the other apps' cert bindings: …` | The check could not read the routes or the cert bindings. The binding is refused. |
+
+The check runs:
+
+- in a git deploy, before the build: the deploy fails and the app's state is `update_blocked`;
+- in the dashboard's cert binding form: `422` with `cert binding rejected: <message>`;
+- before every copy of the certificate into the app, in a deploy and in the hourly renewal.
+
+When the check refuses a binding at a copy, Mooring removes `tls.crt` and `tls.key` from the
+binding's folder in the app. A symbolic link there is not followed. When they cannot be removed,
+the message ends with `; the copy already in the app directory could not be removed: …`.
+
+A route on a hostname another app has a cert binding for is refused too, when the hostname is new
+to the route's app: a hostname the app already routes, on any path, is not checked
+([Put an app on a domain](./edge-and-tls.md#put-an-app-on-a-domain)). So is a new catch-all route
+over another app's cert binding ([Catch-all routes](#catch-all-routes)).
+
+Removing an entry from `cert_bindings` and deploying removes the binding: the edge stops requesting
+its certificate, and another app may use the hostname. Before it builds, the deploy removes the
+binding and the `tls.crt` and `tls.key` Mooring copied to `.mooring/certs/<service>/<hostname>/`.
+The app's running containers lose those files at once, and a deploy that fails later leaves no copy
+behind. The deploy log has
+`removed the cert binding for <host> (no longer in mooring.yaml)`. When the copy can't be removed
+(a symbolic link there is not followed), the log has
+`warning: the cert binding for <host> was removed, but the copy already in the app directory could not be removed: …`
+and the deploy goes on. A binding that only gets its new internal name
+(`<service>_AT_<hostname>`) keeps its copy. Bindings of an app without a stored `mooring.yaml`,
+saved with the dashboard form, are not removed this way.
+
+A deploy registers its cert bindings before it builds and stores its `mooring.yaml` only after
+the new version started. When it fails while no container of the new version may run, it removes
+the registration of each binding the stored `mooring.yaml` does not have, with the `tls.crt` and
+`tls.key` copied for it: the edge stops requesting the certificate, and another app may use the
+hostname. No container of the new version may run when the deploy fails:
+
+- before the release command runs and the services start, also when it waited 150 seconds for a
+  certificate or a build failed;
+- in a release command that failed without starting a dependency;
+- in a paced start that started no service, when no failed start left a container of the new
+  release and Mooring could read the app's containers, or when the start check refused every
+  start;
+- in an **all at once** `up` refused before Docker Compose ran: the start check refused it, or
+  the write plane is disabled ([the memory gate](./architecture.md#the-memory-gate)).
+
+Once a container of the new version may run, the bindings the deploy registered stay, with their
+certificates and keys: after a release command that succeeded or started a dependency, a paced
+start that started a service, a paced start whose failed start left a container of the new release
+or for which Mooring could not read the app's containers (when the start check did not refuse
+every start), or an **all at once** `up` that failed
+after Docker Compose ran ([When a deploy fails](./gitops.md#when-a-deploy-fails)). A dependency of
+the release command whose start failed counts as started when it has a container afterwards whose
+state is `running`, `restarting` or `paused` and that was not in one of those states just before the
+start (any such container counts when Mooring could not read them then), or when Mooring can't read
+the app's containers. A dependency start that the start check refused counts as not started.
+Mooring reads the containers from Docker at that moment, not from the dashboard's container view. Such a binding stays registered until a
+deploy of a `mooring.yaml` without it. The hourly copy renews it once a deploy stores a
+`mooring.yaml` that has it.
+
+A binding that had a registration before the deploy is never removed by this clean-up. On a first
+deploy no `mooring.yaml` is stored, so every binding without an earlier registration is removed.
+So a cert binding added in one commit with its route, under another app's catch-all, is removed
+again when that deploy fails before a container of the new version may run. The bindings of the
+stored `mooring.yaml` keep their registrations; one the deploy removed because it is no longer in
+the new `mooring.yaml` stays removed, and the hourly copy refuses it (above). Bindings saved with
+the legacy dashboard form are not touched.
+
+Each binding that stays and had a registration before the deploy gets the values of that
+registration back, for example a `ca` the deploy changed. This happens also when the stored
+`mooring.yaml` can't be read; then nothing is removed. When a registration was removed or put
+back, the edge is updated.
+
+| Deploy log line | Meaning |
+|---|---|
+| `removed the cert binding for <host> (the deploy failed, and the deployed mooring.yaml doesn't have it)` | The registration and the copy are removed. |
+| `warning: the cert binding for <host> was removed, but the copy already in the app directory could not be removed: …` | The registration is removed; `tls.crt` or `tls.key` stays, for example behind a symbolic link, which is not followed. Remove the files from `/var/lib/mooring-apps/<slug>/.mooring/certs/<service>/<hostname>/`. |
+| `warning: could not remove the cert bindings this deploy added: <error>`, or `warning: the stored mooring.yaml could not be read, so the cert bindings this deploy added were kept: <error>` | Nothing was removed: the edge keeps requesting those certificates, and other apps can't use the hostnames. The app's next deploy removes the bindings its `mooring.yaml` does not have. The registrations from before the deploy are still put back. |
+| `put back the cert binding for <host> as it was before this deploy (the deploy failed)` | The registration has its values from before the deploy again, for example its earlier `ca`. |
+| `warning: the cert binding records this deploy changed could not all be put back as they were: <host>: <error>` | A registration keeps the values this deploy wrote, for example its new `ca`; one `<host>: <error>` per registration, separated by `; `. When the registrations could not be read, the line ends with the error alone. The Mooring log has `deploy: could not put back the cert binding records a failed deploy changed` (level `WARN`). Deploy again once the database accepts writes. |
+
+### Cert bindings changed in the dashboard
+
+The **Managed config files** page of an app with a stored `mooring.yaml` adds and deletes cert
+bindings in Mooring's stored copy of the definition
+([the dashboard page](./config-files-and-secrets.md#the-dashboard-page)).
+
+| Change | What happens |
+|---|---|
+| Add | The edge starts getting the certificate at once, and another app's new route or cert binding on the hostname is refused. At the hourly copy Mooring copies the certificate and key into `.mooring/certs/<service>/<hostname>/`; the copy does not recreate the service. When the edge does not have the certificate yet, that copy raises the `cert_binding_not_copied` warning, which resolves once a later copy is made. The service mounts the folder from the next deploy whose `mooring.yaml` has the binding. A deploy of a `mooring.yaml` without it removes the binding. |
+| Delete | The edge stops getting the certificate, and another app may route or bind the hostname. Mooring removes the `tls.crt` and `tls.key` it copied to `.mooring/certs/<service>/<hostname>/`, also for a binding that has no registration or whose registration could not be removed: the app's running containers lose those files at once. The service's mount stays until the next deploy. |
+
+A refused add or delete stores nothing and answers `422` with `cert binding rejected: <message>`
+or `delete rejected: <message>`. When another dashboard save or a deploy stored the app's
+`mooring.yaml` between the form's read of it and its write, `<message>` is
+`mooring.yaml changed meanwhile (another save or a deploy) — reload the page and try again`. Other
+answers that store nothing:
+
+| Answer | Cause |
+|---|---|
+| `409` `a deploy of this app is running — try again when it finishes` | A deploy of the app is running. |
+| `409` `a deploy or another git operation is running — try again when it finishes` | Another app's deploy, a fetch, a certificate renewal's recreate or another git operation is running on the server. Also during the hourly certificate copy, which takes a moment. |
+| `422` `app "<slug>"'s stored mooring.yaml can't be read — deploy it again, then change cert bindings` | The app's stored `mooring.yaml` can't be read, for example it fails its integrity check. |
+
+When the definition was saved but the edge's list of cert bindings, or the copy in the app's
+directory, could not be changed, the answer is `500`:
+
+| Answer | What to do |
+|---|---|
+| `cert binding saved, but it could not be registered with the edge — save it again` | Save the binding again. Until it is registered, the hourly copy refuses it with the `critical` `cert_binding_not_copied` alert. |
+| `cert binding removed, but it could not be unregistered from the edge — add it again, then delete it` | Add the binding again, then delete it. |
+| `cert binding removed, but the copy of its certificate and key in the app directory could not be removed — deploy the app so its containers no longer mount it` | The binding is removed; `tls.crt` or `tls.key` stays, for example behind a symbolic link, which is not followed. Deploy the app, then remove the files from `/var/lib/mooring-apps/<slug>/.mooring/certs/<service>/<hostname>/` by hand. |
+
+Closing the page does not stop an add or a delete that has started.
 
 ## Hostnames of PR previews
 
@@ -610,6 +834,8 @@ renew. `edge_catchall_dark` covers the wildcard of a base domain with a catch-al
 |---|---|---|
 | The browser or `curl` reports a TLS error for a hostname with a route | Client | The DNS record points at the server; ports 80 and 443 are reachable from the internet; then Caddy's lines: `sudo journalctl -u mooring \| grep -i -e acme -e obtain`. |
 | `the edge did not issue the TLS cert for … within 2m30s` | Deploy log | The same, for a cert binding hostname. Also the limit on hostnames under a `dns01` base domain above. |
+| `edge_route_not_served` alert, `✗ edge host` in `sudo mooring doctor` | Alerts, **Edge & TLS** **Not served** panel | The hostname is the dashboard hostname, or its `ca` is not in `edge.cas` ([Hostnames the edge leaves out](./edge-and-tls.md#hostnames-the-edge-leaves-out)). |
+| `cert_binding_not_copied` alert | Alerts | The hourly copy of a cert binding failed or was refused ([Certificates for app containers](#certificates-for-app-containers)). The alert text has the cause. |
 | Provider shows install failed | **Edge & TLS**, **DNS-01 plugins** | The error shown. Outbound HTTPS to `caddyserver.com`; `noexec` on `data_dir`; `sudo mooring doctor`. |
 | Base domain listed under **Wildcards refused by Caddy** | **Edge & TLS** | The provider's module does not take `api_token`, or the token's format is wrong. Fix `dns01`, restart Mooring. |
 | `edge_catchall_dark` alert | Alerts, **Edge & TLS** banner | The cause in the alert. A token the DNS provider rejects shows in Caddy's lines in the journal. |

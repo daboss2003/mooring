@@ -536,6 +536,10 @@ func TestAbuse_ServiceKeysOutsideTheGenerator(t *testing.T) {
 			wantRefused(t, validateIn(t, abuseRunDir, svcHead+"    "+labels+"\n", compose.Options{}), "com.docker.compose")
 		})
 	}
+	// cap_drop holds NET_RAW alone, as Mooring writes it (cap_drop: [ALL] is refused above).
+	wantOK(t, validateIn(t, abuseRunDir, svcHead+"    cap_drop: [NET_RAW]\n", compose.Options{}))
+	wantRefused(t, validateIn(t, abuseRunDir, svcHead+"    cap_drop: [NET_RAW, SYS_ADMIN]\n", compose.Options{}), "cap_drop must be [NET_RAW]")
+	wantRefused(t, validateIn(t, abuseRunDir, svcHead+"    cap_add: [NET_RAW]\n", compose.Options{}), "cap_add is forbidden")
 	// ulimits holds nofile only, as Mooring writes it.
 	wantOK(t, validateIn(t, abuseRunDir, svcHead+"    ulimits:\n      nofile: {soft: 1024, hard: 2048}\n", compose.Options{}))
 	wantRefused(t, validateIn(t, abuseRunDir, svcHead+"    ulimits:\n      memlock: -1\n", compose.Options{}), "memlock")

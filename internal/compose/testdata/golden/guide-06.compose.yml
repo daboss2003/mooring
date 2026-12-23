@@ -12,6 +12,8 @@ services:
             timeout: 5s
             retries: 3
             start_period: 60s
+        cap_drop:
+            - NET_RAW
     cache:
         image: redis:7.4
         healthcheck:
@@ -19,3 +21,5 @@ services:
                 - CMD
                 - redis-cli
                 - ping
+        cap_drop:
+            - NET_RAW

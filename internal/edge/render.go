@@ -118,7 +118,65 @@ type BaseConfig struct {
 	// Caddy ≥ 2.11. Like the trusted proxies it is applied only when Caddy opens its QUIC listener
 	// (BootFloor), so it must be set when the edge starts.
 	Refuse0RTT bool
+	// APIDeployRanges are the address ranges of active API tokens that may deploy (deploy:write
+	// scope). A POST over HTTPS to /api/v1/apps/<slug>/deploy on AdminHostname from one of them (the
+	// TCP peer, never a forwarded header) is proxied to AdminUpstream without AdminAllowlist; the
+	// dashboard still checks the token. Empty = no such route. A /0 entry is left out.
+	APIDeployRanges []netip.Prefix
 }
+
+// RefusedHosts reports the hostnames Render leaves out entirely, with the reason in plain text for
+// an operator: a route or cert-only host on the dashboard hostname ("is the dashboard hostname"),
+// or one whose CA is not in base.CAs ("uses CA \"corp\", which is not in config.yaml edge.cas").
+// Keys are lower-case hostnames. Render and the Reconciler use it; doctor uses it read-only.
+//
+// A host's CA is decided as Render issues it: by its first enabled route in the caller's order, else by
+// its first cert-only entry. Disabled routes don't count. A catch-all is never refused for its CA: it is
+// served by the namespace's DNS-01 wildcard, which no named CA issues.
+func RefusedHosts(base BaseConfig, routes []Route, certOnly []CertHost) map[string]string {
+	admin := strings.ToLower(strings.TrimSpace(base.AdminHostname))
+	known := make(map[string]bool, len(base.CAs))
+	for _, c := range base.CAs {
+		known[c.Name] = true
+	}
+	out := map[string]string{}
+	decided := map[string]bool{}
+	decide := func(host, ca string) {
+		h := strings.ToLower(strings.TrimSpace(host))
+		if h == "" || decided[h] {
+			return
+		}
+		decided[h] = true
+		switch {
+		case admin != "" && h == admin:
+			out[h] = refusedDashboard
+		case ca != "" && !known[ca]:
+			out[h] = fmt.Sprintf(refusedCA, ca)
+		}
+	}
+	for _, r := range routes {
+		if !r.Enabled {
+			continue
+		}
+		ca := r.CA
+		if r.CatchAll {
+			// Intentional: a catch-all's ca: is not used (Render issues *.apex through the namespace's
+			// DNS-01 wildcard from the default CA), so a CA removed from edge.cas changes nothing it serves.
+			ca = ""
+		}
+		decide(r.Hostname, ca)
+	}
+	for _, ch := range certOnly {
+		decide(ch.Hostname, ch.CA)
+	}
+	return out
+}
+
+// The reasons RefusedHosts gives (refusedCA takes the CA name).
+const (
+	refusedDashboard = "is the dashboard hostname"
+	refusedCA        = "uses CA %q, which is not in config.yaml edge.cas"
+)
 
 // defaultClientIPHeader is the client IP header when ClientIPHeader is empty and no listed preset
 // names one (DefaultClientIPHeader).
@@ -127,7 +185,8 @@ const defaultClientIPHeader = "X-Forwarded-For"
 // BootFloor returns the base the Caddy child boots on (Supervisor.InitialCfg). It leaves out what a
 // Caddy binary may not support, so a missing DNS module or a Caddy too old for trusted proxies fails
 // the first reconcile instead of the boot: the DNS-01 wildcards, the trusted-proxy fields and
-// Refuse0RTT, and the block list (the floor has no app routes, so they would change nothing in it).
+// Refuse0RTT, and the block list (the floor has no app routes, so they would change nothing in it), and
+// with it the API deploy ranges.
 func BootFloor(base BaseConfig) BaseConfig {
 	floor := base
 	floor.Wildcards = nil
@@ -140,6 +199,10 @@ func BootFloor(base BaseConfig) BaseConfig {
 	}
 	floor.TrustedProxies, floor.ClientIPHeader, floor.Refuse0RTT = nil, "", false
 	floor.Blocked = nil
+	// No API deploy route either: the floor has no block list, so a blocked address could reach the
+	// dashboard's deploy endpoint through it, and the ranges follow the API tokens while the floor is
+	// rendered once. A relaunched Caddy gets the route from the first reconcile, seconds later.
+	floor.APIDeployRanges = nil
 	return floor
 }
 
@@ -494,6 +557,37 @@ func filterBlocked(base BaseConfig) ([]netip.Prefix, []blockDrop) {
 	return kept, dropped
 }
 
+// filterAPIDeployRanges returns BaseConfig.APIDeployRanges as the API deploy route renders them:
+// canonical (masked; an IPv4-mapped range as IPv4, the form Caddy compares a peer in), sorted, once each.
+// An invalid entry and one that admits every address of its family (0.0.0.0/0, ::/0, and
+// ::ffff:0.0.0.0/96, which is all of IPv4) are left out and returned with the reason.
+func filterAPIDeployRanges(in []netip.Prefix) ([]netip.Prefix, []blockDrop) {
+	var kept []netip.Prefix
+	var dropped []blockDrop
+	for _, p := range in {
+		c := p
+		if !p.IsValid() {
+			dropped = append(dropped, blockDrop{p, "not an address range"})
+			continue
+		}
+		if p.Addr().Is4In6() {
+			if p.Bits() < 96 {
+				dropped = append(dropped, blockDrop{p, "not an address range (an IPv4-mapped range wider than /96)"})
+				continue
+			}
+			c = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		c = c.Masked()
+		if c.Bits() == 0 {
+			dropped = append(dropped, blockDrop{p, "admits every address"})
+			continue
+		}
+		kept = append(kept, c)
+	}
+	slices.SortFunc(kept, comparePrefix)
+	return slices.Compact(kept), dropped
+}
+
 func comparePrefix(a, b netip.Prefix) int {
 	if c := a.Addr().Compare(b.Addr()); c != 0 {
 		return c
@@ -603,7 +697,8 @@ func isLoopbackHostname(host string) bool {
 // rendered from these typed structs — the operator never authors Caddy config
 // (neither a file nor a portal field); everything originates from mooring.yaml /
 // the typed route model. It re-validates every route (defense in depth) and FAILS
-// if any is unsafe — a bad route can never become a partially-applied config.
+// if any is unsafe — a bad route can never become a partially-applied config. A host
+// RefusedHosts names is left out instead (no route, no certificate), without an error.
 // certOnly are hostnames Caddy must obtain+renew an ACME cert for WITHOUT a proxy
 // route — a consumer app (e.g. an MQTT broker) terminates TLS itself using the synced
 // cert (spec.cert_bindings). Caddy still answers the ACME challenge on :80/:443.
@@ -612,6 +707,9 @@ func isLoopbackHostname(host string) bool {
 type CertHost struct {
 	Hostname string
 	CA       string
+	// AppID is the app whose cert binding it is, "" when the caller doesn't know. Only reported
+	// (Reconciler.Refused); never rendered.
+	AppID string
 }
 
 // bySpecificity orders routes so Caddy, which stops at the first matching terminal route,
@@ -662,9 +760,13 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 		return nil, fmt.Errorf("edge.client_ip_header: %w", err)
 	}
 	trusted := len(trustedRanges) > 0
+	// Hosts that are not served at all: a route or cert binding on the dashboard hostname, or one whose
+	// CA is gone from edge.cas. They get no route and no certificate; the Reconciler reports them.
+	refused := RefusedHosts(base, routes, certOnly)
 
 	var httpRoutes []caddyRoute
-	var webhookRoutes []caddyRoute // the dashboard hostname's /webhook/ routes, placed after the block route
+	var webhookRoutes []caddyRoute   // the dashboard hostname's /webhook/ routes, placed after the block route
+	var apiDeployRoutes []caddyRoute // the dashboard hostname's API deploy route, placed before the webhook routes
 	var subjects []string
 	seen := map[string]bool{}
 	subjectCA := map[string]string{} // hostname -> CA name ("" / absent = default issuer)
@@ -743,14 +845,49 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 				Terminal: true,
 			},
 		}
+		// API deploys: a POST over HTTPS for /api/v1/apps/<slug>/deploy, the target as sent (apiDeployURI),
+		// from a TCP peer inside an active deploy token's address ranges reaches the dashboard without
+		// ip_allowlist. The dashboard admits /api/v1 from the union of token ranges and checks the token
+		// itself (its scope for the app, its own ranges). Same pinned upstream and X-Forwarded-For as the
+		// routes above. Emitted after the block route, right before the webhook routes.
+		//
+		// Intentional: remote_ip, never client_ip, also with trusted proxies (see the dashboard route): a
+		// trusted proxy fills client_ip from a header the client writes.
+		//
+		// Intentional: HTTPS only and no http:// redirect for this request. A bearer token sent over plain
+		// HTTP has already crossed the network in clear; a redirect would have the client send it again
+		// over HTTPS and succeed, and the leak would go unnoticed. Plain http gets the answer it got before
+		// this route existed.
+		if ranges, _ := filterAPIDeployRanges(base.APIDeployRanges); len(ranges) > 0 {
+			rs := make([]string, len(ranges))
+			for i, p := range ranges {
+				rs[i] = p.String()
+			}
+			m := caddyMatch{
+				Host:       []string{ah},
+				RemoteIP:   &caddyRemoteIP{Ranges: rs},
+				Method:     []string{"POST"},
+				Protocol:   "https",
+				VarsRegexp: map[string]caddyRegexp{requestURIPlaceholder: {Pattern: apiDeployURI}},
+			}
+			apiDeployRoutes = []caddyRoute{{
+				Match: []caddyMatch{m},
+				Handle: []caddyHandler{{
+					Handler:   "reverse_proxy",
+					Upstreams: []caddyUpstream{{Dial: base.AdminUpstream}},
+					Headers:   xffOverwrite(),
+				}},
+				Terminal: true,
+			}}
+		}
 		subjects = append(subjects, ah)
 		seen[ah] = true
 	}
 
 	// The block list: one deny route right after the admin vhost, so a block never reaches the
 	// dashboard (the allowlisted peer matches the admin routes first) and covers the dashboard's
-	// webhook routes, every app route, its http:// redirect, cert-only shadow and catch-all after it. ACME HTTP-01 is answered before
-	// any route.
+	// API deploy and webhook routes, every app route, its http:// redirect, cert-only shadow and catch-all
+	// after it. ACME HTTP-01 is answered before any route.
 	if blocked, _ := filterBlocked(base); len(blocked) > 0 {
 		ranges := make([]string, len(blocked))
 		for i, p := range blocked {
@@ -767,6 +904,7 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 		}
 		httpRoutes = append(httpRoutes, caddyRoute{Match: []caddyMatch{m}, Handle: []caddyHandler{blockedHandler()}, Terminal: true})
 	}
+	httpRoutes = append(httpRoutes, apiDeployRoutes...)
 	httpRoutes = append(httpRoutes, webhookRoutes...)
 
 	// A host's certificate issuer comes from its first enabled route in the caller's order,
@@ -792,8 +930,12 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 			return nil, fmt.Errorf("route %s: %w", r.Hostname, err)
 		}
 		h := strings.ToLower(strings.TrimSpace(r.Hostname))
-		if h == strings.ToLower(strings.TrimSpace(base.AdminHostname)) {
-			return nil, fmt.Errorf("route %q collides with the admin vhost", r.Hostname)
+		if _, ok := refused[h]; ok {
+			// Intentional: left out, not a render error. Ingest refuses a route on the dashboard hostname,
+			// but one stored before that (or a dashboard hostname set later), or a CA removed from edge.cas
+			// after a deploy, must not take every other app off the edge with it. Under a catch-all apex
+			// the host still gets the claimed-host 404 below, so it never reaches the catch-all's app.
+			continue
 		}
 		match := caddyMatch{Host: []string{h}}
 		if p := strings.TrimRight(r.PathPrefix, "/"); p != "" {
@@ -883,6 +1025,9 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 		if len(h) > 253 || !hostnameRe.MatchString(h) {
 			return nil, fmt.Errorf("cert-only hostname %q is invalid", h)
 		}
+		if _, ok := refused[h]; ok {
+			continue
+		}
 		if !seen[h] {
 			subjects = append(subjects, h)
 			seen[h] = true
@@ -898,7 +1043,8 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 	// sources of "claimed": an exact route of ANY app (enabled or not, whatever its path prefix — a
 	// host with only a /v1 route must not leak /other), a cert_binding host (the app terminates TLS
 	// itself), and the admin vhost (whose route also requires the IP allowlist, so a denied-IP request
-	// must 404, never reach a tenant — SBD-1). Only when a catch-all exists (byte-identical otherwise).
+	// must 404, never reach a tenant — SBD-1). A refused host (RefusedHosts) is claimed too: its app's
+	// name must not fall to another app. Only when a catch-all exists (byte-identical otherwise).
 	if len(catchAllRoutes) > 0 {
 		shadowed := map[string]bool{}
 		addShadow := func(host string) {
@@ -955,6 +1101,14 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 	if base.NoHTTP3 {
 		edgeServer.Protocols = []string{"h1", "h2"}
 	}
+	if skip := skippedHosts(base, refused); len(skip) > 0 {
+		// Caddy's automatic HTTPS manages a certificate for every hostname in a host matcher, from its own
+		// default (public) issuers when no policy names the host. A host whose CA is gone is in no route of
+		// its own, but under a catch-all apex its claimed-host 404 names it; skip keeps Caddy from
+		// requesting a certificate for it anywhere. The dashboard hostname is not skipped: it keeps its
+		// certificate and its routes.
+		edgeServer.AutomaticHTTPS = &caddyAutoHTTPS{Skip: skip}
+	}
 	cfg := caddyConfig{
 		Admin: admin,
 		Apps: caddyApps{
@@ -978,8 +1132,8 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 	// No subjects → no automation policy (base serves nothing — the safe recovery floor).
 	// Subjects are grouped by their chosen CA: each named CA gets its own automation
 	// policy (its issuer directory + optional trusted roots), and everything else uses
-	// the default issuer. An unknown CA name falls back to the default (defensive — the
-	// apply layer already rejects unknown names).
+	// the default issuer. A host whose CA is not in base.CAs is never a subject
+	// (RefusedHosts): it is never issued from another CA.
 	// Optional *.<domain> wildcards via DNS-01, ONE per operator-declared namespace that set
 	// dns01 (base.Wildcards). Any DEFAULT-CA subject at/under a namespace apex is served by that
 	// namespace's wildcard, so drop it from per-name issuance (dodges HTTP-01 rate limits and
@@ -1005,10 +1159,10 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 		var order []string              // CA names in first-seen order
 		for _, h := range subjects {
 			name := subjectCA[h]
-			if name != "" {
-				if _, ok := caByName[name]; !ok {
-					name = "" // unknown → default issuer
-				}
+			if _, ok := caByName[name]; name != "" && !ok {
+				// Unreachable (RefusedHosts left the host out above); kept so a change there fails the render
+				// instead of issuing from the default CA or an issuer with no directory.
+				return nil, fmt.Errorf("edge: %s uses CA %q, which is not in config.yaml edge.cas", h, name)
 			}
 			if _, ok := groups[name]; !ok {
 				order = append(order, name)
@@ -1054,6 +1208,20 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 		}
 	}
 	return json.MarshalIndent(cfg, "", "  ")
+}
+
+// skippedHosts is the edge server's automatic_https skip list: every refused host but the dashboard
+// hostname, sorted (the same set renders the same document).
+func skippedHosts(base BaseConfig, refused map[string]string) []string {
+	admin := strings.ToLower(strings.TrimSpace(base.AdminHostname))
+	var out []string
+	for h := range refused {
+		if h != admin {
+			out = append(out, h)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // coveredByAnyWildcard reports whether host is a single-label subdomain of ANY configured
@@ -1126,6 +1294,11 @@ const (
 	// figure, so a change of the generator's size within it needs no change here: 16 keeps short
 	// guesses and words such as "pr" out, 128 bounds what is passed on.
 	webhookURI = `^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$`
+	// apiDeployURI is the only request target the API deploy route passes on (BaseConfig.APIDeployRanges):
+	// the dashboard's POST /api/v1/apps/{project}/deploy for an app slug and nothing else — no query
+	// string, no further segment, no escape. The slug part is the app slug rule (provision.Spec.Validate:
+	// [a-z][a-z0-9-]{1,30}).
+	apiDeployURI = `^/api/v1/apps/[a-z][a-z0-9-]{1,30}/deploy$`
 	// requestURIPlaceholder is the request target as Caddy holds it: the path as the client sent it
 	// (percent-encoding kept; a byte that may not stand unencoded in a path is shown encoded) and the
 	// query string. Nothing is decoded or cleaned.

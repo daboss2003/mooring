@@ -634,7 +634,8 @@ func TestCertRenewWatcherPacesTheRecreate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			e.srv.refreshCertsForApp(ctx, cfg, def)
+			storeRenewable(t, e, "shop", def) // as the deploy left it
+			e.srv.refreshCertsForApp(ctx, cfg)
 			want := "up -d --no-build --force-recreate -- broker"
 			if paced {
 				want = "up -d --no-deps --no-build --force-recreate -- broker"

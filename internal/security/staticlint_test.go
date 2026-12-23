@@ -231,6 +231,26 @@ func findUnguardedHTTP(gf goFile) []string {
 	return v
 }
 
+// findRawMailDial flags SMTP/TLS dials that bypass the guarded dialer: smtp.Dial and
+// smtp.SendMail resolve and connect on their own (no address check, no deadline), and so
+// does tls.Dial. Alert email goes through the alert package's guarded dialSMTP.
+func findRawMailDial(gf goFile) []string {
+	aliases := importAliases(gf.file)
+	var v []string
+	ast.Inspect(gf.file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if pkgCall(call, aliases, "net/smtp", "Dial", "SendMail") || pkgCall(call, aliases, "crypto/tls", "Dial", "DialWithDialer") {
+			sel := call.Fun.(*ast.SelectorExpr)
+			v = append(v, gf.rel+":"+strconv.Itoa(line(gf, call.Pos()))+" "+aliases[sel.X.(*ast.Ident).Name]+"."+sel.Sel.Name)
+		}
+		return true
+	})
+	return v
+}
+
 func findTextTemplateImport(gf goFile) []string {
 	var v []string
 	for _, imp := range gf.file.Imports {
@@ -295,6 +315,14 @@ func TestNoUnguardedHTTP(t *testing.T) {
 	}
 }
 
+func TestNoRawMailDial(t *testing.T) {
+	for _, gf := range walkSource(t) {
+		for _, v := range findRawMailDial(gf) {
+			t.Errorf("SEC-2 (no unguarded outbound): %s — dial through the guarded dialer (alert.dialSMTP), never a raw SMTP/TLS dial", v)
+		}
+	}
+}
+
 func TestWebUsesHTMLTemplate(t *testing.T) {
 	for _, gf := range walkSource(t) {
 		if !strings.HasPrefix(gf.rel, "internal/web/") {
@@ -338,6 +366,12 @@ func f() { http.Get("http://x") }`, findUnguardedHTTP},
 		{"unguarded-http-aliased", `package p
 import h "net/http"
 func f() { _ = h.DefaultClient }`, findUnguardedHTTP}, // bypass: aliased import
+		{"raw-smtp-dial", `package p
+import "net/smtp"
+func f() { smtp.Dial("mx.example.com:25") }`, findRawMailDial},
+		{"raw-tls-dial-aliased", `package p
+import t "crypto/tls"
+func f() { t.Dial("tcp", "mx.example.com:465", nil) }`, findRawMailDial}, // bypass: aliased import
 		{"text-template", `package p
 import _ "text/template"`, findTextTemplateImport},
 		{"dynamic-template-conv", `package p

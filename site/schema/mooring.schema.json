@@ -518,6 +518,10 @@
                   },
                   "shm_size": {
                     "type": ["string", "number", "boolean", "null"]
+                  },
+                  "net_raw": {
+                    "type": ["boolean", "string", "null"],
+                    "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
                   }
                 }
               }

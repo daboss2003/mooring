@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/daboss2003/mooring/internal/audit"
@@ -488,8 +489,9 @@ func (s *Server) handleGitHubReconnect(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/apps/"+project+"/git", http.StatusSeeOther)
 }
 
-// parseGitHubRepo extracts owner/name from a github.com SSH or HTTPS repo URL. ok=false for any
-// non-github.com URL, so the reconnect flow can only ever act on a github.com repository.
+// parseGitHubRepo extracts owner/name from a github.com SSH or HTTPS repo URL, without a trailing ".git"
+// (in any case, as repoFullName). ok=false for any non-github.com URL, so the reconnect flow can only
+// ever act on a github.com repository.
 func parseGitHubRepo(repoURL string) (owner, name string, ok bool) {
 	u := strings.TrimSpace(repoURL)
 	var rest string
@@ -503,8 +505,42 @@ func parseGitHubRepo(repoURL string) (owner, name string, ok bool) {
 	default:
 		return "", "", false
 	}
-	rest = strings.TrimSuffix(rest, ".git")
+	if n := len(rest) - len(".git"); n >= 0 && strings.EqualFold(rest[n:], ".git") {
+		rest = rest[:n]
+	}
 	return splitFullName(rest)
+}
+
+// repoFullName extracts owner/name from a repo URL on any host (github.com, GitHub Enterprise,
+// ssh.github.com:443, …): the last two segments of its path, without a trailing "/" or ".git" (in any case).
+// https://host[:port]/o/r, ssh://[user@]host[:port]/o/r and scp-style [user@]host:o/r all work.
+// ok=false when the path has fewer than two segments or splitFullName refuses them.
+func repoFullName(repoURL string) (owner, name string, ok bool) {
+	u := strings.TrimSpace(repoURL)
+	var p string
+	if strings.Contains(u, "://") {
+		pu, err := url.Parse(u)
+		if err != nil {
+			return "", "", false
+		}
+		p = pu.Path
+	} else {
+		// scp-style: [user@]host:path, with no '/' before the colon (the rule git applies).
+		colon := strings.IndexByte(u, ':')
+		if colon <= 0 || strings.Contains(u[:colon], "/") {
+			return "", "", false
+		}
+		p = u[colon+1:]
+	}
+	p = strings.TrimRight(p, "/")
+	if n := len(p) - len(".git"); n >= 0 && strings.EqualFold(p[n:], ".git") {
+		p = p[:n]
+	}
+	segs := strings.Split(p, "/")
+	if len(segs) < 2 {
+		return "", "", false
+	}
+	return splitFullName(segs[len(segs)-2] + "/" + segs[len(segs)-1])
 }
 
 // splitFullName splits "owner/name" with light validation (no path traversal, single

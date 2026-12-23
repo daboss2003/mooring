@@ -22,6 +22,10 @@ var ErrTampered = errors.New("definition HMAC mismatch (tampered)")
 // row) or the deployed release's version (the newest a git deploy or rollback saved). It maps to a 400 (a raw DB error maps to a 500).
 var ErrNotDeletable = errors.New("version not found, or it is the live version or the deployed release's version (which cannot be deleted)")
 
+// ErrChanged means SaveCanonical stored nothing: the definition was read from a version (BaseVersion) that
+// is no longer the app's newest, because another save or a deploy stored one since.
+var ErrChanged = errors.New("definition: a newer version was stored since this one was read")
+
 // Store persists applied canonical definitions (the history; the latest per slug is
 // the live canonical). Every read RE-PARSES + RE-VALIDATES the stored YAML through
 // the full pipeline (re-derive, never a verbatim replay), and the per-row HMAC is
@@ -303,6 +307,9 @@ type VersionMeta struct {
 // SaveCanonical re-marshals an already-validated definition to canonical YAML and
 // records it as a new version (which becomes the live canonical). Returns its id.
 // commit is the git sha this version was deployed from ("" for dashboard edits).
+// A definition read by Current (d.BaseVersion set) is stored only while that version is
+// still the app's newest, checked in the insert itself; otherwise nothing is stored and
+// the error is ErrChanged. One with no BaseVersion (parsed from a file) is always stored.
 func (s *Store) SaveCanonical(ctx context.Context, d *Definition, note, commit string) (int64, error) {
 	canon, err := Canonical(d)
 	if err != nil {
@@ -312,11 +319,28 @@ func (s *Store) SaveCanonical(ctx context.Context, d *Definition, note, commit s
 	if !validCommit(commit) {
 		return 0, errors.New("definition: the commit of a version must be a full 40-character lower-case sha, or empty")
 	}
+	if d.BaseVersion == 0 {
+		res, err := s.db.ExecContext(ctx,
+			`INSERT INTO definition_versions(slug, yaml, hmac, note, commit_sha, created_at) VALUES(?,?,?,?,?, unixepoch())`,
+			d.Metadata.Slug, string(canon), s.rowMACMeant(canon, commit), note, commit)
+		if err != nil {
+			return 0, err
+		}
+		return res.LastInsertId()
+	}
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO definition_versions(slug, yaml, hmac, note, commit_sha, created_at) VALUES(?,?,?,?,?, unixepoch())`,
-		d.Metadata.Slug, string(canon), s.rowMACMeant(canon, commit), note, commit)
+		`INSERT INTO definition_versions(slug, yaml, hmac, note, commit_sha, created_at) SELECT ?,?,?,?,?, unixepoch()
+		 WHERE (SELECT MAX(id) FROM definition_versions WHERE slug=?) = ?`,
+		d.Metadata.Slug, string(canon), s.rowMACMeant(canon, commit), note, commit, d.Metadata.Slug, d.BaseVersion)
 	if err != nil {
 		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		return 0, ErrChanged
 	}
 	return res.LastInsertId()
 }
@@ -385,18 +409,25 @@ func (s *Store) DeleteVersion(ctx context.Context, slug string, id int64) error 
 }
 
 // Current returns the live canonical definition for a slug (the latest version),
-// HMAC-verified and RE-PARSED. No version yet → (nil, nil).
+// HMAC-verified and RE-PARSED, with BaseVersion set to that version's id (SaveCanonical
+// then refuses it once a newer version is stored). No version yet → (nil, nil).
 func (s *Store) Current(slug string) (*Definition, error) {
 	var yamlText, commit string
 	var mac []byte
-	err := s.db.QueryRow(`SELECT yaml, hmac, commit_sha FROM definition_versions WHERE slug=? ORDER BY id DESC LIMIT 1`, slug).Scan(&yamlText, &mac, &commit)
+	var id int64
+	err := s.db.QueryRow(`SELECT id, yaml, hmac, commit_sha FROM definition_versions WHERE slug=? ORDER BY id DESC LIMIT 1`, slug).Scan(&id, &yamlText, &mac, &commit)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return s.verifyAndParse([]byte(yamlText), mac, commit)
+	d, err := s.verifyAndParse([]byte(yamlText), mac, commit)
+	if err != nil {
+		return nil, err
+	}
+	d.BaseVersion = id
+	return d, nil
 }
 
 // CurrentAll returns every app's live canonical definition (its latest version), keyed by slug,

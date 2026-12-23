@@ -41,6 +41,8 @@ services:
                 hard: 8192
         cpus: 1.5
         shm_size: 128m
+        cap_drop:
+            - NET_RAW
     db:
         image: postgres:16
         restart: always
@@ -62,6 +64,8 @@ services:
             - sh
             - -c
             - echo sweep
+        cap_drop:
+            - NET_RAW
         profiles:
             - mooring-scheduled
 volumes:

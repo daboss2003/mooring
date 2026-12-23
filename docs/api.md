@@ -130,9 +130,19 @@ curl -sS "https://admin.example.com/api/v1/status" \
   `503` with `Retry-After: 2`; retry it.
 - An address admitted only by a token's ranges reaches only paths under `/api/v1/`. No session is
   used.
-- At the dashboard hostname the edge admits only addresses in `ip_allowlist` for `/api/v1`: a
-  caller there must be in `ip_allowlist` and in the token's ranges. A token's ranges alone admit a
-  caller only where the dashboard is reached without the edge.
+- At the dashboard hostname the edge forwards `POST /api/v1/apps/<app>/deploy` over HTTPS from
+  any address in the ranges of an active token with a `deploy:write` scope. The token must still be
+  valid for that app and that address. The path must be exactly `/api/v1/apps/<app>/deploy`, with
+  no query string. Over `http://` the request is not forwarded.
+- Every other `/api/v1` request at the dashboard hostname needs an address in `ip_allowlist` and in
+  the token's ranges.
+- The edge compares the ranges with the address of the TCP connection, never with a request
+  header. Behind a CDN or another proxy, a token's ranges must contain the proxy's addresses.
+- The edge leaves out a range that admits every address (`0.0.0.0/0`, `::/0`) and logs
+  `edge: an API deploy address range is left out of the edge` once.
+- The edge's deploy ranges follow the tokens at start, on `sudo systemctl reload mooring`, every
+  2 minutes, and at once after a token is revoked in the dashboard or an app is deleted.
+  `sudo mooring doctor` lists them on its `api deploy` line.
 - Revoke a token with `sudo mooring token revoke --id <id>`. A revoked token is rejected on its
   next request. Its ranges leave the allowlist within 2 minutes, or at once after a reload; a
   token revoked in the dashboard leaves it at once.

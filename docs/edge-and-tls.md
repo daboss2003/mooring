@@ -110,6 +110,10 @@ When it fails:
 | Deploy log or symptom | Cause | Fix |
 |---|---|---|
 | `hostname "app.example.com" is already in use by app "…" — pick a different one` | Another app has a route with this hostname and `path_prefix`. | Use another hostname or path. |
+| `route "admin.example.com" is the dashboard hostname — pick a different one` | The route uses the dashboard hostname. | Use another hostname. |
+| `route "app.example.com" is a cert binding of app "…" — pick a different one` | Another app has a [cert binding](./edge-certificates.md#certificates-for-app-containers) for this hostname, and this app did not route it before. | Use another hostname, or remove the cert binding from the other app and deploy it. |
+| `edge route "app.example.com/api" is declared twice — keep one` | Two routes of the app have the same hostname and `path_prefix`. | Remove one. |
+| `✗ app.example.com: not served: <reason>` | The edge leaves the hostname out. | [Hostnames the edge leaves out](#hostnames-the-edge-leaves-out). |
 | `✗ app.example.com: not served: unroutable (no running container for my-app/web)` | The service has no running container. | Read the service's logs; fix the container. |
 | `✗ edge config not applied: …` | Caddy is not running, or it refused the configuration. | [When Caddy refuses a config](#when-caddy-refuses-a-config). |
 | `edge verification failed: …` | Last line of a deploy with a `✗` route line. | The `✗` lines above it. |
@@ -119,7 +123,23 @@ A deploy checks its routes for up to `edge.apply_probe_window` (default `20s`): 
 app must be served and must proxy only to running containers of the route's service. A deploy that
 fails this check leaves the new containers running and sets the app's state to `update_blocked`.
 
-A route cannot use the dashboard hostname.
+A route cannot use the dashboard hostname, compared without regard to case, nor a hostname
+another app has a cert binding for, compared in any case with one trailing dot ignored. The cert
+binding check applies only to hostnames new to the app: a hostname the app's stored routes already
+have, on any path, is not checked. When the stored routes can't be read, every hostname counts as
+new. Both are checked when routes are saved from the dashboard, at a
+rollback, for a PR preview, for the [ntfy hosted by Mooring](./alerting.md#ntfy-hosted-by-mooring), and by a git deploy
+before it builds; a refused git deploy sets the app's state to `update_blocked`. A refused
+dashboard edit stores nothing. A check that cannot
+read the cert bindings refuses the route:
+`route "<host>": could not check the other apps' cert bindings: …`. A catch-all route
+(`*.example.com`) new to the app is refused while another app has a cert binding exactly one label
+below its base domain, on a hostname that app does not route itself
+([Catch-all routes](./edge-certificates.md#catch-all-routes)).
+
+An app's routes must differ in hostname or `path_prefix`. A route declared twice, also once a
+`subdomain` is expanded, is refused: `edge route "<host><path_prefix>" is declared twice — keep one`
+([Edge routes](./definition-file.md#edge-routes)).
 
 ## Use a base domain and subdomains
 
@@ -322,6 +342,11 @@ The dashboard then checks the signature, the replay window and the rate limit of
 the webhook ([Git and webhooks](./security.md#git-and-webhooks)). Without a dashboard hostname a
 webhook sender has no URL it can reach.
 
+API deploys: the edge also forwards `POST /api/v1/apps/<app>/deploy` over HTTPS, with no query
+string, from the address ranges of active [API tokens](./api.md#deploying-from-ci) with a
+`deploy:write` scope. The ranges are compared with the address of the TCP connection. The
+dashboard then checks the token. Without such a token the route does not exist.
+
 - With `edge.base_domain` set, `admin.subdomain: admin` is the short form for
   `admin.<base_domain>`. Set `hostname` or `subdomain`, not both.
 - With `admin.subdomain`, a change of `edge.base_domain` on the Settings page moves the dashboard
@@ -332,7 +357,10 @@ webhook sender has no URL it can reach.
 - `ip_allowlist` cannot contain an entry that admits every address (`0.0.0.0/0`, `::/0`) while a
   dashboard hostname is set. `mooring config check` refuses the file.
 - The edge proxies the dashboard hostname to a second dashboard listener, `admin.edge_listen`
-  (default `127.0.0.1:9001`). It must be a loopback address and differ from `bind_addr`.
+  (default `127.0.0.1:9001`). It must be a loopback address and differ from `bind_addr`. The
+  listener answers only connections from a loopback address. Any other gets `404` and an
+  `allowlist_deny` entry in the audit log whose detail ends with
+  `; request on the edge listener not from loopback`.
 - At start the journal has
   `admin dashboard is EXPOSED through the managed edge — internet-reachable, gated by ip_allowlist + password + TOTP`.
 
@@ -341,7 +369,8 @@ webhook sender has no URL it can reach.
 `ip_allowlist` is checked twice for the dashboard hostname: by the edge, and again by the
 dashboard. Both use the address of the TCP connection to the edge, never an address from a request
 header. A request from an address outside the list gets `404` from the edge, except a `POST`
-to exactly `/webhook/<token>` or `/webhook/pr/<token>`, with no query string.
+to exactly `/webhook/<token>` or `/webhook/pr/<token>`, with no query string, and an API deploy
+from a deploy token's address range.
 
 `sudo systemctl reload mooring` applies a changed `ip_allowlist` to the dashboard and to the edge
 without a restart:
@@ -376,6 +405,7 @@ query string. `redirect_http: false` on a route serves that route's hostname and
 | HTTPS, hostname of a route, path no route serves | `404`. |
 | HTTPS, the dashboard hostname, from an address in `ip_allowlist` | Proxied to the dashboard. |
 | HTTPS, the dashboard hostname, `POST` to exactly `/webhook/<token>` or `/webhook/pr/<token>` with no query string, from any address | Proxied to the dashboard. |
+| HTTPS, the dashboard hostname, `POST` to exactly `/api/v1/apps/<app>/deploy` with no query string, from an address range of an active token with `deploy:write` | Proxied to the dashboard. |
 | HTTPS, the dashboard hostname, anything else | `404`. |
 | HTTP, the dashboard hostname | `308` redirect to `https://`. |
 | HTTP or HTTPS, from a [blocked address](#requests-from-blocked-addresses) | `403`. |
@@ -428,9 +458,44 @@ the edge their addresses on the app's `<slug>_default` network.
 - A route that answers `503` for more than 60 seconds raises an `edge_unroutable` alert (level
   `warning`), with the reason. It is not raised while the app is deploying or when the operator
   stopped the service. It resolves when the route is served again.
+- After a restart of Mooring, no `edge_unroutable` or `edge_route_not_served` alert is raised or
+  resolved until the edge alerts open before the restart can be read. Until then the log has
+  `edge alerts: the alerts open before the restart can't be read; no edge alert is raised or resolved until they can`
+  at level `WARN`.
 
 Load balancing over several copies:
 [Load balancing over copies](./edge-proxies-and-load-balancing.md#load-balancing-over-copies).
+
+## Hostnames the edge leaves out
+
+The edge gives no route, no certificate and no TLS policy to a hostname of a route or
+[cert binding](./edge-certificates.md#certificates-for-app-containers) when:
+
+| Reason | Text |
+|---|---|
+| It is the dashboard hostname | `is the dashboard hostname` |
+| Its `ca` names a CA that is not in `config.yaml` `edge.cas` | `uses CA "<name>", which is not in config.yaml edge.cas` |
+
+Other hostnames are served as before. A catch-all route's `ca` is not used.
+
+Where it shows:
+
+| Where | What |
+|---|---|
+| Alert `edge_route_not_served` | Level `critical`, raised at once, one per hostname: `<host> is not served: it <reason>.` or `the cert binding for <host> gets no certificate: it <reason>.`, then the fix. It resolves with `<host> is served again` or `<host> is no longer left out of the edge (served again, or removed)`. Checked after each edge refresh Caddy accepts. |
+| **Edge & TLS** page | A **Not served** panel: hostname (`(cert binding)` after a cert binding's), app, reason and fix. The route's state is `refused`. |
+| Deploy log | `✗ <host>: not served: <reason>`. The deploy fails its edge check. |
+| `sudo mooring doctor` | One `✗ edge host` line per hostname, with the fix ([The edge host and api deploy lines](./cli.md#the-edge-host-and-api-deploy-lines)). |
+
+The fixes:
+
+| Reason | Fix |
+|---|---|
+| The dashboard hostname | Give the route or cert binding another hostname and deploy the app. Or move the dashboard hostname back. |
+| A CA not in `edge.cas` | Add the CA back to `edge.cas` and restart Mooring. Or change the route's or cert binding's `ca` and deploy the app. |
+
+An open `edge_unroutable` alert for such a hostname resolves with
+`<host><path> no longer answers 503: the edge leaves it out (<reason>)`.
 
 ## Requests from blocked addresses
 
@@ -518,6 +583,9 @@ sudo mooring doctor
 | `✓ net-bind cap  CAP_NET_BIND_SERVICE is active in the unit` | The edge can bind ports 80 and 443. |
 | `✓ run dir  /run/mooring present for the admin socket` | Caddy can create its admin socket. |
 | `✓ egress  no cgroup egress lockdown …` | The unit does not block the edge's outbound connections. |
+| `✓ loopback guard  loaded: …` | The [loopback guard](./security.md#loopback-guard) rule is loaded. |
+| `✗ edge host  <host> (app <app>) is not served: <reason>` | The edge leaves the hostname out ([Hostnames the edge leaves out](#hostnames-the-edge-leaves-out)). |
+| `✓ api deploy  POST /api/v1/apps/<app>/deploy through <host> is open at the edge to …` | The address ranges that reach API deploys through the dashboard hostname. |
 
 A line that starts with `✗` or `!` is followed by `→` and the command that fixes it.
 

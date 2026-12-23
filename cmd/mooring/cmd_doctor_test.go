@@ -1104,13 +1104,14 @@ func planned(apply, l4 bool, cfg *config.Config) []step {
 	return plan(apply, l4, false, cfg, setupEdgeModeOf(cfg, cfg != nil))
 }
 
-// edgeOnly drops the Docker log-cap and mooring-unit steps: they depend on the host running the test,
-// and the applied log cap writes /etc/docker/daemon.json.
+// edgeOnly drops the Docker log-cap, loopback guard and mooring-unit steps: they depend on the host
+// running the test, and the applied log cap writes /etc/docker/daemon.json.
 func edgeOnly(steps []step) []step {
 	var out []step
 	for _, s := range steps {
 		d := s.desc
-		if strings.HasPrefix(d, "cap Docker") || strings.HasPrefix(d, "restart docker") || strings.Contains(d, "the mooring service") {
+		if strings.HasPrefix(d, "cap Docker") || strings.HasPrefix(d, "restart docker") || strings.Contains(d, "the mooring service") ||
+			d == loopbackGuardStepDesc || d == nftablesStepDesc {
 			continue
 		}
 		out = append(out, s)

@@ -24,19 +24,32 @@ func dotEnvBoundOf(data string) *compose.DotEnvExcess {
 // passes and one more is refused, whatever the escape; escapes and '$' share the budget; escapes outside double
 // quotes, which compose doesn't rewrite, cost nothing.
 func TestAbuse_DotEnvBoundChargesEveryEscape(t *testing.T) {
+	// Intentional: the limit scales with this machine, as in TestAbuse_AcceptedEscapesAreCheapForCompose. A
+	// plain 1 MB value takes ~5 ms on an Apple M1 and the reported files 5 to 100 ms; under a loaded security
+	// gate the same refusal took 1.7 s against a fixed 1 s limit. Each side is the best of three runs.
+	fastest := func(data string) (time.Duration, *compose.DotEnvExcess) {
+		best, ex := time.Duration(1<<62), (*compose.DotEnvExcess)(nil)
+		for i := 0; i < 3; i++ {
+			start := time.Now()
+			ex = bounded(t, "DotEnvBound", func() *compose.DotEnvExcess { return dotEnvBoundOf(data) })
+			best = min(best, time.Since(start))
+		}
+		return best, ex
+	}
+	plain, _ := fastest(`C="` + strings.Repeat("a", 1_048_000) + "\"\n")
+	limit := max(time.Second, 60*plain)
 	for name, data := range map[string]string{
 		"1 MB of \\0":                   `C="` + strings.Repeat(`\0`, 524_000) + "\"\n",
 		"1 MB of \\0 and 16,000 $$":     `C="` + strings.Repeat(`\0`, 500_000) + strings.Repeat("$$", 16_000) + "\"\n",
 		"\\0101 on many lines":          `C="` + strings.Repeat(`\0101`+"\n", 100_000) + "\"\n",
 		"one escape per value, n lines": strings.Repeat(`C="\n"`+"\n", dollars+1),
 	} {
-		start := time.Now()
-		ex := bounded(t, "DotEnvBound", func() *compose.DotEnvExcess { return dotEnvBoundOf(data) })
+		d, ex := fastest(data)
 		if ex == nil || !ex.Work || ex.Key != "C" || ex.Other {
 			t.Errorf("%s: refusal %+v, want the work bound at C", name, ex)
 		}
-		if d := time.Since(start); d > time.Second {
-			t.Errorf("%s: refusing it took %s", name, d)
+		if d > limit {
+			t.Errorf("%s: refusing it took %s (plain 1 MB value %s, limit %s)", name, d, plain, limit)
 		}
 	}
 	// (`\"` is not among them: compose keeps the quote and drops the backslash before it rewrites escapes.)

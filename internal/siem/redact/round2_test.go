@@ -284,9 +284,12 @@ func TestApplyLinear(t *testing.T) {
 	}
 	r := newR(t, Options{})
 	const n = 128 << 10
-	base := timeApply(r, "x/y", n)
 	for _, u := range abuseUnits {
-		if d := timeApply(r, u, n); d > 50*base+5*time.Millisecond {
+		// Intentional: plain text is timed again next to each unit and the limit is 100x. Alone the
+		// costliest unit is ~19x; under a loaded security gate one measured 66x against a plain-text
+		// time taken seconds earlier. The quadratic scanner was ~750x, far above either.
+		base := timeApply(r, "x/y", n)
+		if d := timeApply(r, u, n); d > 100*base+5*time.Millisecond {
 			t.Errorf("unit %q: %v for 128 KiB, plain text %v (x%d): superlinear", u, d, base, d/max(base, 1))
 		}
 	}

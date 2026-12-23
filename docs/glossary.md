@@ -32,6 +32,7 @@ The terms these pages use, in alphabetical order. Each entry links to the page t
 | Incident | Related detections about one account or address, grouped. See [Security incidents](./security-incidents.md). |
 | L4 load balancer | An optional nginx process that passes TCP and UDP connections, such as a database or MQTT port, to app containers. See [Proxies and load balancing](./edge-proxies-and-load-balancing.md). |
 | Log pattern | The template a group of similar log lines shares. See [Log patterns](./security-patterns.md). |
+| Loopback guard | An nftables rule the package and `mooring setup` load: it drops packets for `127.0.0.0/8` that arrive on an interface other than `lo`. See [Loopback guard](./security.md#loopback-guard). |
 | Master key | The `encryption_key` value of `config.yaml`. It encrypts the secrets Mooring stores and its backups. Keep a copy off the server. See [Backup and recovery](./backup-and-recovery.md). |
 | `mooring.yaml` | The definition file of an app, in the root of its repository. See [App guide](./app-guide.md) and [`mooring.yaml` reference](./definition-file.md). |
 | PR preview | A temporary deploy of a pull request at its own hostname. See [Deploy from Git](./gitops.md). |

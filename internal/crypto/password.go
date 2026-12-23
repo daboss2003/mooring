@@ -13,8 +13,8 @@ import (
 	"golang.org/x/crypto/argon2"
 )
 
-// Argon2Params are tuned small by default (plan §5.1: m≈8 MiB, t=2, p=1) so a
-// login can never OOM a tiny box. Raise Memory on a larger host.
+// Argon2Params are an argon2id cost and output size. Verifying reads them from the hash string, so a
+// hash made with any of them keeps working when a default changes.
 type Argon2Params struct {
 	Memory      uint32 // KiB
 	Time        uint32 // iterations
@@ -23,7 +23,10 @@ type Argon2Params struct {
 	KeyLen      uint32
 }
 
-// DefaultArgon2Params is the small, tiny-box-safe default.
+// DefaultArgon2Params are the API token parameters (m=8 MiB, t=2, p=1): the token secrets and the decoy
+// hash an unknown token id is checked against. A token secret is 32 random bytes, so the small cost
+// takes nothing from it. Password hashes are made by the CLI with 19 MiB (cmd/mooring
+// defaultArgon2MemMiB), from these with Memory raised.
 var DefaultArgon2Params = Argon2Params{
 	Memory:      8 * 1024, // 8 MiB
 	Time:        2,

@@ -52,7 +52,7 @@ func TestGeneratedServiceKeys(t *testing.T) {
 		got = append(got, strings.Split(ty.Field(i).Tag.Get("yaml"), ",")[0])
 	}
 	sort.Strings(got)
-	want := []string{"build", "command", "cpus", "depends_on", "environment", "healthcheck", "image", "mem_limit",
+	want := []string{"build", "cap_drop", "command", "cpus", "depends_on", "environment", "healthcheck", "image", "mem_limit",
 		"mem_reservation", "ports", "profiles", "restart", "scale", "shm_size", "stop_grace_period", "ulimits", "volumes"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("composeService keys = %v\nupdate internal/compose allowedServiceKeys and this list together", got)

@@ -1,0 +1,53 @@
+# Mooring loopback guard: drops IPv4 packets addressed to 127.0.0.0/8 that arrive on any interface
+# but lo, before anything else on the host sees them (loopback-guard.nft, its own nftables table).
+#
+# With Docker's userland proxy off, Docker sets route_localnet=1 on its bridges, and a container that
+# runs as root (or a build step) can then reach services the host binds to 127.0.0.1 with hand-made
+# packets. Without route_localnet the kernel drops such packets itself, so the rule changes nothing.
+# The host still reaches its own 127.0.0.1 services and ports Docker publishes on 127.0.0.1.
+#
+# Shipped with the mooring package, which enables and starts it at install and upgrade when
+# nftables is installed; `sudo mooring setup --yes` does too, and `sudo mooring doctor` checks
+# that the rule is loaded. Removing the package removes the rule.
+# To turn it off for good: sudo systemctl mask --now mooring-loopback-guard (the package and setup
+# leave a masked unit off, and turn a disabled one on again at the next upgrade or setup run).
+# To turn it back on: sudo systemctl unmask mooring-loopback-guard && sudo mooring setup --yes
+#
+# Manual install (raw binary, nftables installed). /usr/local/lib/systemd/system, not
+# /etc/systemd/system: mask links the unit there and refuses over a unit file.
+#   install -D -m0644 mooring-loopback-guard.service /usr/local/lib/systemd/system/mooring-loopback-guard.service
+#   install -D -m0644 mooring-loopback-guard.nft /usr/share/mooring/loopback-guard.nft
+#   systemctl daemon-reload && systemctl enable --now mooring-loopback-guard
+
+[Unit]
+Description=Mooring loopback guard (drop packets for 127.0.0.0/8 from other interfaces than lo)
+Documentation=https://github.com/daboss2003/mooring/blob/main/docs/installation.md
+# Loaded early, like nftables.service, so the rule is there before Docker starts any container.
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target docker.service mooring.service shutdown.target
+Conflicts=shutdown.target
+# nftables.service loads /etc/nftables.conf, which usually starts with `flush ruleset` and would remove
+# this table too: load after it, and again whenever it is started (WantedBy below), restarted or
+# reloaded. Starting nftables.service while this unit runs still removes the table (Docker's too):
+# `sudo mooring doctor` reports it; sudo systemctl restart mooring-loopback-guard loads it again.
+After=nftables.service
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The file replaces the table in one transaction, so loading it again never adds a second rule.
+ExecStart=/usr/sbin/nft -f /usr/share/mooring/loopback-guard.nft
+ExecReload=/usr/sbin/nft -f /usr/share/mooring/loopback-guard.nft
+# "-": the table may already be gone (a `flush ruleset`).
+ExecStop=-/usr/sbin/nft delete table ip mooring_loopback_guard
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=sysinit.target nftables.service

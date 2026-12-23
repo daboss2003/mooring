@@ -39,7 +39,7 @@ func TestRenderPerCAPolicies(t *testing.T) {
 	out, err := Render(base, []Route{
 		{Hostname: "pub.example.com", Upstream: "web:8080", UpstreamScheme: "http", Enabled: true},                 // default CA
 		{Hostname: "api.lan", Upstream: "api:3000", UpstreamScheme: "http", Enabled: true, CA: "internal"},         // private CA
-		{Hostname: "bad.example.com", Upstream: "x:80", UpstreamScheme: "http", Enabled: true, CA: "doesnotexist"}, // unknown → default
+		{Hostname: "bad.example.com", Upstream: "x:80", UpstreamScheme: "http", Enabled: true, CA: "doesnotexist"}, // unknown → not served, skipped
 	}, []CertHost{{Hostname: "mqtt.lan", CA: "internal"}}) // cert-only, private CA
 	if err != nil {
 		t.Fatal(err)
@@ -84,8 +84,13 @@ func TestRenderPerCAPolicies(t *testing.T) {
 	if caBySubject["pub.example.com"] != "https://acme.example/directory" {
 		t.Errorf("pub.example.com should use the default CA, got %q", caBySubject["pub.example.com"])
 	}
-	if caBySubject["bad.example.com"] != "https://acme.example/directory" {
-		t.Errorf("unknown CA must fall back to the default issuer, got %q", caBySubject["bad.example.com"])
+	// A CA that is not in edge.cas: the host is not served and never issued from another CA (no policy,
+	// and Caddy's automatic HTTPS skips it).
+	if ca, ok := caBySubject["bad.example.com"]; ok {
+		t.Errorf("a host on an unknown CA must get no certificate policy, got %q", ca)
+	}
+	if v := certViewOf(t, out); !reflect.DeepEqual(v.skip, []string{"bad.example.com"}) || strings.Contains(strings.Join(v.automate, " "), "bad.example.com") {
+		t.Errorf("a host on an unknown CA must be skipped and not automated: %+v", v)
 	}
 	// The default-CA subjects must NOT carry the private CA's trusted roots.
 	if len(rootsBySubject["pub.example.com"]) != 0 {

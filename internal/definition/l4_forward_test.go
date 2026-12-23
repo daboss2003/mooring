@@ -200,16 +200,22 @@ const existingL4App = `  compose:
       - { listen: 853, protocol: tcp, service: coredns, port: 5353, tls: passthrough }
 `
 
+// Intentional: since v0.38.0 every generated service carries cap_drop: [NET_RAW] (net_raw: false), a
+// one-time change that recreates each app once on its next deploy.
 const existingL4Compose = `name: shop
 services:
     coredns:
         image: coredns/coredns:1.11.1
+        cap_drop:
+            - NET_RAW
     web:
         image: nginx:1.27
         ports:
             - 127.0.0.1:8080:8080
             - 8853:8853/tcp
             - 5300:5300/udp
+        cap_drop:
+            - NET_RAW
 `
 
 func TestL4ExistingAppComposeByteIdentical(t *testing.T) {

@@ -51,6 +51,39 @@ A secret without `generate` needs a value before the first deploy. Set it in one
 The Environment page also has **Variables (non-secret)**. A variable is stored in the same place
 and referenced the same way; its value stays visible on the page.
 
+A key on the Environment page must be a variable name: letters, digits and `_`, not starting with
+a digit. Another key is refused with `422` and nothing is saved. The refusal never shows the key's
+text; a pasted text names it by line:
+
+| Form | Refusal |
+|---|---|
+| **Add / update variable**, **Set secret** | `invalid key: must match [A-Za-z_][A-Za-z0-9_]*` |
+| **Bulk edit (advanced — replaces all variables)** | See [Bulk edit refusals](#bulk-edit-refusals). |
+| **Import from a `.env` file** | See [importing a `.env` file](./env-import.md#refusals). |
+
+A key the store refuses at a save or a rollback is reported without it:
+`invalid env: envstore: invalid key (use letters, digits, underscore; not starting with a digit)`.
+
+#### Bulk edit refusals
+
+**Bulk edit (advanced — replaces all variables)** refuses a text with `422` and saves nothing. The
+checks run in this order. Each refusal names lines, never keys or values: every line the check
+applies to (a key set on several lines is listed on each), at most 10 line numbers, then
+`and N more`.
+
+| Check | Refusal |
+|---|---|
+| A key not stored for the app yet that looks like a credential: 24 characters or more with a lower-case letter, an upper-case letter and a digit, and no `_`; 24 characters or more, all capital letters and the digits `2`–`7` (base32), with at least one digit; or 32 characters or more, all hex digits | `invalid env: the key on line 3 looks like a credential, not a variable name — write it as NAME=value`, or `invalid env: the keys on lines 1, 3 look like credentials, not variable names — write them as NAME=value` |
+| A key that is not a variable name | `invalid env: the key on line 3 is invalid (use letters, digits, underscore; not starting with a digit)`, or `invalid env: the keys on lines 1, 3 are invalid (…)` |
+| A value with a NUL byte, a carriage return or a newline | `invalid env: the value on line 2 must not contain NUL or newlines`, or `invalid env: the values on lines 2, 3 must not contain NUL or newlines` |
+| A new or changed value that looks like a credential ([pasted secrets](#pasted-secrets)) | `nothing saved: the value on line 3 looks like a secret (a token, a key, or a URL with a password in it). Add it under Secrets instead, so it is stored encrypted and shown masked.`, or `nothing saved: the values on lines 1, 3 look like secrets (a token, a key, or a URL with a password in it). Add them under Secrets instead, so they are stored encrypted and shown masked.` |
+| The key of a stored secret | `invalid env: the key on line 3 is already a secret — set it under Secrets, or remove the secret first`, or `invalid env: the keys on lines 1, 3 are already secrets — set them under Secrets, or remove the secrets first` |
+
+A key already stored for the app, as a variable or a secret, is not checked for looking like a
+credential: a stored `S3BucketNameForUserUploads1` does not block a save. A new key of that shape
+is refused; write it with `_` (`S3_BUCKET_NAME_FOR_USER_UPLOADS`). **Add / update variable** does
+not run this check. The [import](./env-import.md#refusals) checks every line.
+
 Setting a value changes nothing in a running container. Containers get the value the next time
 they are created: at the next deploy, or at a redeploy from the app page.
 
@@ -153,7 +186,7 @@ saved with the old version's values, so the next deploy creates no new one:
 |---|---|---|
 | `rollback failed: that version of the app's environment is not kept; roll back to a version listed under History` | `400` | The version is not listed under **History**, or the request names no version number. |
 | `rollback failed: version 3 of the app's environment takes 40.2 MiB in Mooring's store, more than the 32 MiB Mooring reads; roll back to a smaller version` | `422` | The version is too large to read. A version over 16 MiB that is larger than the current one gets `rollback failed:` and one of the [size limit](#size-limit) messages. |
-| `rollback failed: invalid env: …` | `422` | The version holds a key or a value the store refuses. |
+| `rollback failed: invalid env: …` | `422` | The version holds a key or a value the store refuses. A key that is not a variable name is not shown: `rollback failed: invalid env: envstore: invalid key (use letters, digits, underscore; not starting with a digit)`. |
 | `rollback failed: Mooring could not roll the app's environment back (the reason is in Mooring's log)` | `500` | A database or decryption error. |
 
 ### Generated secrets
@@ -449,12 +482,16 @@ Mooring refuses a value that looks like a credential when it is stored as a non-
 | Where | What happens |
 |---|---|
 | **Add / update variable** on the Environment page | The value is refused. Use **Set secret**. |
+| **Bulk edit (advanced — replaces all variables)** on the Environment page | Nothing is saved when a new or changed value looks like a credential: `422` with `nothing saved: the value on line 3 looks like a secret (a token, a key, or a URL with a password in it). Add it under Secrets instead, so it is stored encrypted and shown masked.` (`the values on lines 1, 3 look like secrets` for several). A value left as it is stored is not checked. See [Bulk edit refusals](#bulk-edit-refusals). |
 | `.env` import (dashboard and CLI) | The value is stored as a secret. |
 | Config files of an app created before `mooring.yaml` config files existed | The template is refused. |
 
 It looks for PEM private keys, AWS, GitHub, Slack and Stripe token prefixes, JWTs, URLs with
 `user:password@`, and runs of 32 or more letters and digits of mixed kinds. Literals and templates
 in `mooring.yaml` are not checked: do not put a secret value in the file.
+
+Stored variables whose values look like credentials are listed above the **Variables**
+table: `These variables look like secrets but are stored as plain values, shown in clear on this page: KEY, …. Set each one again under Secrets with the same key; that replaces the plain variable.`
 
 ## Secret files
 
@@ -541,9 +578,29 @@ Mooring replaces one token form: `{{hm.KEY}}`, where `KEY` is letters, digits, `
 ### The dashboard page
 
 The app's **Managed config files** page lists the config files and cert bindings of the deployed
-`mooring.yaml`. Its forms change Mooring's stored copy of the definition only: they write no file,
-restart no service, and the next deploy uses the repository's `mooring.yaml`. Declare config files
-and cert bindings in `mooring.yaml`.
+`mooring.yaml`. Its forms change Mooring's stored copy of the definition: they write no file,
+restart no service, and the next deploy uses the repository's `mooring.yaml`. A refused change
+stores nothing. A cert binding added or deleted there also changes, at once, which hostnames the
+edge gets certificates for, and a deleted one's `tls.crt` and `tls.key` are removed from
+`.mooring/certs/<service>/<hostname>/` in the app's directory
+([cert bindings changed in the dashboard](./edge-certificates.md#cert-bindings-changed-in-the-dashboard)).
+Declare config files and cert bindings in `mooring.yaml`.
+
+When the app's stored `mooring.yaml` can't be read (for example it fails its integrity check), the
+page and its forms answer `422` and store nothing:
+`app "<slug>"'s stored mooring.yaml can't be read — deploy it again, then <action>`, where
+`<action>` is `open config files` (the page), `change config files`, `change cert bindings` or
+`migrate config files`. A cert binding add or delete is also refused with `409` while a deploy or
+another git operation runs on the server, and during the hourly certificate copy
+([cert bindings changed in the dashboard](./edge-certificates.md#cert-bindings-changed-in-the-dashboard)).
+
+When another dashboard save or a deploy stores the app's `mooring.yaml` between a form's read of it
+and its write, the form stores nothing and answers `422` with
+`mooring.yaml changed meanwhile (another save or a deploy) — reload the page and try again`, after
+the form's own prefix: `config file rejected: `, `delete rejected: `, `cert binding rejected: ` or
+`migration rejected (legacy file kept): `. A deploy always stores its `mooring.yaml`. The ops
+form is not refused this way: it writes its settings into the newest `mooring.yaml` once more
+([the app-level form](./app-ops-interface.md#the-app-level-form)).
 
 **Preview (secrets masked)** on that page shows a template with each binding replaced by a
 placeholder such as `‹secret:BRIDGE_PASSWORD›`. No stored value is sent to the browser.
@@ -552,6 +609,22 @@ For an app whose config files were made before `mooring.yaml` config files exist
 drift column: `ok`, `missing`, `not-rendered`, or `host-edited` when the file in the app's directory
 differs from what Mooring wrote, or is a symbolic link, a FIFO or larger than 16 MiB, or a folder on
 its path is not a directory.
+
+Such a config file (listed under **Legacy config files**, with **migrate**) names a cert binding by
+name: `cert:<name>.crt`, `cert:<name>.key` or `cert:<name>.ca`. The cert binding of a
+`mooring.yaml` service is named `<service>_AT_<hostname>`, with the hostname's dots written as
+`_`: `web_AT_mqtt_example_com`. Releases before v0.38.0 named it `<service>-<hostname>` with the
+dots written as `-` (`web-mqtt-example-com`); the app's next deploy, or a dashboard save of the
+binding, renames it. A config file that uses the old name keeps working. When an older release gave
+one name to several bindings (`web` on `mqtt.example.com` and `web-mqtt` on `example.com` both got
+`web-mqtt-example-com`), a reference to that name fails the deploy and **migrate** (`422`
+`migration rejected: …`):
+
+```text
+cert binding "web-mqtt-example-com" is ambiguous: an older release gave that name to service "web"'s cert binding on mqtt.example.com and service "web-mqtt"'s cert binding on example.com — use one of their current names: web_AT_mqtt_example_com, web-mqtt_AT_example_com
+```
+
+Use one of the current names in the config file.
 
 ## Files and modes
 
@@ -621,6 +694,18 @@ to it, and gives the certificate to a service that handles TLS itself.
 - The service reads `<mount>/tls.crt` and `<mount>/tls.key`.
 - The deploy waits up to 2m30s for the certificate, then fails with a message naming the hostname.
 - When the edge renews the certificate, Mooring copies the new files and recreates the service.
+  The hourly copy refuses a binding that is not registered (a deploy that removed it failed, or it
+  could not be registered) and removes its copy, with a `critical` `cert_binding_not_copied` alert
+  ([renewal](./edge-certificates.md#certificates-for-app-containers)).
+- The hostname must not be the dashboard hostname, nor a hostname another app routes or has a cert
+  binding for, compared in any case with one trailing dot ignored, nor a hostname another app's
+  catch-all route serves that this app does not route itself. Such a binding is refused, and a
+  copy already in the app is removed
+  ([Hostnames a cert binding may name](./edge-certificates.md#hostnames-a-cert-binding-may-name)).
+- Removing the entry and deploying removes the cert binding. A deploy that fails before a
+  container of its version may run removes the cert bindings it added, with their copies, and
+  gives the bindings it keeps their registrations from before the deploy back; once one may run,
+  they stay ([When a deploy fails](./gitops.md#when-a-deploy-fails)).
 
 Issuers, private CAs, `subdomain` and renewal are in [edge certificates](./edge-certificates.md).
 

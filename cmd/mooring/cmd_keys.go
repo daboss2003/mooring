@@ -77,8 +77,10 @@ func checkArgon2MemMiB(memMiB uint) error {
 	return nil
 }
 
-// defaultArgon2MemMiB is hash-password's default --memory-mib.
-const defaultArgon2MemMiB = 8
+// defaultArgon2MemMiB is the memory cost of new password hashes: hash-password's default --memory-mib
+// and config init's. Older 8 MiB hashes keep verifying (the cost is read from the hash); API tokens keep
+// crypto.DefaultArgon2Params.
+const defaultArgon2MemMiB = 19
 
 // totpURL is the otpauth URL an authenticator app adds sec from.
 func totpURL(issuer, account, sec string) string {

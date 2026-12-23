@@ -84,6 +84,8 @@ func TestGenerateStopGracePeriod(t *testing.T) {
 // testOnlyHealthCompose is Generate's output for a test-only healthcheck as produced BEFORE the
 // timing fields existed (captured from that build). It must stay byte-identical so an existing
 // app's compose is unchanged and an upgrade recreates nothing.
+// Intentional: since v0.38.0 every generated service carries cap_drop: [NET_RAW] (net_raw: false), a
+// one-time change that recreates each app once on its next deploy.
 const testOnlyHealthCompose = `name: shop
 services:
     web:
@@ -107,6 +109,8 @@ services:
                 - curl
                 - -f
                 - http://localhost:8080/health
+        cap_drop:
+            - NET_RAW
 volumes:
     data: null
 `

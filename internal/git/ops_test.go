@@ -1,6 +1,7 @@
 package git
 
 import (
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +14,7 @@ import (
 func TestCredEnvNormalizesSSHKeyCRLF(t *testing.T) {
 	dir := t.TempDir()
 	crlfKey := "-----BEGIN OPENSSH PRIVATE KEY-----\r\nb3BlbnNzaC1r\r\n-----END OPENSSH PRIVATE KEY-----"
-	if _, err := credEnv(dir, "git@github.com:o/r.git", Creds{SSHKey: crlfKey, KnownHosts: "github.com ssh-ed25519 AAA\r\n"}); err != nil {
+	if _, err := credEnv(dir, Creds{SSHKey: crlfKey, KnownHosts: "github.com ssh-ed25519 AAA\r\n"}, remote{scheme: "ssh", host: "github.com", port: "22", addr: netip.MustParseAddr("192.0.2.1")}); err != nil {
 		t.Fatal(err)
 	}
 	key, _ := os.ReadFile(filepath.Join(dir, "id"))
@@ -33,7 +34,7 @@ func TestCredEnvNormalizesSSHKeyCRLF(t *testing.T) {
 // askpass helper cat's the file verbatim as the password, so it must be trimmed or auth fails.
 func TestCredEnvTrimsToken(t *testing.T) {
 	dir := t.TempDir()
-	if _, err := credEnv(dir, "https://github.com/o/r.git", Creds{Token: "  ghp_abc123\r\n"}); err != nil {
+	if _, err := credEnv(dir, Creds{Token: "  ghp_abc123\r\n"}, remote{scheme: "https", host: "github.com", port: "443", addr: netip.MustParseAddr("192.0.2.1")}); err != nil {
 		t.Fatal(err)
 	}
 	tok, _ := os.ReadFile(filepath.Join(dir, "token"))

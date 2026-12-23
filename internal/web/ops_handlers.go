@@ -1,6 +1,8 @@
 package web
 
 import (
+	"context"
+	"errors"
 	"net/http"
 
 	"github.com/daboss2003/mooring/internal/audit"
@@ -105,9 +107,31 @@ func (s *Server) opsWriteBack(r *http.Request, project string) {
 	if err != nil || def == nil {
 		return // no canonical yet → nothing to keep in sync (the ops store is the record)
 	}
+	s.opsWriteBackFrom(r.Context(), project, def)
+}
+
+// opsWriteBackFrom is opsWriteBack on def, the app's definition as defStore.Current read it. When another
+// save or a deploy stored a newer version since (definition.ErrChanged), the write-back is done once more on
+// the newest one, so neither change is lost: the next dashboard edit would otherwise apply the mooring.yaml
+// without the ops change to the ops store.
+func (s *Server) opsWriteBackFrom(ctx context.Context, project string, def *definition.Definition) {
+	err := s.saveOpsWriteBack(ctx, project, def)
+	if errors.Is(err, definition.ErrChanged) {
+		if cur, cerr := s.defStore.Current(project); cerr == nil && cur != nil {
+			err = s.saveOpsWriteBack(ctx, project, cur)
+		}
+	}
+	if err != nil {
+		s.log.Warn("ops write-back: could not save canonical (ops config applied)", "project", project, "err", err)
+	}
+}
+
+// saveOpsWriteBack stores def with the ops store's config as its ops_interface, and returns the save's
+// error. A config it can't render or that doesn't validate is logged, and nothing is stored.
+func (s *Server) saveOpsWriteBack(ctx context.Context, project string, def *definition.Definition) error {
 	cfg, ok, gerr := s.opsStore.Get(project)
 	if gerr != nil || !ok {
-		return
+		return nil
 	}
 	ref := ""
 	var alerts []definition.OpsAlert
@@ -129,15 +153,14 @@ func (s *Server) opsWriteBack(r *http.Request, project string) {
 	canon, cerr := definition.Canonical(def)
 	if cerr != nil {
 		s.log.Warn("ops write-back: could not render canonical (ops config applied)", "project", project, "err", cerr)
-		return
+		return nil
 	}
 	if _, perr := definition.ParseStored(canon); perr != nil {
 		s.log.Warn("ops write-back: canonical re-validation failed (ops config applied)", "project", project, "err", perr)
-		return
+		return nil
 	}
-	if _, serr := s.defStore.SaveCanonical(r.Context(), def, "dashboard: ops_interface", ""); serr != nil {
-		s.log.Warn("ops write-back: could not save canonical (ops config applied)", "project", project, "err", serr)
-	}
+	_, err := s.defStore.SaveCanonical(ctx, def, "dashboard: ops_interface", "")
+	return err
 }
 
 // handleQueueAction performs a server-side, secret-bearing queue action (the

@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/daboss2003/mooring/internal/cfgstore"
+	"github.com/daboss2003/mooring/internal/config"
 	"github.com/daboss2003/mooring/internal/definition"
 	"github.com/daboss2003/mooring/internal/edge"
 	"github.com/daboss2003/mooring/internal/l4"
@@ -49,6 +52,11 @@ func (s *Server) handleDefinitionYAML(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(canon)
 }
 
+// errDefinitionChanged is applyDefinition's refusal of a definition read (defStore.Current) before the app's
+// newest version was stored: another dashboard save or a deploy came in between, and storing this copy would
+// undo it. The dashboard editors put it in their own 422 text.
+var errDefinitionChanged = errors.New("mooring.yaml changed meanwhile (another save or a deploy) — reload the page and try again")
+
 // applyDefinition persists the app's definition and reconciles every runtime projection
 // from it. It is called by a deploy (the repo's mooring.yaml is the source for the app's
 // shape — services, edge & L4 routes) AND by the dashboard editors for the OPERATIONAL
@@ -56,7 +64,10 @@ func (s *Server) handleDefinitionYAML(w http.ResponseWriter, r *http.Request) {
 // the definition (the same gate a committed file gets), stores it as a new version, then
 // applies the projections (edge/L4 routes, scaling, self-healing, ops). note records the
 // writer (e.g. "git deploy: <sha>" / "dashboard: scaling api"); commit is the git sha this
-// version was deployed from ("" for dashboard edits — those are not rollback targets).
+// version was deployed from ("" for dashboard edits — those are not rollback targets). A
+// dashboard edit's def (read by defStore.Current) is stored only while the version it was
+// read from is still the app's newest: otherwise errDefinitionChanged, nothing stored or
+// applied. A deploy's def, parsed from the repo, is always stored.
 func (s *Server) applyDefinition(ctx context.Context, project string, def *definition.Definition, note, commit string) error {
 	if s.defStore != nil {
 		canon, err := definition.Canonical(def)
@@ -66,7 +77,18 @@ func (s *Server) applyDefinition(ctx context.Context, project string, def *defin
 		if _, err := definition.ParseStored(canon); err != nil { // re-validate before it becomes the truth
 			return fmt.Errorf("invalid definition: %w", err)
 		}
+	}
+	// Every refusal the projections below can make comes before anything is stored, so a refused edit (a
+	// dashboard edit of an app whose stored route is now the dashboard's hostname, or a scaling edit with too
+	// small a dead band, say) leaves the definition as it was.
+	if err := s.checkApply(ctx, project, def); err != nil {
+		return err
+	}
+	if s.defStore != nil {
 		if _, err := s.defStore.SaveCanonical(ctx, def, note, commit); err != nil {
+			if errors.Is(err, definition.ErrChanged) {
+				return errDefinitionChanged
+			}
 			return fmt.Errorf("save canonical: %w", err)
 		}
 		s.forgetSelfHealInfo(project) // e.g. a changed `replicas`: self-heal must not act on the old count
@@ -83,6 +105,29 @@ func (s *Server) applyDefinition(ctx context.Context, project string, def *defin
 	return s.applyOps(ctx, project, def)
 }
 
+// checkApply makes every refusal applyDefinition's projections make for def, writing nothing: the routes
+// (checkRoutes), each scaling entry as the scale store validates it, and the ops_interface as the ops store
+// does, with the texts applyScaling and applyOps return. The self-healing store refuses nothing but a
+// failed write (the schema checks the block).
+func (s *Server) checkApply(ctx context.Context, project string, def *definition.Definition) error {
+	if err := s.checkRoutes(ctx, project, def); err != nil {
+		return err
+	}
+	if s.scaling != nil {
+		for _, sc := range def.Spec.Scaling {
+			if err := scalingPolicyRow(sc).Validate(); err != nil {
+				return fmt.Errorf("apply scaling for %q: %w", sc.Service, err)
+			}
+		}
+	}
+	if s.opsStore != nil && def.Spec.OpsInterface != nil {
+		if err := ops.ValidateSetInput(s.opsSetInput(project, def.Spec.OpsInterface)); err != nil {
+			return fmt.Errorf("apply ops_interface: %w", err)
+		}
+	}
+	return nil
+}
+
 // applyOps reconciles this app's mooring.yaml ops_interface into the ops config store
 // (the prober reads it for RICH health). Gated + additive: it only runs when ops is
 // owned and the def declares the block; an omitted block leaves any dashboard-set ops
@@ -94,7 +139,15 @@ func (s *Server) applyOps(ctx context.Context, project string, def *definition.D
 	if s.opsStore == nil || def.Spec.OpsInterface == nil {
 		return nil
 	}
-	oi := def.Spec.OpsInterface
+	if err := s.opsStore.Set(project, s.opsSetInput(project, def.Spec.OpsInterface)); err != nil {
+		return fmt.Errorf("apply ops_interface: %w", err)
+	}
+	return nil
+}
+
+// opsSetInput is the ops store edit for an app's ops_interface block, with the value of its `secret`
+// reference read from the env store (none read keeps the stored secret).
+func (s *Server) opsSetInput(project string, oi *definition.OpsInterface) ops.SetInput {
 	in := ops.SetInput{
 		Enabled:      oi.Enabled,
 		BaseURL:      oi.BaseURL,
@@ -108,10 +161,7 @@ func (s *Server) applyOps(ctx context.Context, project string, def *definition.D
 			in.NewSecret = &v
 		}
 	}
-	if err := s.opsStore.Set(project, in); err != nil {
-		return fmt.Errorf("apply ops_interface: %w", err)
-	}
-	return nil
+	return in
 }
 
 // applySelfHealing persists this app's mooring.yaml self-healing tunables into the
@@ -257,7 +307,10 @@ func (s *Server) expandSubdomains(def *definition.Definition) error {
 	// namespace this app's subdomains resolved under, which preview environments read to pin a
 	// PR preview to the BASE app's namespace (never the fork's). It's a valid name token, so the
 	// re-validated canonical still passes.
-	return nil
+	//
+	// Two routes can expand onto one hostname and path (a subdomain and the hostname it becomes): the
+	// deploy refuses that here, before anything is built (checkRoutes refuses it again on every ingest path).
+	return def.Spec.DuplicateRoute()
 }
 
 // defUsesSubdomain reports whether any edge route or cert_binding uses the subdomain
@@ -335,29 +388,200 @@ func (s *Server) adviseSubdomainDNS(ctx context.Context, def *definition.Definit
 	}
 }
 
-func (s *Server) applyRoutes(ctx context.Context, project string, def *definition.Definition) error {
+// dashboardHostnameConflict refuses a route on the dashboard's hostname (case-insensitive): the one
+// the service started with, or a move saved in the dashboard settings that applies at the next start.
+// A dashboard without a hostname (reached through the SSH tunnel only) refuses nothing.
+func (s *Server) dashboardHostnameConflict(host string) error {
+	if s.cfg == nil {
+		return nil
+	}
+	h := strings.TrimSuffix(strings.TrimSpace(host), ".")
+	for _, c := range []*config.Config{s.cfg, s.Live()} {
+		if d := strings.TrimSuffix(c.AdminHostnameResolved(), "."); d != "" && strings.EqualFold(d, h) {
+			return fmt.Errorf("route %q is the dashboard hostname — pick a different one", host)
+		}
+	}
+	return nil
+}
+
+// dashboardRouteConflict is dashboardHostnameConflict for each of def's routes, which carry full
+// hostnames once expandSubdomains has run.
+func (s *Server) dashboardRouteConflict(def *definition.Definition) error {
+	for _, r := range def.Spec.Edge.Routes {
+		if err := s.dashboardHostnameConflict(r.Hostname); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// routeCertBindingConflict refuses a route of project on a hostname another app has a cert binding for
+// (any case, one trailing dot ignored): that app holds a copy of the hostname's certificate and key. A
+// catch-all `*.apex` is refused while another app has a cert binding exactly one label below apex, a name
+// the catch-all would serve, unless that app routes that exact hostname itself (on any path). The app's own
+// cert bindings are allowed, and so is a hostname (or catch-all) the app's stored routes already hold. A
+// lookup that fails refuses the route.
+func (s *Server) routeCertBindingConflict(ctx context.Context, project, host string) error {
+	if s.cfgStore == nil {
+		return nil
+	}
+	return s.newRouteCertBindingConflict(ctx, project, host, s.storedRouteHosts(project))
+}
+
+// newRouteCertBindingConflict is routeCertBindingConflict with the app's stored route hostnames
+// (storedRouteHosts) already read.
+func (s *Server) newRouteCertBindingConflict(ctx context.Context, project, host string, stored map[string]bool) error {
+	if s.cfgStore == nil {
+		return nil
+	}
+	// Intentional: a hostname the app already routes is not checked, even when another app has a cert
+	// binding for it (one stored before this check existed). That app's key copy is refused and removed at
+	// every copy (certBindingConflict), so refusing this app's deploys and dashboard edits protects
+	// nothing; only a route new to the app could expose a key that app still holds. A catch-all the app
+	// already has is kept the same way.
+	if stored[cfgstore.NormalHostname(host)] {
+		return nil
+	}
+	if apex, ok := strings.CutPrefix(host, "*."); ok {
+		under, err := s.cfgStore.CertBindingsUnder(ctx, apex, project)
+		if err != nil {
+			return fmt.Errorf("catch-all route %q: could not check the other apps' cert bindings: %w", host, err)
+		}
+		if len(under) == 0 {
+			return nil
+		}
+		// A binding whose own app routes that exact hostname (on any path) is that app's name: the edge
+		// matches its exact route before any catch-all, so the catch-all never serves it. The routes are read
+		// after the bindings' rows are closed (one connection).
+		type appHost struct{ app, host string } // host as cfgstore.NormalHostname
+		routed := map[appHost]bool{}
+		if s.edgeRoutes != nil {
+			routes, err := s.edgeRoutes.List()
+			if err != nil {
+				return fmt.Errorf("catch-all route %q: could not check the other apps' edge routes: %w", host, err)
+			}
+			for _, rt := range routes {
+				routed[appHost{rt.AppID, cfgstore.NormalHostname(rt.Hostname)}] = true
+			}
+		}
+		for _, b := range under {
+			if !routed[appHost{b.Project, b.Hostname}] {
+				return fmt.Errorf("catch-all route %q would serve %q, a cert binding of app %q — remove that binding first or pick a different namespace", host, b.Hostname, b.Project)
+			}
+		}
+		return nil
+	}
+	owner, taken, err := s.cfgStore.CertBindingOwner(ctx, host, project)
+	if err != nil {
+		return fmt.Errorf("route %q: could not check the other apps' cert bindings: %w", host, err)
+	}
+	if taken {
+		return fmt.Errorf("route %q is a cert binding of app %q — pick a different one", host, owner)
+	}
+	return nil
+}
+
+// storedRouteHosts is the set of project's stored edge-route hostnames (cfgstore.NormalHostname), read
+// before an ingest replaces them.
+func (s *Server) storedRouteHosts(project string) map[string]bool {
+	out := map[string]bool{}
+	if s.edgeRoutes == nil {
+		return out
+	}
+	routes, err := s.edgeRoutes.List()
+	if err != nil {
+		// Intentional: unreadable routes count as none stored, so every hostname is checked as a new one
+		// (fail closed).
+		s.log.Warn("route check: can't read the stored edge routes; every route is checked as new", "project", project, "err", err)
+		return out
+	}
+	for _, rt := range routes {
+		if rt.AppID == project {
+			out[cfgstore.NormalHostname(rt.Hostname)] = true
+		}
+	}
+	return out
+}
+
+// routesCertBindingConflict is routeCertBindingConflict for each of def's routes, which carry full
+// hostnames once expandSubdomains has run.
+func (s *Server) routesCertBindingConflict(ctx context.Context, project string, def *definition.Definition) error {
+	if s.cfgStore == nil || len(def.Spec.Edge.Routes) == 0 {
+		return nil
+	}
+	stored := s.storedRouteHosts(project)
+	for _, r := range def.Spec.Edge.Routes {
+		if err := s.newRouteCertBindingConflict(ctx, project, r.Hostname, stored); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// edgeRouteOf is the edge store's route for a definition route (whose hostname subdomains were already
+// expanded to a full FQDN upstream).
+func edgeRouteOf(r definition.Route) edge.Route {
+	port := r.Port
+	if port == 0 {
+		port = 80
+	}
+	scheme := r.UpstreamScheme
+	if scheme == "" {
+		scheme = "http"
+	}
+	return edge.Route{
+		Hostname:        r.Hostname,
+		Upstream:        r.Service + ":" + strconv.Itoa(port), // selector, resolved at apply
+		UpstreamScheme:  scheme,
+		PathPrefix:      r.PathPrefix,
+		HSTS:            r.HSTS,
+		SecurityHeaders: r.SecurityHeaders,
+		PlainHTTP:       !r.RedirectsHTTP(),
+		Enabled:         true,
+		CA:              r.CA,
+		LB:              r.LB,
+		// A catch-all route was expanded to `*.<apex>` (expandSubdomains already enforced dns01 +
+		// operator consent). Mark it so the store/renderer treat it as the namespace catch-all,
+		// ordered after every exact host and issuing no per-name certificate.
+		CatchAll: strings.HasPrefix(r.Hostname, "*."),
+	}
+}
+
+// checkRoutes makes every refusal applyRoutes makes for def's edge and L4 routes, writing nothing:
+// applyDefinition runs it before the definition is stored, and applyRoutes before the routes are. The
+// route stores' own checks in their transactions stay the backstop against a concurrent claim.
+func (s *Server) checkRoutes(ctx context.Context, project string, def *definition.Definition) error {
 	if s.edgeRoutes != nil {
-		routes := make([]edge.Route, 0, len(def.Spec.Edge.Routes))
+		// One hostname and path twice: the store's UNIQUE(hostname, path_prefix) refuses it, and a definition
+		// stored before the schema refused it still reads.
+		if err := def.Spec.DuplicateRoute(); err != nil {
+			return err
+		}
 		var storedCatchAlls map[string]bool // this app's catch-alls as stored BEFORE ReplaceProject (read once, when needed)
+		var stored map[string]bool          // this app's route hostnames as stored BEFORE ReplaceProject (read once, when needed)
 		for _, r := range def.Spec.Edge.Routes {
-			port := r.Port
-			if port == 0 {
-				port = 80
-			}
-			scheme := r.UpstreamScheme
-			if scheme == "" {
-				scheme = "http"
-			}
-			host := r.Hostname // subdomains were already expanded to a full FQDN upstream
-			// A catch-all route was expanded to `*.<apex>` (expandSubdomains already enforced dns01 +
-			// operator consent). Mark it so the store/renderer treat it as the namespace catch-all,
-			// ordered after every exact host and issuing no per-name certificate.
+			host := r.Hostname
 			catchAll := strings.HasPrefix(host, "*.")
 			// Reject a hostname already claimed by ANOTHER app with a clear message (the
 			// UNIQUE(hostname, path_prefix) constraint is the race-safe backstop; this is
 			// the friendly, specific error the operator sees — "pick a different one").
 			if owner, taken, oerr := s.edgeRoutes.HostnameOwner(ctx, host, r.PathPrefix, project); oerr == nil && taken {
 				return fmt.Errorf("hostname %q is already in use by app %q — pick a different one", host, owner)
+			}
+			// The dashboard's hostname is the edge's own vhost: on every ingest path an app route on it is
+			// refused (the edge leaves out one stored before the dashboard moved there, and alerts).
+			if err := s.dashboardHostnameConflict(host); err != nil {
+				return err
+			}
+			// Nor may it take a hostname another app has a cert binding for (that app holds its key), or as a
+			// catch-all serve one, unless the app already routes it.
+			if s.cfgStore != nil {
+				if stored == nil {
+					stored = s.storedRouteHosts(project)
+				}
+				if err := s.newRouteCertBindingConflict(ctx, project, host, stored); err != nil {
+					return err
+				}
 			}
 			// The AUTHORITATIVE catch-all gate. expandSubdomains checks the subdomain-shorthand path
 			// early, but this runs on EVERY ingest path (git deploy, dashboard config/scaling/ops edits
@@ -397,19 +621,40 @@ func (s *Server) applyRoutes(ctx context.Context, project string, def *definitio
 			if r.CA != "" && !s.cfg.HasEdgeCA(r.CA) {
 				return fmt.Errorf("edge route %q references unknown CA %q — define it in config.yaml edge.cas", host, r.CA)
 			}
-			routes = append(routes, edge.Route{
-				Hostname:        host,
-				Upstream:        r.Service + ":" + strconv.Itoa(port), // selector, resolved at apply
-				UpstreamScheme:  scheme,
-				PathPrefix:      r.PathPrefix,
-				HSTS:            r.HSTS,
-				SecurityHeaders: r.SecurityHeaders,
-				PlainHTTP:       !r.RedirectsHTTP(),
-				Enabled:         true,
-				CA:              r.CA,
-				LB:              r.LB,
-				CatchAll:        catchAll,
-			})
+		}
+		// What the store refuses before it writes: each route as ReplaceProject validates it.
+		for _, r := range def.Spec.Edge.Routes {
+			rt := edgeRouteOf(r)
+			rt.Hostname, rt.Upstream = strings.ToLower(strings.TrimSpace(rt.Hostname)), strings.TrimSpace(rt.Upstream)
+			if err := edge.ValidateRoute(rt); err != nil {
+				return fmt.Errorf("apply edge routes: %w", err)
+			}
+		}
+	}
+	if s.l4Routes != nil {
+		routes := l4RoutesOf(def)
+		for _, r := range routes {
+			if err := l4.ValidateRoute(r); err != nil {
+				return fmt.Errorf("apply l4 routes: %w", err)
+			}
+		}
+		// A listener another app's L4 route holds (the store's UNIQUE(listen, protocol) is the backstop).
+		// Only the routes: the app's own published ports are the deploy's check (checkL4Collisions).
+		if err := s.l4Routes.CheckProject(ctx, project, routes, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Server) applyRoutes(ctx context.Context, project string, def *definition.Definition) error {
+	if err := s.checkRoutes(ctx, project, def); err != nil {
+		return err
+	}
+	if s.edgeRoutes != nil {
+		routes := make([]edge.Route, 0, len(def.Spec.Edge.Routes))
+		for _, r := range def.Spec.Edge.Routes {
+			routes = append(routes, edgeRouteOf(r))
 		}
 		if err := s.edgeRoutes.ReplaceProject(ctx, project, routes); err != nil {
 			return fmt.Errorf("apply edge routes: %w", err)

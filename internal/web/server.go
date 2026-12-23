@@ -87,6 +87,10 @@ type secState struct {
 	// dashboard, and every tokenUnionRefreshEvery (refreshTokenUnion): a token minted or
 	// revoked from the CLI is in or out of the gate at the next reload or refresh.
 	tokenCIDRUnion []netip.Prefix
+	// apiDeployRanges is the part of it that may deploy: the ranges of the active tokens holding a
+	// deploy:write scope (apitoken.DeployCIDRUnion), which the edge forwards the API deploy endpoint
+	// from (APIDeployRanges). Computed with tokenCIDRUnion, from the same read.
+	apiDeployRanges []netip.Prefix
 }
 
 // loginVerifyConcurrency caps simultaneous argon2id verifications so a burst of
@@ -225,6 +229,7 @@ type Server struct {
 	edgeRecon      *edge.Reconciler                       // edge config reconciler (nil when edge unowned)
 	edgeDNSPlugins *edge.DNSPlugins                       // per-provider Caddy DNS plugin state (may be nil)
 	catchAllProbe  func(context.Context, string) error    // test seam: replaces the local-edge wildcard probe (catchall_watch.go)
+	apiDeployKick  func()                                 // test seam: replaces the edge reconcile a change of the API deploy ranges asks for (apideploy.go)
 	catchAllMu     sync.Mutex                             // guards catchAllFails/catchAllDark
 	catchAllFails  map[string]int                         // apex → consecutive failed wildcard probes
 	catchAllDark   map[string]string                      // apex → why its catch-all serves no certificate
@@ -247,6 +252,7 @@ type Server struct {
 	shInfo         map[string]shInfoEntry                 // app → per-service self-healing facts from its definition (startgate.go)
 	cronHeld       map[string]time.Time                   // app/task → when the start gate first held a due task back (cron loop only)
 	snapFn         func() *monitor.Snapshot               // test seam: replaces the monitor as snapshot()'s source
+	containersFn   containerLister                        // test seam: replaces the read plane's list of every container (appServiceContainers)
 	edgeReason     string                                 // why the edge isn't owned (banner)
 	l4Routes       *l4.RouteStore                         // managed L4 (TCP/UDP) routes (nil when L4 LB disabled)
 	l4Reconcile    func(context.Context) error            // push the L4 route set to the LB (nil when disabled)
@@ -382,7 +388,7 @@ func New(cfg *config.Config, d Deps) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	sec.tokenCIDRUnion = s.activeTokenUnion(context.Background())
+	sec.tokenCIDRUnion, sec.apiDeployRanges = s.activeTokenUnions(context.Background())
 	s.sec.Store(sec)
 	// A decoy argon2id hash with the SAME params a real token uses, so the not-found
 	// path can pay an equal-cost verify (timing parity — an unknown/expired/revoked id
@@ -412,8 +418,8 @@ func New(cfg *config.Config, d Deps) (*Server, error) {
 	return s, nil
 }
 
-// authEpochKey stores a fingerprint of the auth config (username + password hash +
-// TOTP secret). When it changes, every existing session is revoked.
+// authEpochKey stores a fingerprint of the auth config (authFingerprint: every user's name,
+// password hash, TOTP secret and role). When it changes, every existing session is revoked.
 const authEpochKey = "auth_epoch"
 
 // user / role / totpEnabled resolve one operator from the request-time snapshot.
@@ -457,6 +463,10 @@ func authFingerprint(sec *secState) string {
 // reconcileAuthEpoch revokes ALL sessions whenever the auth config has changed since
 // the sessions were issued (detected via a persisted fingerprint), via ANY path —
 // reload OR restart. First boot just records the fingerprint (nothing to revoke).
+//
+// It fails closed: RevokeAll refuses every older session in this process even when their rows
+// can't be deleted, and the fingerprint is stored only once the delete succeeded, so the next
+// start or reload tries again. It never fails the start or the reload.
 func (s *Server) reconcileAuthEpoch(ctx context.Context) {
 	fp := authFingerprint(s.security())
 	if s.getSetting(ctx, authEpochKey) == fp {
@@ -467,15 +477,24 @@ func (s *Server) reconcileAuthEpoch(ctx context.Context) {
 	// so revoke once). A fresh install simply has 0 sessions, so this is a harmless
 	// no-op there. On a normal restart with unchanged config the fingerprint matches
 	// and we return above, so sessions are NOT dropped every restart.
-	if n, err := s.sessions.DeleteAll(ctx); err == nil && n > 0 {
+	n, err := s.sessions.RevokeAll(ctx)
+	if err != nil {
+		s.log.Error("auth config changed, but the sessions from before it could not be deleted from the database; this process refuses them, and the next start or reload (sudo systemctl reload mooring) deletes them", "err", err)
+		_ = s.audit.Log(ctx, audit.Event{
+			Action: "sessions_revoke", Outcome: audit.Error, Level: audit.Security,
+			Detail: "auth config changed; the sessions from before it could not be deleted (refused until the next start or reload deletes them)",
+		})
+		return
+	}
+	if n > 0 {
 		s.log.Warn("auth config changed or first boot on this version — revoked all sessions; re-login required", "revoked", n)
 	}
-	_ = s.setSetting(ctx, authEpochKey, fp)
+	if err := s.setSetting(ctx, authEpochKey, fp); err != nil {
+		// Not stored: the next start or reload revokes the sessions again, signing everyone out once more.
+		s.log.Warn("auth epoch: could not store the new auth fingerprint; the next start or reload revokes all sessions again", "err", err)
+	}
 }
 
-// activeTokenUnion recomputes the union of every active API token's CIDR set. On any
-// store error it returns nil (admitting NO token CIDRs) — a read failure must never
-// widen the IP gate, only narrow it (fail-closed).
 // tokenUnionRefreshEvery is how often the running server recomputes the token CIDR union on its
 // own. It picks up what no handler of this process saw: a token that expired, and a token minted
 // or revoked from the CLI (which also takes effect at once on a reload).
@@ -491,12 +510,13 @@ func (s *Server) refreshTokenUnion(ctx context.Context) {
 	// browser went away, nor wait for long on the single DB connection.
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	union, err := s.apiTokens.ActiveCIDRUnion(rctx, time.Now())
+	union, deploy, err := s.tokenUnions(rctx)
 	if err != nil {
 		// Intentional: keep the union in place instead of emptying it. The union only decides
 		// which addresses may reach /api/v1 at all; every request there still verifies its own
 		// token (revoked and expired ones fail), so a stale union grants nothing, while emptying
-		// it on a slow read would shut every API client out until the next refresh.
+		// it on a slow read would shut every API client out until the next refresh. The same holds
+		// for the deploy ranges at the edge.
 		if s.log != nil {
 			s.log.Warn("apitoken: CIDR-union refresh failed; keeping the current union", "err", err)
 		}
@@ -504,13 +524,16 @@ func (s *Server) refreshTokenUnion(ctx context.Context) {
 	}
 	for {
 		cur := s.sec.Load()
-		if cur == nil || slices.Equal(cur.tokenCIDRUnion, union) {
+		if cur == nil || slices.Equal(cur.tokenCIDRUnion, union) && slices.Equal(cur.apiDeployRanges, deploy) {
 			return
 		}
 		next := *cur
-		next.tokenCIDRUnion = union
+		next.tokenCIDRUnion, next.apiDeployRanges = union, deploy
 		// Compare-and-swap: a config reload that stored a new state in between is not undone.
 		if s.sec.CompareAndSwap(cur, &next) {
+			if !slices.Equal(cur.apiDeployRanges, deploy) {
+				s.apiDeployRangesChanged()
+			}
 			return
 		}
 	}
@@ -530,16 +553,36 @@ func (s *Server) runTokenUnionRefresh(ctx context.Context) {
 	}
 }
 
+// activeTokenUnion is the token CIDR union of activeTokenUnions alone (nil on a store error).
 func (s *Server) activeTokenUnion(ctx context.Context) []netip.Prefix {
+	union, _ := s.activeTokenUnions(ctx)
+	return union
+}
+
+// activeTokenUnions is the union of every active API token's CIDR set and the API deploy ranges
+// (secState), from one read of the token table. On any store error both are nil: a read failure
+// never widens the IP gate or the edge, only narrows them (fail-closed).
+func (s *Server) activeTokenUnions(ctx context.Context) (union, deploy []netip.Prefix) {
 	if s.apiTokens == nil {
-		return nil
+		return nil, nil
 	}
-	union, err := s.apiTokens.ActiveCIDRUnion(ctx, time.Now())
+	union, deploy, err := s.tokenUnions(ctx)
 	if err != nil {
 		s.log.Warn("apitoken: CIDR-union recompute failed; admitting no token CIDRs (fail-closed)", "err", err)
-		return nil
+		return nil, nil
 	}
-	return union
+	return union, deploy
+}
+
+// tokenUnions reads the token table once and returns the union of the active tokens' CIDR sets
+// (apitoken.CIDRUnion) and the API deploy ranges (apitoken.DeployCIDRUnion).
+func (s *Server) tokenUnions(ctx context.Context) (union, deploy []netip.Prefix, err error) {
+	recs, err := s.apiTokens.List(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	now := time.Now().Unix()
+	return apitoken.CIDRUnion(recs, now), apitoken.DeployCIDRUnion(recs, now), nil
 }
 
 func buildSecState(cfg *config.Config) (*secState, error) {
@@ -600,12 +643,16 @@ func (s *Server) ReloadWith(ctx context.Context, cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
-	sec.tokenCIDRUnion = s.activeTokenUnion(ctx)
-	auditUserChanges(ctx, s.audit, s.security(), sec, "system")
+	sec.tokenCIDRUnion, sec.apiDeployRanges = s.activeTokenUnions(ctx)
+	prev := s.security()
+	auditUserChanges(ctx, s.audit, prev, sec, "system")
 	_ = s.setSetting(ctx, usersSnapshotKey, usersSnapshot(sec)) // so the next start doesn't report it again
 	s.sec.Store(sec)
-	// Revoke all sessions if the auth config (password / TOTP / username) changed, so a
-	// session minted under the OLD config can't bypass the new one — the "I enabled 2FA
+	if prev == nil || !slices.Equal(prev.apiDeployRanges, sec.apiDeployRanges) {
+		s.apiDeployRangesChanged()
+	}
+	// Revoke all sessions if the auth config (any user's name, password, TOTP or role, or the
+	// user list) changed, so a session minted under the OLD config can't bypass the new one — the "I enabled 2FA
 	// but I'm still in" trap. Same fingerprint mechanism as startup, so it holds via
 	// reload OR restart.
 	s.reconcileAuthEpoch(ctx)

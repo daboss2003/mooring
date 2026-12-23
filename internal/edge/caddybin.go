@@ -248,6 +248,10 @@ type InstallOptions struct {
 	// SkipIfSame, only when it is a recorded build. nil = no record is written: a BinPin on this data_dir
 	// then refuses the build unless the installation never had a record (BinPin.Init).
 	Pin *BinPin
+	// ExpectSHA256, when set (64 lower-case hex, config.yaml edge.caddy_sha256), must equal the
+	// download's SHA-256; otherwise the download is deleted before anything runs it and the install
+	// returns an error wrapping ErrDigestMismatch. "" = no pin.
+	ExpectSHA256 string
 
 	// fault simulates a crash in tests: when it returns true for a stage (the fault* constants) the
 	// install stops there with errInstallInterrupted and cleans nothing up. A test also uses the call
@@ -273,6 +277,10 @@ var ErrBuildUnchanged = errors.New("edge: the downloaded Caddy build is the same
 // ErrBuildCheckFailed: the download failed InstallOptions.Check; the current binary was kept.
 var ErrBuildCheckFailed = errors.New("edge: the downloaded Caddy build failed its check")
 
+// ErrDigestMismatch: the download's SHA-256 is not InstallOptions.ExpectSHA256 (config.yaml
+// edge.caddy_sha256). The download was deleted before anything ran it; the current binary was kept.
+var ErrDigestMismatch = errors.New("edge: the downloaded Caddy build's SHA-256 is not edge.caddy_sha256")
+
 // Owner is a file owner for InstallOptions.Owner.
 type Owner struct{ Uid, Gid int }
 
@@ -282,7 +290,8 @@ const staleDownloadAge = time.Hour
 
 // InstallPluginBuild downloads a Caddy with opt.Packages compiled in from the build server and makes
 // it the Mooring-owned binary. The swap is safe: the download goes to a uniquely named
-// bin/caddy.new.<random> (size-capped, https only, redirects included), is verified (its `version`
+// bin/caddy.new.<random> (size-capped, https only, redirects included), must have opt.ExpectSHA256 when
+// that is set (checked first: a mismatch deletes it unread), is verified (its `version`
 // runs and is >= MinCaddyVersion, and `list-modules` has every WantModule) and passes opt.Check when
 // set (each of those runs only after the file at that path hashed to the digest taken while
 // downloading, see downloadIntact), the current owned binary (if any) is kept as bin/caddy.bak, and
@@ -355,6 +364,14 @@ func InstallPluginBuild(ctx context.Context, opt InstallOptions) (string, error)
 		_ = root.Remove(tmp)
 		return "", derr
 	}
+	digest := hex.EncodeToString(sum.Sum(nil))
+	// The pin is checked on the digest taken while downloading, before anything below chowns, reads or runs
+	// the file. The comparison is exact: config validation takes lower-case hex only.
+	if opt.ExpectSHA256 != "" && digest != opt.ExpectSHA256 {
+		_ = root.Remove(tmp)
+		return "", fmt.Errorf("%w: the downloaded build's SHA-256 is %s, edge.caddy_sha256 is %s; keeping the current Caddy",
+			ErrDigestMismatch, digest, opt.ExpectSHA256)
+	}
 	// Hand it to the service user BEFORE checking it: a root caller runs the check unprivileged
 	// (runCaddy), so the account it drops to must be able to execute the 0700 file.
 	if opt.Owner != nil {
@@ -379,7 +396,6 @@ func InstallPluginBuild(ctx context.Context, opt InstallOptions) (string, error)
 	// when a comparison runs and is not the download is never run after it, and only the download's
 	// bytes are recorded and renamed to bin/caddy. Keeping other accounts out of bin/ is the job of
 	// the 0700 directory and data_dir.
-	digest := hex.EncodeToString(sum.Sum(nil))
 	intact := func() error {
 		if !downloadIntact(root, tmp, digest) {
 			_ = root.Remove(tmp)

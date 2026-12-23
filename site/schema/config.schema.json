@@ -206,6 +206,9 @@
         "l4_nginx_digest": {
           "type": ["string", "number", "boolean", "null"]
         },
+        "caddy_sha256": {
+          "type": ["string", "number", "boolean", "null"]
+        },
         "trusted_proxies": {
           "type": ["array", "null"],
           "items": {

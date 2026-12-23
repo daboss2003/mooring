@@ -124,7 +124,7 @@ Day-to-day work is in the dashboard. The commands, as `mooring help` lists them:
 |---|---|
 | `mooring serve` | Runs the dashboard and the edge. The systemd service runs this. |
 | `mooring doctor` | Checks the server and prints the fix for anything missing. `--l4` adds the L4 load balancer checks. |
-| `mooring setup` | Prints a plan to prepare the server; `--yes` applies it (root, `apt`). |
+| `mooring setup` | Prints a plan to prepare the server; `--yes` applies it (root; packages with `apt`). |
 | `mooring config init` | Writes a first `config.yaml` by asking a few questions. Refuses when the file exists. |
 | `mooring config check` | Checks `config.yaml` as the service does at start. Exit status `0` valid, `78` refused. |
 | `mooring config edit` | Opens `config.yaml` in your editor and installs it only when it is valid. |

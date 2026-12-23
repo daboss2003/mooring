@@ -407,8 +407,8 @@ func TestInitDefaultRun(t *testing.T) {
 		t.Errorf("the password hash does not verify the password (%v)", err)
 	}
 	p, _, _, err := crypto.ParseArgon2(cfg.Auth.PasswordHash)
-	if err != nil || p.Memory != crypto.DefaultArgon2Params.Memory || p.Time != crypto.DefaultArgon2Params.Time || p.Parallelism != crypto.DefaultArgon2Params.Parallelism {
-		t.Errorf("argon2 parameters = %+v (%v), want hash-password's defaults", p, err)
+	if err != nil || p.Memory != 19456 || p.Time != 2 || p.Parallelism != 1 {
+		t.Errorf("argon2 parameters = %+v (%v), want hash-password's defaults (m=19456,t=2,p=1)", p, err)
 	}
 	if !slices.Equal(cfg.IPAllowlist, []string{"127.0.0.1/32", "::1/128"}) || cfg.Admin.Hostname != "" || cfg.Edge.BaseDomain != "" {
 		t.Errorf("the default run is the SSH tunnel with no base domain; got allowlist %v hostname %q base %q", cfg.IPAllowlist, cfg.Admin.Hostname, cfg.Edge.BaseDomain)

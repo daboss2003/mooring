@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -11,6 +12,8 @@ import (
 	"github.com/daboss2003/mooring/internal/definition"
 	"github.com/daboss2003/mooring/internal/dockerexec"
 	"github.com/daboss2003/mooring/internal/monitor"
+	"github.com/daboss2003/mooring/internal/provision"
+	"github.com/daboss2003/mooring/internal/provstore"
 	"github.com/daboss2003/mooring/internal/scale"
 )
 
@@ -186,13 +189,27 @@ func (s *Server) handleScalingSave(w http.ResponseWriter, r *http.Request) {
 	// Write-back: a dashboard edit updates the CANONICAL mooring.yaml (the source of
 	// truth) and reconciles the scale store FROM it — so editing here is the same as
 	// editing the file. If the app has no canonical yet (never deployed under the
-	// canonical store), fall back to writing the projection directly.
+	// canonical store), fall back to writing the projection directly, after the same
+	// copies check (noDefinitionScalingCheck).
+	var readErr error
 	if s.defStore != nil {
-		if def, derr := s.defStore.Current(project); derr == nil && def != nil {
+		def, derr := s.defStore.Current(project)
+		if derr != nil {
+			readErr = derr
+			s.log.Warn("scaling save: can't read the app's stored definition", "project", project, "err", derr)
+		}
+		if derr == nil && def != nil {
 			// Preserve custom metrics (source: edge / source: ops): they're deploy-time config authored
 			// in mooring.yaml, NOT editable in this CPU/mem panel, and must survive a dashboard tune.
 			entry := preserveMetrics(def.Spec.Scaling, scalingFromForm(service, enabled, r))
 			def.Spec.Scaling = upsertScaling(def.Spec.Scaling, entry)
+			// More than one copy of a service the copies can't share is refused like `replicas` in
+			// mooring.yaml. Intentional: only this check, not the whole ValidateForSubmit: a rule for new
+			// input that the stored definition predates would block every scaling edit of the app.
+			if err := definition.CheckScalingCopies(&def.Spec, entry); err != nil {
+				http.Error(w, "scaling policy rejected: "+err.Error(), http.StatusUnprocessableEntity)
+				return
+			}
 			if err := s.applyDefinition(r.Context(), project, def, "dashboard: scaling "+service, ""); err != nil {
 				http.Error(w, "scaling policy rejected: "+err.Error(), http.StatusUnprocessableEntity)
 				return
@@ -203,13 +220,73 @@ func (s *Server) handleScalingSave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	pr := scalingPolicyRow(scalingFromForm(service, enabled, r))
+	entry := scalingFromForm(service, enabled, r)
+	if err := s.noDefinitionScalingCheck(project, entry, readErr); err != nil {
+		http.Error(w, "scaling policy rejected: "+err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	pr := scalingPolicyRow(entry)
 	if err := s.scaling.SavePolicy(r.Context(), scale.Key{App: project, Service: service}, pr); err != nil {
 		http.Error(w, "scaling policy rejected: "+err.Error(), http.StatusUnprocessableEntity)
 		return
 	}
 	_ = s.audit.Log(r.Context(), audit.Event{Actor: sessionUser(r), IP: ClientIP(r.Context()).String(), Action: "scaling_policy_save", Target: project + "/" + service, Outcome: audit.OK, Level: audit.Security})
 	http.Redirect(w, r, "/apps/"+project+"/services/"+url.PathEscape(service), http.StatusSeeOther)
+}
+
+// noDefinitionScalingCheck is definition.CheckScalingCopies for a scaling save of an app with no stored
+// definition to read the service from (readErr: there is one, but it can't be read). A legacy provisioned
+// app is checked against the service in its stored spec; any other app is refused.
+func (s *Server) noDefinitionScalingCheck(project string, entry definition.Scaling, readErr error) error {
+	// Intentional: an entry that can't run more than one copy (disabled, or max(min, max) <= 1) is saved
+	// unchecked, as CheckScalingCopies passes it without reading the service: it adds no copy, and turning
+	// autoscaling off must not need a readable definition.
+	if !entry.Enabled || max(entry.Min, entry.Max) <= 1 {
+		return nil
+	}
+	if readErr != nil {
+		return fmt.Errorf("app %q's stored mooring.yaml can't be read — deploy it again, then set scaling", project)
+	}
+	if s.provStore != nil {
+		app, ok, err := s.provStore.Get(project)
+		if err != nil {
+			s.log.Warn("scaling save: can't read the app's provisioned spec", "project", project, "err", err)
+			return fmt.Errorf("app %q's stored spec can't be read", project)
+		}
+		if ok {
+			spec, err := provisionedScalingSpec(app, entry.Service)
+			if err != nil {
+				return err
+			}
+			return definition.CheckScalingCopies(spec, entry)
+		}
+	}
+	return fmt.Errorf("app %q has no stored mooring.yaml yet — deploy it once, then set scaling", project)
+}
+
+// provisionedScalingSpec is a definition spec holding what CheckScalingCopies reads (image, volumes,
+// ports) of the service named service in a legacy provisioned app's stored spec.
+func provisionedScalingSpec(app provstore.App, service string) (*definition.Spec, error) {
+	var ps provision.Spec
+	if err := json.Unmarshal([]byte(app.SpecJSON), &ps); err != nil || ps.Slug != app.Slug {
+		return nil, fmt.Errorf("app %q's stored spec can't be read", app.Slug)
+	}
+	for _, svc := range ps.Services {
+		if svc.Name != service {
+			continue
+		}
+		d := definition.Service{Image: svc.Image}
+		for _, v := range svc.Volumes {
+			d.Volumes = append(d.Volumes, definition.Volume{Name: v.Name, Source: v.Source, Target: v.Target, ReadOnly: v.ReadOnly})
+		}
+		for _, p := range svc.Ports {
+			d.Ports = append(d.Ports, definition.Port{Internal: p.Internal, Publish: p.Publish, Public: p.Public, Protocol: p.Protocol, Published: p.Published})
+		}
+		spec := &definition.Spec{}
+		spec.Compose.Services = map[string]definition.Service{service: d}
+		return spec, nil
+	}
+	return nil, fmt.Errorf("service %q is not in app %q's stored spec", service, app.Slug)
 }
 
 // scalingFromForm builds a definition scaling entry from the dashboard form.

@@ -306,10 +306,14 @@ Behavior:
   with a [cert binding](./edge-certificates.md#certificates-for-app-containers).
 - A service cannot publish a host port that an L4 route of the same app listens on.
 - A deploy fails before anything starts when a `listen` port and protocol is taken by another app's
-  L4 route (`l4 route 53/udp is already in use by app "…"`) or by a port another app's service
-  publishes. An app whose stored definition fails its integrity check is left out of the second
+  L4 route (`l4 route 53/udp is already in use by app "…" — pick a different listen port`) or by a
+  port another app's service publishes. An app whose stored definition fails its integrity check is left out of the second
   check; the log has `l4 route check: an app's stored definition can't be read; its published ports are not checked`
   with the app's name.
+- A dashboard save that stores the app's definition (the **Auto-scaling** panel, **Managed config
+  files**) checks the app's L4 routes against other apps' L4 routes. When another app's L4 route
+  took the port since the last deploy, the save is refused with
+  `l4 route 53/udp is already in use by app "…" — pick a different listen port` and stores nothing.
 - With the L4 load balancer off, L4 routes are not served and the deploy log has
   `warning: edge.l4_routes are not served on this server: the L4 load balancer is off (it needs edge.mode: managed, edge.l4_enabled: true and nginx with the stream module)`.
 - Mooring tests each config change with `nginx -t`. A config nginx refuses is not applied and the

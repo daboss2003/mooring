@@ -51,6 +51,9 @@ type rolloutStep struct {
 type rolloutProblem struct {
 	Service string
 	Reason  string // e.g. "start failed: …", "still starting after 3m30s", "unhealthy", "exited (code 1)"
+	// Refused: the start guard refused the step's docker call (a *StartRefusal) before docker ran it, so the
+	// step created and started nothing.
+	Refused bool `json:"-"`
 }
 
 // rolloutOpts configures a rollout.
@@ -219,6 +222,11 @@ func (r *rolloutRun) run(ctx context.Context, u rolloutUnit) (bool, error) {
 	}
 	if callErr != nil {
 		r.problem(u, "start failed: "+callErr.Error())
+		if refusal := (*StartRefusal)(nil); errors.As(callErr, &refusal) {
+			// The start guard refused the call before docker ran it (runUpWithConflictReap passes on no refusal
+			// of a retry that follows an up which ran).
+			r.problems[len(r.problems)-1].Refused = true
+		}
 		return false, nil
 	}
 	return true, r.settle(ctx, u, start, end)

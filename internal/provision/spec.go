@@ -90,6 +90,8 @@ type Service struct {
 	Replicas int    `json:"replicas,omitempty"`
 	CPUs     string `json:"cpus,omitempty"`
 	ShmSize  string `json:"shm_size,omitempty"` // compose byte-size string; validated in the definition layer
+	// NetRaw keeps Docker's NET_RAW capability; false (the default) generates cap_drop: [NET_RAW].
+	NetRaw bool `json:"net_raw,omitempty"`
 	// Scheduled marks a SCHEDULED-ONLY service (referenced by a scheduled_task): the generator
 	// gives it a compose profile so `up` never starts it; Mooring runs it on its interval via
 	// `compose run --rm`. Not a security-relevant field (no compose privilege), just placement.

@@ -48,8 +48,9 @@ type Manager struct {
 	idle     atomic.Int64 // the idle timeout (a time.Duration); SetIdleTimeout changes it while requests run
 	idleMu   sync.Mutex   // one SetIdleTimeout at a time
 	absolute time.Duration
-	bootWall time.Time     // wall clock at process start
-	bootMono time.Duration // monotonic reading at process start
+	bootWall time.Time                    // wall clock at process start
+	bootMono time.Duration                // monotonic reading at process start
+	cut      atomic.Pointer[revokeCutoff] // nil until RevokeAll; see revokeCutoff
 
 	hwMu        sync.Mutex
 	hw          int64 // greatest wall-second ever observed (in-memory, authoritative)
@@ -100,23 +101,32 @@ func (m *Manager) SetIdleTimeout(ctx context.Context, d time.Duration) error {
 // IdleTimeout returns the idle timeout in force.
 func (m *Manager) IdleTimeout() time.Duration { return time.Duration(m.idle.Load()) }
 
+func hashKey(raw string) [32]byte { return sha256.Sum256([]byte(raw)) }
+
 func hashID(raw string) []byte {
-	h := sha256.Sum256([]byte(raw))
+	h := hashKey(raw)
 	return h[:]
 }
 
 // Create mints a new session for username, returns the raw id for the cookie.
 func (m *Manager) Create(ctx context.Context, username, peerIP, userAgent string) (rawID string, err error) {
 	rawID = crypto.RandomToken(idBytes)
+	// Read before the row is written: a RevokeAll that starts in between makes a new cutoff this
+	// session is not recorded in, so it is refused (the login is asked for again), never kept.
+	cut := m.cut.Load()
 	now := m.effectiveNow()
+	exp := now.Add(m.absolute).Unix()
 	_, err = m.db.ExecContext(ctx,
 		`INSERT INTO sessions(id_hash, username, created_at, last_seen_at, absolute_exp, created_mono, peer_ip, user_agent)
 		 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
 		hashID(rawID), username, now.Unix(), now.Unix(),
-		now.Add(m.absolute).Unix(), int64(monoNow()), peerIP, userAgent,
+		exp, int64(monoNow()), peerIP, userAgent,
 	)
 	if err != nil {
 		return "", err
+	}
+	if cut != nil {
+		cut.add(hashKey(rawID), exp, now.Unix())
 	}
 	return rawID, nil
 }
@@ -144,6 +154,9 @@ func (m *Manager) lookup(ctx context.Context, rawID string, refresh bool) (*Sess
 	// Read before the row: a SetIdleTimeout raise deletes the idled-out rows before it stores the new
 	// timeout, so a row read after that delete never meets the timeout from before it.
 	idle := m.IdleTimeout()
+	// Likewise read before the row: RevokeAll starts its cutoff before its delete, so a row that the
+	// delete could not remove is never accepted after it.
+	cut := m.cut.Load()
 	var (
 		username            string
 		createdAt, lastSeen int64
@@ -158,6 +171,10 @@ func (m *Manager) lookup(ctx context.Context, rawID string, refresh bool) (*Sess
 	}
 	if err != nil {
 		return nil, err
+	}
+	if cut != nil && !cut.has(hashKey(rawID)) {
+		_ = m.deleteByHash(ctx, hashID(rawID)) // best effort: refused whether or not it goes
+		return nil, ErrNotFound
 	}
 
 	now := m.effectiveNow()
@@ -203,22 +220,30 @@ func (m *Manager) DeleteAllForUser(ctx context.Context, username string) (int64,
 }
 
 // ActivePeers returns the address each still-valid session signed in from, each once (the edge
-// block list never blocks these). A stored value that isn't an address is skipped.
+// block list never blocks these). A stored value that isn't an address is skipped, and so is a
+// session RevokeAll revoked.
 func (m *Manager) ActivePeers(ctx context.Context) ([]netip.Addr, error) {
+	cut := m.cut.Load()
 	now := m.effectiveNow()
 	// The same expiry as lookup: valid while now < absolute_exp and now - last_seen < idle.
 	rows, err := m.db.QueryContext(ctx,
-		`SELECT DISTINCT peer_ip FROM sessions WHERE absolute_exp > ? AND last_seen_at > ?`,
+		`SELECT id_hash, peer_ip FROM sessions WHERE absolute_exp > ? AND last_seen_at > ?`,
 		now.Unix(), now.Add(-m.IdleTimeout()).Unix())
 	if err != nil {
 		return nil, err
 	}
 	var raw []string
 	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
+		var (
+			h []byte
+			s string
+		)
+		if err := rows.Scan(&h, &s); err != nil {
 			_ = rows.Close() // best effort: the Scan error is the one returned
 			return nil, err
+		}
+		if cut != nil && (len(h) != sha256.Size || !cut.has([sha256.Size]byte(h))) {
+			continue
 		}
 		raw = append(raw, s)
 	}
@@ -251,6 +276,50 @@ func (m *Manager) DeleteAll(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// RevokeAll revokes every session that exists now, in this process even when the database can't
+// delete them: it first starts a cutoff (from then on lookup and ActivePeers accept only the
+// sessions Create makes after it), then deletes every row. Returns rows deleted; on a delete error
+// the cutoff stays in force and the caller should retry the delete later (a new process has no
+// cutoff). Sessions created after the call are not affected.
+func (m *Manager) RevokeAll(ctx context.Context) (int64, error) {
+	m.cut.Store(newRevokeCutoff())
+	return m.DeleteAll(ctx)
+}
+
+// revokeCutoff is the state RevokeAll leaves: the sessions Create made after it, the only ones
+// lookup and ActivePeers accept while it is in force.
+// Intentional: a set of the sessions made after the cutoff, not a time. created_at has second
+// resolution (a session made in the cutoff's second could be on either side of it) and created_mono
+// is per process, so no stored time orders a session of an earlier process (or one stamped ahead
+// after a backward clock step) against the cutoff. The set holds only sessions still within their
+// absolute expiry, a handful of logins.
+type revokeCutoff struct {
+	mu     sync.Mutex
+	minted map[[32]byte]int64 // id hash → absolute expiry (unix seconds)
+}
+
+func newRevokeCutoff() *revokeCutoff { return &revokeCutoff{minted: map[[32]byte]int64{}} }
+
+// add records a session made after the cutoff, expiring at exp, and forgets those expired at now.
+func (c *revokeCutoff) add(h [32]byte, exp, now int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, e := range c.minted {
+		if e <= now {
+			delete(c.minted, k)
+		}
+	}
+	c.minted[h] = exp
+}
+
+// has reports whether the session was made after the cutoff.
+func (c *revokeCutoff) has(h [32]byte) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.minted[h]
+	return ok
 }
 
 // GC removes expired sessions; called opportunistically. Uses the same effective

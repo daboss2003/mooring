@@ -2,5 +2,9 @@ name: shop
 services:
     api:
         image: ghcr.io/example/shop-api:1.4.0
+        cap_drop:
+            - NET_RAW
     web:
         image: ghcr.io/example/shop-web:1.4.0
+        cap_drop:
+            - NET_RAW

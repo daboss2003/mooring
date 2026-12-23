@@ -5,9 +5,11 @@ import (
 	"errors"
 	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/daboss2003/mooring/internal/alert"
 	"github.com/daboss2003/mooring/internal/audit"
 	"github.com/daboss2003/mooring/internal/compose"
 	"github.com/daboss2003/mooring/internal/definition"
@@ -29,10 +31,16 @@ import (
 //   - acts ONLY when the synced leaf digest changed (changedServices); an unchanged
 //     leaf is a no-op (re-sync writes identical bytes → same digest → nothing recreated)
 //   - takes the single-flight deploy lock (gitDeploy) so it never races a deploy — with paced
-//     starts only around each service's docker call, stopping when a git operation holds it
+//     starts only around each service's docker call, stopping when a git operation holds it; the
+//     copies are made under it too, and a tick that finds it held copies nothing more
 //   - holds an expected-down lease per app so self-heal ignores the brief recreate
-//   - reuses syncCertBindings + managedDigests/changedServices + renderEnvFile + the
-//     deploy's `up --force-recreate` job, so a renewal recreate == a deploy recreate
+//   - reuses the deploy's checks and copy (renewCertBindings, one binding at a time) +
+//     managedDigests/changedServices + renderEnvFile + the deploy's `up --force-recreate`
+//     job, so a renewal recreate == a deploy recreate
+//   - a binding it can't copy is logged at warning level and alerted (cert_binding_not_copied),
+//     and its service is not recreated; the app's other bindings are still renewed
+//   - a binding the service's compose file doesn't mount yet (added on the dashboard) is copied but
+//     recreates nothing (renewalDigests)
 //
 // Gated by the caller to the write plane + managed edge. Linux/runtime path — not
 // exercised off-Linux.
@@ -52,11 +60,19 @@ func (s *Server) RunCertRenewWatcher(ctx context.Context, interval time.Duration
 	}
 }
 
+// certRenewBusyLog is the log line of a renewal tick that found a git operation running.
+const certRenewBusyLog = "cert-renew: a git operation is running; this tick copies nothing (the next tick retries)"
+
+// errCertRenewBusy is refreshCertsForApp's answer when a git operation holds the git-deploy gate.
+var errCertRenewBusy = errors.New("a git operation is running")
+
 func (s *Server) certRenewTick(ctx context.Context) {
 	apps, err := s.gitStore.List()
 	if err != nil {
 		return
 	}
+	tick := newCertCopyTick()
+	busy := false
 	for _, cfg := range apps {
 		if ctx.Err() != nil {
 			return
@@ -64,28 +80,91 @@ func (s *Server) certRenewTick(ctx context.Context) {
 		if cfg.DeployedCommit == "" { // never deployed → nothing is mounted to refresh
 			continue
 		}
-		def, derr := s.defStore.Current(cfg.Project)
-		if derr != nil || def == nil || !defHasCertBindings(def) {
+		if busy {
+			// Intentional: once a git operation is found running, the rest of the tick copies nothing, even
+			// if it ends meanwhile; every app left counts as unsure (its alerts stay as they are).
+			tick.unsure[cfg.Project] = true
 			continue
 		}
-		s.refreshCertsForApp(ctx, cfg, def)
+		def, derr := s.defStore.Current(cfg.Project)
+		if derr != nil {
+			tick.unsure[cfg.Project] = true // its alerts stay as they are
+			continue
+		}
+		if def == nil || !defHasCertBindings(def) {
+			continue
+		}
+		def, problems, rerr := s.refreshCertsForApp(ctx, cfg)
+		switch {
+		case errors.Is(rerr, errCertRenewBusy):
+			busy = true
+			tick.unsure[cfg.Project] = true
+			s.log.Info(certRenewBusyLog, "app", cfg.Project)
+		case rerr != nil:
+			tick.unsure[cfg.Project] = true // the definition could not be read again; its alerts stay as they are
+		case def != nil:
+			tick.add(cfg.Project, def, problems)
+		}
 	}
+	s.alertCertCopies(ctx, tick)
 }
 
-// refreshCertsForApp re-syncs one app's issued leaves and recreates the services whose
-// leaf changed. A leaf that hasn't renewed is a no-op.
-func (s *Server) refreshCertsForApp(ctx context.Context, cfg gitstore.Config, def *definition.Definition) {
+// refreshCertsForApp re-syncs one app's issued leaves and recreates the services whose leaf changed. A leaf
+// that hasn't renewed is a no-op. It returns the app's definition the copies followed (nil when it no longer
+// has a cert binding) and the bindings it did not copy; errCertRenewBusy when a git operation holds the
+// git-deploy gate (nothing copied).
+//
+// The copies are made under the gate, on the definition and rows read under it (renewCertBindings): a
+// deploy removes a dropped binding's row and copy before it builds and stores its mooring.yaml only after
+// the rollout, and a dashboard delete removes them too; copying in between from a definition read before
+// would put the key back. The gate is released before any docker work (the recreate takes it again around
+// its own calls).
+func (s *Server) refreshCertsForApp(ctx context.Context, cfg gitstore.Config) (*definition.Definition, []certCopyProblem, error) {
 	slug := cfg.Project
 	rd := filepath.Clean(s.appRunDir(slug))
 
 	// Re-copy each issued leaf into the run dir. Idempotent: identical bytes when not
-	// renewed. Best-effort — a not-yet-issued cert / edge hiccup just skips this tick.
-	if err := s.syncCertBindings(rd, def); err != nil {
-		s.log.Debug("cert-renew: sync skipped", "app", slug, "err", err)
-		return
+	// renewed. A binding that can't be copied (refused, or its leaf not there) is logged and
+	// alerted (certRenewTick); the app's other bindings are still copied.
+	def, problems, err := s.renewCopiesGated(ctx, slug, rd)
+	if err != nil || def == nil {
+		return nil, nil, err
 	}
+	for _, p := range problems {
+		s.log.Warn("cert-renew: a cert binding was not copied", "app", slug, "service", p.Service, "hostname", p.Host, "err", p.Err)
+	}
+	s.recreateRenewedServices(ctx, cfg, def, rd, problems)
+	return def, problems, nil
+}
+
+// renewCopiesGated is refreshCertsForApp's copy: under the git-deploy gate, taken without waiting, it reads
+// the app's stored definition and copies its cert bindings (renewCertBindings). def is nil when it has none.
+func (s *Server) renewCopiesGated(ctx context.Context, slug, rd string) (def *definition.Definition, problems []certCopyProblem, err error) {
+	if !s.gitDeploy.TryAcquire() {
+		return nil, nil, errCertRenewBusy
+	}
+	defer s.gitDeploy.Release()
+	if def, err = s.defStore.Current(slug); err != nil || def == nil || !defHasCertBindings(def) {
+		return nil, nil, err
+	}
+	return def, s.renewCertBindings(ctx, slug, rd, def), nil
+}
+
+// recreateRenewedServices recreates the services whose managed files changed since the digests were last
+// recorded. A service with a binding that was not copied is left as it is: its files may be half
+// copied, or removed (a refused binding), and recreating it would start it on them. It keeps its
+// recorded digest, so a later tick compares it again.
+func (s *Server) recreateRenewedServices(ctx context.Context, cfg gitstore.Config, def *definition.Definition, rd string, problems []certCopyProblem) {
+	slug := cfg.Project
 	oldDigests := readDigestState(rd)
-	newDigests := s.managedDigests(rd, def)
+	newDigests := s.renewalDigests(slug, rd, def)
+	for _, p := range problems {
+		if d, ok := oldDigests[p.Service]; ok {
+			newDigests[p.Service] = d
+		} else {
+			delete(newDigests, p.Service)
+		}
+	}
 	allChanged := changedServices(oldDigests, newDigests)
 	if len(allChanged) == 0 {
 		return // no leaf changed
@@ -166,6 +245,39 @@ func (s *Server) refreshCertsForApp(ctx context.Context, cfg gitstore.Config, de
 	_ = s.audit.Log(ctx, audit.Event{
 		Actor: "system", Action: "cert_renew", Target: slug, Outcome: audit.OK,
 		Level: audit.Security, Detail: "recreated: " + strings.Join(changed, ","),
+	})
+}
+
+// renewalDigests is managedDigests for a renewal: a cert binding the app's compose file shows its service
+// without (one added on the dashboard since the last deploy, which the next deploy's compose mounts) is left
+// out, so copying its certificate recreates nothing: the service can't see the copy until then.
+//
+// Intentional: only a binding the compose file positively shows its service without is left out. When the
+// file can't be read or its mounts can't be judged, or it doesn't define the service, every binding counts
+// and the renewal recreates as before: leaving out one that is mounted would keep the service on its old
+// certificate.
+func (s *Server) renewalDigests(slug, rd string, def *definition.Definition) map[string]string {
+	data, err := s.readOwnComposeFile(slug)
+	if err != nil {
+		return s.managedDigests(rd, def)
+	}
+	deps, err := compose.DependsOn(data)
+	if err != nil {
+		return s.managedDigests(rd, def)
+	}
+	binds, err := compose.BindMounts(data, rd)
+	if err != nil {
+		return s.managedDigests(rd, def)
+	}
+	mounted := map[string]bool{} // service + "\x00" + host source
+	for _, b := range binds {
+		mounted[b.Service+"\x00"+b.Source] = true
+	}
+	return s.managedDigestsOf(rd, def, func(service, host string) bool {
+		if _, defined := deps.On[service]; !defined {
+			return true
+		}
+		return mounted[service+"\x00"+filepath.Join(rd, filepath.FromSlash(definition.ManagedCertDir(service, host)))]
 	})
 }
 
@@ -305,6 +417,108 @@ func (s *Server) recreateRenewed(ctx context.Context, slug, rd string, def *defi
 		Actor: "system", Action: "cert_renew", Target: slug, Outcome: audit.OK,
 		Level: audit.Security, Detail: detail,
 	})
+}
+
+// certNotCopiedKind is the alert for a cert binding a renewal could not copy into its app.
+const certNotCopiedKind = "cert_binding_not_copied"
+
+// certCopyKeyPrefix starts the certNotCopiedKind dedupe key: cert-copy:<app>/<service>/<hostname>.
+const certCopyKeyPrefix = "cert-copy:"
+
+func certCopyKey(app, service, host string) string {
+	return certCopyKeyPrefix + app + "/" + service + "/" + host
+}
+
+// certCopyFailure is a certCopyProblem of an app.
+type certCopyFailure struct {
+	App string
+	certCopyProblem
+}
+
+// certCopyTick is what one renewal tick found, by certCopyKey: the bindings it did not copy, every
+// binding of the apps it renewed (copied unless failing), and the apps whose definition could not be
+// read.
+type certCopyTick struct {
+	failing map[string]certCopyFailure
+	bound   map[string]bool
+	unsure  map[string]bool
+}
+
+func newCertCopyTick() certCopyTick {
+	return certCopyTick{failing: map[string]certCopyFailure{}, bound: map[string]bool{}, unsure: map[string]bool{}}
+}
+
+// add records the renewal of app: the bindings of def, of which those in problems were not copied.
+func (t certCopyTick) add(app string, def *definition.Definition, problems []certCopyProblem) {
+	for _, p := range problems {
+		t.failing[certCopyKey(app, p.Service, p.Host)] = certCopyFailure{App: app, certCopyProblem: p}
+	}
+	for _, name := range sortedServiceNames(def) {
+		for _, cb := range def.Spec.Compose.Services[name].CertBindings {
+			t.bound[certCopyKey(app, name, cb.Hostname)] = true
+		}
+	}
+}
+
+// alertCertCopies raises a certNotCopiedKind alert for each binding the tick did not copy, once while it
+// lasts (critical when it was refused and its copy removed, else warning), and resolves each open one
+// whose binding was copied or is no longer a cert binding of a deployed app. The open alerts are read
+// back from the outbox on every tick, so a restart neither raises them again nor forgets them.
+func (s *Server) alertCertCopies(ctx context.Context, tick certCopyTick) {
+	if s.alertStore == nil {
+		return
+	}
+	open, err := s.alertStore.OpenInfraAlerts(ctx, certNotCopiedKind)
+	if err != nil {
+		s.log.Warn("cert-renew: could not read the open alerts", "err", err)
+		return
+	}
+	for _, key := range slices.Sorted(maps.Keys(tick.failing)) {
+		if _, raised := open[key]; raised {
+			continue
+		}
+		f := tick.failing[key]
+		where := "app " + f.App + ", service " + f.Service + ": "
+		level, summary := alert.LevelWarning, where+"the certificate for "+f.Host+" could not be copied into the app: "+f.Err.Error()+
+			". The service keeps the copy it has; Mooring tries again every hour."
+		if f.Refused {
+			fix := ". Mooring removed the certificate and key it had copied into the app; fix the cert binding in mooring.yaml and deploy."
+			if !f.Removed { // the error says what could not be removed
+				fix = ". Fix the cert binding in mooring.yaml and deploy."
+			}
+			level, summary = alert.LevelCritical, where+f.Err.Error()+fix
+		}
+		if err := s.alertStore.EnqueueInfra(ctx, alert.Outbox{
+			Target: f.App, Kind: certNotCopiedKind, Level: level, Transition: "firing",
+			Summary: deployText(summary, 1000), DedupeKey: key,
+		}); err != nil {
+			s.log.Warn("cert-renew: could not raise the alert", "app", f.App, "hostname", f.Host, "err", err)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(open)) {
+		if _, still := tick.failing[key]; still {
+			continue
+		}
+		app, rest, ok1 := strings.Cut(strings.TrimPrefix(key, certCopyKeyPrefix), "/")
+		service, host, ok2 := strings.Cut(rest, "/")
+		if !ok1 || !ok2 || tick.unsure[app] {
+			continue
+		}
+		summary := host + " is no longer a cert binding of app " + app + " (service " + service + ")"
+		if tick.bound[key] { // and not failing: copied
+			summary = "the certificate for " + host + " is copied into app " + app + " (service " + service + ") again"
+		}
+		level, ok := s.alertStore.InfraResolveLevel(ctx, key)
+		if !ok {
+			level = alert.LevelWarning
+		}
+		if err := s.alertStore.EnqueueInfra(ctx, alert.Outbox{
+			Target: open[key], Kind: certNotCopiedKind, Level: level, Transition: "resolved",
+			Summary: summary, DedupeKey: key,
+		}); err != nil {
+			s.log.Warn("cert-renew: could not resolve the alert", "app", app, "hostname", host, "err", err)
+		}
+	}
 }
 
 // defHasCertBindings reports whether any service binds a managed cert.

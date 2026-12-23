@@ -963,6 +963,11 @@ func (s *Server) refreshBuildIgnores(ctx context.Context, slug, sha string) erro
 // (compose only diffs a service's config, not its bind-mounted file CONTENT). A
 // service with no managed files has no entry.
 func (s *Server) managedDigests(rd string, def *definition.Definition) map[string]string {
+	return s.managedDigestsOf(rd, def, nil)
+}
+
+// managedDigestsOf is managedDigests counting only the cert bindings certCounts keeps (all when nil).
+func (s *Server) managedDigestsOf(rd string, def *definition.Definition, certCounts func(service, host string) bool) map[string]string {
 	out := map[string]string{}
 	for _, name := range sortedServiceNames(def) {
 		svc := def.Spec.Compose.Services[name]
@@ -984,6 +989,9 @@ func (s *Server) managedDigests(rd string, def *definition.Definition) map[strin
 			add(definition.ManagedSecretPath(name, sec))
 		}
 		for _, cb := range svc.CertBindings {
+			if certCounts != nil && !certCounts(name, cb.Hostname) {
+				continue
+			}
 			add(definition.ManagedCertDir(name, cb.Hostname) + "/tls.crt")
 			add(definition.ManagedCertDir(name, cb.Hostname) + "/tls.key")
 		}
@@ -1041,10 +1049,121 @@ func changedServices(old, current map[string]string) []string {
 // stores its issued certs: <root>/<issuer-dir>/<hostname>/<hostname>.{crt,key}.
 const defaultCaddyCertRoot = "/var/lib/caddy/caddy/certificates"
 
+// certBindingRefusal is certBindingConflict's refusal, told apart from a check that could not be made.
+type certBindingRefusal struct{ msg string }
+
+func (e *certBindingRefusal) Error() string { return e.msg }
+
+func isCertBindingRefusal(err error) bool {
+	var r *certBindingRefusal
+	return errors.As(err, &r)
+}
+
+// certBindingConflict refuses a cert binding of project on hostname: the dashboard hostname (as
+// dashboardHostnameConflict decides), a hostname another app routes (on any path) or binds, or one
+// another app's catch-all route serves (one label below its apex) and this app doesn't route itself. The
+// copied key would let that app serve, or read the traffic of, a name it doesn't own. Hostnames are
+// compared as cfgstore.NormalHostname (any case, one trailing dot ignored). A refusal is a
+// *certBindingRefusal; a lookup that failed is a plain error (the caller fails closed either way).
+// Whether this app routes the hostname itself is judged on its stored routes (the dashboard form,
+// renewal); a deploy judges it on the routes it deploys (certBindingConflictOwn).
+func (s *Server) certBindingConflict(ctx context.Context, project, hostname string) error {
+	return s.certBindingConflictOwn(ctx, project, hostname, nil)
+}
+
+// certBindingConflictOwn is certBindingConflict with own, when not nil, as the hostnames this app routes
+// itself (cfgstore.NormalHostname, defRouteHosts) in place of its stored routes: a deploy stores its routes
+// only after the rollout, but checks, registers and copies its cert bindings before.
+func (s *Server) certBindingConflictOwn(ctx context.Context, project, hostname string, own map[string]bool) error {
+	if s.dashboardHostnameConflict(hostname) != nil {
+		return &certBindingRefusal{fmt.Sprintf("cert_binding %q is the dashboard hostname — pick a different one", hostname)}
+	}
+	usedBy := func(other string) error {
+		return &certBindingRefusal{fmt.Sprintf("cert_binding %q is used by app %q — a cert binding can only name this app's own hostnames or one no other app uses", hostname, other)}
+	}
+	host := cfgstore.NormalHostname(hostname)
+	// A catch-all route *.<apex> serves every name exactly one label below its apex.
+	catchAll := ""
+	if label, apex, ok := strings.Cut(host, "."); ok && label != "" && apex != "" {
+		catchAll = "*." + apex
+	}
+	if s.edgeRoutes != nil {
+		routes, err := s.edgeRoutes.List()
+		if err != nil {
+			return fmt.Errorf("cert_binding %q: could not check the edge routes: %w", hostname, err)
+		}
+		owner, catchAllOwner, routesIt := "", "", false
+		for _, rt := range routes {
+			rh := cfgstore.NormalHostname(rt.Hostname)
+			if rt.AppID == project {
+				routesIt = routesIt || rh == host
+				continue
+			}
+			switch {
+			case rh == host && (owner == "" || rt.AppID < owner):
+				owner = rt.AppID
+			case catchAll != "" && rh == catchAll && (catchAllOwner == "" || rt.AppID < catchAllOwner):
+				catchAllOwner = rt.AppID
+			}
+		}
+		if owner != "" {
+			return usedBy(owner)
+		}
+		if own != nil {
+			routesIt = own[host]
+		}
+		// A hostname this app routes itself (on any path) is its own, also under another app's catch-all.
+		if catchAllOwner != "" && !routesIt {
+			return &certBindingRefusal{fmt.Sprintf("cert_binding %q is served by app %q's catch-all route %q — a cert binding can only name this app's own hostnames or one no other app uses", hostname, catchAllOwner, catchAll)}
+		}
+	}
+	if s.cfgStore != nil {
+		owner, taken, err := s.cfgStore.CertBindingOwner(ctx, host, project)
+		if err != nil {
+			return fmt.Errorf("cert_binding %q: could not check the other apps' cert bindings: %w", hostname, err)
+		}
+		if taken {
+			return usedBy(owner)
+		}
+	}
+	return nil
+}
+
+// defCertBindingConflict is a deploy's certBindingConflict for each of def's cert bindings, which carry full
+// hostnames once expandSubdomains has run: the app's own routes are def's (certBindingConflictOwn).
+func (s *Server) defCertBindingConflict(ctx context.Context, project string, def *definition.Definition) error {
+	own := defRouteHosts(def)
+	for _, name := range sortedServiceNames(def) {
+		for _, cb := range def.Spec.Compose.Services[name].CertBindings {
+			if err := s.certBindingConflictOwn(ctx, project, cb.Hostname, own); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// defRouteHosts is the set of def's edge-route hostnames (cfgstore.NormalHostname, any path), never nil:
+// the routes its deploy stores (applyRoutes).
+func defRouteHosts(def *definition.Definition) map[string]bool {
+	out := map[string]bool{}
+	for _, r := range def.Spec.Edge.Routes {
+		out[cfgstore.NormalHostname(r.Hostname)] = true
+	}
+	return out
+}
+
 // registerCertBindings persists this app's cert_bindings into the cert store so the
-// managed edge issues a cert for each hostname (a cert-only ACME subject), then
-// reconciles the edge. Best-effort: a reconcile failure (edge not owned / Caddy down)
-// is logged, not fatal — issuance applies when the edge is up.
+// managed edge issues a cert for each hostname (a cert-only ACME subject), removes the
+// ones mooring.yaml no longer names, with the certificate and key copied for them, then
+// reconciles the edge. Best-effort: a reconcile failure (edge not owned / Caddy down) is
+// logged, not fatal — issuance applies when the edge is up.
+//
+// A binding's record that can't be written fails it (certBindingRecordFailed) before anything is pruned:
+// the records it wrote before are put back as they were (one it added goes, one it rewrote gets its old
+// values), so the app's records are as they were before the call. So does a failure to record, once every
+// record is written, that the one-time registration of the records older releases left out is done with this
+// app (endCertBindingRecordsPass; certBindingRegistrationNotRecorded).
 func (s *Server) registerCertBindings(ctx context.Context, project string, def *definition.Definition, onLine func(string)) error {
 	if s.cfgStore == nil {
 		return nil
@@ -1058,30 +1177,407 @@ func (s *Server) registerCertBindings(ctx context.Context, project string, def *
 			}
 		}
 	}
+	// Nor may it name the dashboard's hostname or another app's (also before anything is written).
+	if err := s.defCertBindingConflict(ctx, project, def); err != nil {
+		return err
+	}
+	// The records as they are before any is written, by binding name: what a failed write puts back.
+	prev := map[string]cfgstore.CertBinding{}
+	if defHasCertBindings(def) {
+		rows, err := s.cfgStore.CertBindings(project)
+		if err != nil {
+			return certBindingsUnreadable(err)
+		}
+		for _, cb := range rows {
+			prev[cb.BindingName] = cb
+		}
+	}
 	any := false
+	named := map[string]bool{}
+	current := map[string]bool{} // service + " " + hostname of each binding mooring.yaml names
+	var written []cfgstore.CertBinding
 	for _, name := range sortedServiceNames(def) {
 		for _, cb := range def.Spec.Compose.Services[name].CertBindings {
-			// cb.Hostname is already the final FQDN (any `subdomain:` was expanded upstream).
-			err := s.cfgStore.SaveCertBinding(ctx, project, cfgstore.CertBinding{
-				BindingName: certBindingKey(name, cb.Hostname),
-				Hostname:    cb.Hostname,
-				SyncDirRel:  definition.ManagedCertDir(name, cb.Hostname),
-				Required:    true,
-				CA:          cb.CA,
-			})
-			if err != nil {
-				onLine("warning: could not register cert binding for " + cb.Hostname + ": " + err.Error())
-				continue
+			named[certBindingKey(name, cb.Hostname)] = true
+			current[name+" "+cfgstore.NormalHostname(cb.Hostname)] = true
+			if err := s.saveDefinitionCertBinding(ctx, project, name, cb); err != nil {
+				s.putBackCertBindingRecords(ctx, project, written, prev, onLine)
+				return certBindingRecordFailed(name, cb.Hostname, err)
 			}
+			written = append(written, definitionCertBindingRecord(name, cb))
 			any = true
 		}
 	}
-	if any && s.edgeRecon != nil {
+	// Before the prune, also when def names no binding (the prune then removes every one the stored mooring.yaml
+	// names): the one-time registration must never register again a binding this deploy removes.
+	if err := s.endCertBindingRecordsPass(ctx, project); err != nil {
+		s.putBackCertBindingRecords(ctx, project, written, prev, onLine)
+		return certBindingRegistrationNotRecorded(err)
+	}
+	// A binding dropped from mooring.yaml goes too, before the reconcile: the edge stops issuing its
+	// certificate and another app may bind the hostname. So does a row an older release wrote, under its
+	// old name, for a binding still there (the row saved above replaces it). Rows the legacy form saved stay.
+	pruned, err := s.cfgStore.PruneCertBindings(ctx, project, func(cb cfgstore.CertBinding) bool {
+		return !named[cb.BindingName] && definitionCertBinding(cb)
+	})
+	if err != nil {
+		onLine("warning: could not remove the cert bindings no longer in mooring.yaml: " + err.Error())
+	}
+	rd := filepath.Clean(s.appRunDir(project))
+	for _, cb := range pruned {
+		if service, ok := certBindingService(cb); ok && current[service+" "+cfgstore.NormalHostname(cb.Hostname)] {
+			continue // renamed, not removed: its copy is the binding's
+		}
+		onLine("removed the cert binding for " + cb.Hostname + " (no longer in mooring.yaml)")
+		// The key copy goes with the row, now: the running containers still mount it, and a later step of this
+		// deploy may fail before any of them is replaced. The row's sync dir is its binding's managed cert dir
+		// (definitionCertBinding).
+		if rerr := removeCertCopy(rd, cb.SyncDirRel); rerr != nil {
+			// Intentional: not fatal. Failing the deploy would keep the old containers, which mount the copy;
+			// the new ones don't.
+			s.log.Warn("deploy: could not remove the key copy of a cert binding no longer in mooring.yaml", "project", project, "hostname", cb.Hostname, "err", rerr)
+			onLine("warning: the cert binding for " + cb.Hostname + " was removed, but " + rerr.Error())
+		}
+	}
+	if (any || len(pruned) > 0) && s.edgeRecon != nil {
 		if err := s.edgeRecon.Reconcile(ctx); err != nil {
 			onLine("note: edge not reconciled yet (it issues the cert when up): " + err.Error())
 		}
 	}
 	return nil
+}
+
+// saveDefinitionCertBinding writes the cert-store row for service's mooring.yaml cert binding cb: the edge
+// issues a certificate for each row's hostname, and every other app's new route and cert binding is checked
+// against the rows. cb.Hostname is already the final FQDN (any `subdomain:` was expanded upstream).
+func (s *Server) saveDefinitionCertBinding(ctx context.Context, project, service string, cb definition.CertBinding) error {
+	return s.cfgStore.SaveCertBinding(ctx, project, definitionCertBindingRecord(service, cb))
+}
+
+// definitionCertBindingRecord is the record saveDefinitionCertBinding writes for service's cert binding cb.
+func definitionCertBindingRecord(service string, cb definition.CertBinding) cfgstore.CertBinding {
+	return cfgstore.CertBinding{
+		BindingName: certBindingKey(service, cb.Hostname),
+		Hostname:    cb.Hostname,
+		SyncDirRel:  definition.ManagedCertDir(service, cb.Hostname),
+		Required:    true,
+		CA:          cb.CA,
+	}
+}
+
+// certBindingRecordFailed is a deploy's error for service's cert binding on host whose record could not be
+// written (registerCertBindings).
+func certBindingRecordFailed(service, host string, err error) error {
+	return fmt.Errorf("cert_binding %q (service %q) could not be registered: %w — the deploy stopped before building anything; deploy again once Mooring's database accepts writes", host, service, err)
+}
+
+// certBindingRegistrationNotRecorded is a deploy's error when it could not record that it registered the app's
+// cert bindings (endCertBindingRecordsPass, in registerCertBindings).
+func certBindingRegistrationNotRecorded(err error) error {
+	if malformed := (*appListMalformed)(nil); errors.As(err, &malformed) {
+		// The database accepts writes: retrying changes nothing until the row is removed.
+		return fmt.Errorf("could not record that this deploy registered the app's cert bindings: %w — the deploy stopped before building anything", err)
+	}
+	return fmt.Errorf("could not record that this deploy registered the app's cert bindings: %w — the deploy stopped before building anything; deploy again once Mooring's database accepts writes", err)
+}
+
+// certBindingsUnreadable is a deploy's error when the app's cert-binding records could not be read before
+// it writes its own.
+func certBindingsUnreadable(err error) error {
+	return fmt.Errorf("could not read the app's cert binding records: %w — the deploy stopped before building anything; deploy again once Mooring's database can be read", err)
+}
+
+// putBackCertBindingRecords puts project's records written (registerCertBindings, before a write failed)
+// back as prev, the records before the call by binding name, has them: one prev lacks goes, one whose values
+// the call changed gets prev's again. It runs on a bounded context of its own (the write may have failed
+// because ctx ended). What it could not put back is logged and said in the deploy log (onLine).
+func (s *Server) putBackCertBindingRecords(ctx context.Context, project string, written []cfgstore.CertBinding, prev map[string]cfgstore.CertBinding, onLine func(string)) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedDeployCertCleanupTimeout)
+	defer cancel()
+	done := map[string]bool{}
+	var failed []string
+	putBack := false
+	for _, w := range written {
+		if done[w.BindingName] {
+			continue
+		}
+		done[w.BindingName] = true
+		p, had := prev[w.BindingName]
+		var err error
+		switch {
+		case !had:
+			err = s.cfgStore.DeleteCertBinding(ctx, project, w.BindingName)
+		case sameCertBindingRecord(p, w):
+			continue
+		default:
+			err = s.cfgStore.SaveCertBinding(ctx, project, p)
+		}
+		putBack = true
+		if err != nil {
+			failed = append(failed, w.Hostname+": "+err.Error())
+		}
+	}
+	if len(failed) > 0 {
+		s.log.Warn("deploy: could not put back the cert binding records a failed registration wrote", "project", project, "err", strings.Join(failed, "; "))
+		onLine("warning: the cert binding records this deploy wrote before the failure could not all be put back as they were: " + strings.Join(failed, "; "))
+	}
+	if putBack {
+		s.reconcileEdgeForCertBindings(ctx, project)
+	}
+}
+
+// sameCertBindingRecord reports whether writing b over a (SaveCertBinding) leaves a's values as they are.
+func sameCertBindingRecord(a, b cfgstore.CertBinding) bool {
+	return cfgstore.NormalHostname(a.Hostname) == cfgstore.NormalHostname(b.Hostname) &&
+		filepath.Clean(a.SyncDirRel) == filepath.Clean(b.SyncDirRel) && a.Required == b.Required && a.CA == b.CA
+}
+
+// certBindingRecordsOf returns project's cert-binding records (none without a cert store).
+func (s *Server) certBindingRecordsOf(project string) ([]cfgstore.CertBinding, error) {
+	if s.cfgStore == nil {
+		return nil, nil
+	}
+	return s.cfgStore.CertBindings(project)
+}
+
+// certBindingsWithRows returns the mooring.yaml cert bindings among rows that have a record
+// (definitionCertBinding, under either name), as service + " " + hostname (cfgstore.NormalHostname).
+func certBindingsWithRows(rows []cfgstore.CertBinding) map[string]bool {
+	out := map[string]bool{}
+	for _, cb := range rows {
+		if service, ok := certBindingService(cb); ok {
+			out[service+" "+cfgstore.NormalHostname(cb.Hostname)] = true
+		}
+	}
+	return out
+}
+
+// dropDefinitionCertBinding removes the row saveDefinitionCertBinding wrote for service's cert binding on
+// hostname (also one an older release wrote under the old name), and returns the rows it removed. Rows
+// the legacy form saved are left, as a deploy's prune leaves them.
+func (s *Server) dropDefinitionCertBinding(ctx context.Context, project, service, hostname string) ([]cfgstore.CertBinding, error) {
+	return s.cfgStore.PruneCertBindings(ctx, project, func(cb cfgstore.CertBinding) bool {
+		return rowOfBinding(cb, service, hostname)
+	})
+}
+
+// rowOfBinding reports whether cb is the row a deploy wrote for service's cert binding on hostname, under
+// either name (definitionCertBinding).
+func rowOfBinding(cb cfgstore.CertBinding, service, hostname string) bool {
+	svc, ok := certBindingService(cb)
+	return ok && svc == service && cfgstore.NormalHostname(cb.Hostname) == cfgstore.NormalHostname(hostname)
+}
+
+// registerDashboardCertBinding is what a deploy does for a cert binding the dashboard added to service:
+// the row is written (saveDefinitionCertBinding) and the edge reconciled, so the edge starts issuing the
+// certificate now. Copying it into the app and mounting it need the next deploy (generated compose).
+// A row an older release wrote for the same binding under the old name goes once the new one is written.
+func (s *Server) registerDashboardCertBinding(ctx context.Context, project, service string, cb definition.CertBinding) error {
+	if s.cfgStore == nil {
+		return nil
+	}
+	if err := s.saveDefinitionCertBinding(ctx, project, service, cb); err != nil {
+		return err
+	}
+	key := certBindingKey(service, cb.Hostname)
+	if _, err := s.cfgStore.PruneCertBindings(ctx, project, func(row cfgstore.CertBinding) bool {
+		return row.BindingName != key && rowOfBinding(row, service, cb.Hostname)
+	}); err != nil {
+		// Intentional: not an error for the operator. The binding has its row; the old one names the same
+		// app, service and hostname, and the next deploy removes it.
+		s.log.Warn("dashboard cert binding: could not remove the row an older release wrote for it", "project", project, "service", service, "hostname", cb.Hostname, "err", err)
+	}
+	s.reconcileEdgeForCertBindings(ctx, project)
+	return nil
+}
+
+// unregisterDashboardCertBinding removes the row of a cert binding the dashboard deleted from service
+// (dropDefinitionCertBinding) and reconciles the edge when there was one, so the edge stops issuing the
+// certificate and another app may route or bind the hostname. The certificate and key a deploy copied for
+// it go too (removeCertCopy): those of each removed row, and those in service's managed cert dir for each of
+// dropped, the hostnames of the definition entries the delete removed, whether a row was removed or not (a
+// binding can have its copy without its row: one a deploy could not register, say). The app's running
+// containers mount them until its next deploy. The copies go even when the rows could not be removed; that
+// error is returned as it is, else a copy that could not be removed is an error wrapping errCopyNotRemoved.
+func (s *Server) unregisterDashboardCertBinding(ctx context.Context, project, service, hostname string, dropped []string) error {
+	var gone []cfgstore.CertBinding
+	var rowErr error
+	if s.cfgStore != nil {
+		gone, rowErr = s.dropDefinitionCertBinding(ctx, project, service, hostname)
+	}
+	type certCopy struct{ dir, host string }
+	var copies []certCopy
+	for _, cb := range gone {
+		// The row's sync dir is its binding's managed cert dir (rowOfBinding).
+		copies = append(copies, certCopy{cb.SyncDirRel, cb.Hostname})
+	}
+	for _, h := range dropped {
+		// h passed the definition's hostname check (never the form's value).
+		copies = append(copies, certCopy{definition.ManagedCertDir(service, h), h})
+	}
+	rd := filepath.Clean(s.appRunDir(project))
+	removed := map[string]bool{}
+	var copyErr error
+	for _, c := range copies {
+		if removed[c.dir] {
+			continue
+		}
+		removed[c.dir] = true
+		if rerr := removeCertCopy(rd, c.dir); rerr != nil && copyErr == nil {
+			copyErr = fmt.Errorf("cert binding for %s: %w", c.host, rerr)
+		}
+	}
+	if len(gone) > 0 {
+		s.reconcileEdgeForCertBindings(ctx, project)
+	}
+	if rowErr != nil {
+		return rowErr
+	}
+	return copyErr
+}
+
+// failedDeployCertCleanupTimeout bounds dropFailedDeployCertBindings.
+const failedDeployCertCleanupTimeout = time.Minute
+
+// dropFailedDeployCertBindings is the clean-up of a deploy that failed after registering its cert bindings
+// (registerCertBindings) and before any container of its version may run: its mooring.yaml is stored only once
+// the new version runs, so the rows it wrote would outlive it. prev is project's rows as they were before the
+// deploy registered its own.
+//   - Each row of a mooring.yaml cert binding (definitionCertBinding) of project whose binding the stored
+//     mooring.yaml doesn't have (none, when nothing is stored) goes, with the certificate and key copied for it:
+//     the edge stops issuing the certificate, and another app may route or bind the hostname. The stored
+//     mooring.yaml's bindings keep their rows and copies (one the deploy's prune removed stays removed), and so
+//     do the bindings with a row in prev: an earlier deploy that started its version and failed afterwards
+//     leaves its bindings, and that version's containers mount their copies.
+//   - Each row it keeps that had one in prev gets prev's values back (putBackKeptCertBindingRecords): the deploy
+//     rewrote it (a changed CA), and the running version's binding is the one before it.
+//
+// Rows the legacy form saved stay as they are. The edge is reconciled when a row went or was put back. It runs
+// on a bounded context of its own, so a cancelled deploy still cleans up. What it could not do is logged and
+// said in the deploy log (onLine); it never changes the deploy's outcome.
+func (s *Server) dropFailedDeployCertBindings(ctx context.Context, project string, prev []cfgstore.CertBinding, onLine func(string)) {
+	if s.cfgStore == nil || s.defStore == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedDeployCertCleanupTimeout)
+	defer cancel()
+	removed := s.removeFailedDeployCertBindings(ctx, project, certBindingsWithRows(prev), onLine)
+	// Also when the removal above couldn't run: a row with a value in prev is the running version's either way.
+	putBack := s.putBackKeptCertBindingRecords(ctx, project, prev, onLine)
+	if removed || putBack {
+		s.reconcileEdgeForCertBindings(ctx, project)
+	}
+}
+
+// removeFailedDeployCertBindings is dropFailedDeployCertBindings' removal of the rows (and copies) of the
+// bindings neither the stored mooring.yaml nor had (service + " " + hostname, certBindingsWithRows) has. It
+// reports whether a row went.
+func (s *Server) removeFailedDeployCertBindings(ctx context.Context, project string, had map[string]bool, onLine func(string)) bool {
+	stored, err := s.defStore.Current(project)
+	if err != nil {
+		// Intentional: nothing is removed. Without the stored mooring.yaml, the bindings the running version
+		// uses can't be told from the ones this deploy added, and removing theirs would take the key from
+		// containers that use it.
+		s.log.Warn("deploy: could not read the stored mooring.yaml to remove the cert bindings a failed deploy added", "project", project, "err", err)
+		onLine("warning: the stored mooring.yaml could not be read, so the cert bindings this deploy added were kept: " + err.Error())
+		return false
+	}
+	keep := map[string]bool{} // service + " " + hostname of each binding the stored mooring.yaml names
+	if stored != nil {
+		for _, name := range sortedServiceNames(stored) {
+			for _, cb := range stored.Spec.Compose.Services[name].CertBindings {
+				keep[name+" "+cfgstore.NormalHostname(cb.Hostname)] = true
+			}
+		}
+	}
+	gone, err := s.cfgStore.PruneCertBindings(ctx, project, func(cb cfgstore.CertBinding) bool {
+		service, ok := certBindingService(cb)
+		key := service + " " + cfgstore.NormalHostname(cb.Hostname)
+		return ok && !keep[key] && !had[key]
+	})
+	if err != nil {
+		s.log.Warn("deploy: could not remove the cert bindings a failed deploy added", "project", project, "err", err)
+		onLine("warning: could not remove the cert bindings this deploy added: " + err.Error())
+		return false
+	}
+	rd := filepath.Clean(s.appRunDir(project))
+	for _, cb := range gone {
+		onLine("removed the cert binding for " + cb.Hostname + " (the deploy failed, and the deployed mooring.yaml doesn't have it)")
+		// The row's sync dir is its binding's managed cert dir (definitionCertBinding).
+		if rerr := removeCertCopy(rd, cb.SyncDirRel); rerr != nil {
+			s.log.Warn("deploy: could not remove the key copy of a cert binding the failed deploy added", "project", project, "hostname", cb.Hostname, "err", rerr)
+			onLine("warning: the cert binding for " + cb.Hostname + " was removed, but " + rerr.Error())
+		}
+	}
+	return len(gone) > 0
+}
+
+// putBackKeptCertBindingRecords gives each of project's rows of a mooring.yaml cert binding
+// (definitionCertBinding) the values its row in prev had, when they differ: prev's row of the same name, else
+// prev's row of the same binding under the other name (a deploy writes the row under certBindingKey and prunes
+// the one an older release named). A row prev has none for is the deploy's own: left as it is. It reports
+// whether it wrote a row; one it could not write is logged and said in the deploy log (onLine).
+func (s *Server) putBackKeptCertBindingRecords(ctx context.Context, project string, prev []cfgstore.CertBinding, onLine func(string)) bool {
+	byName := map[string]cfgstore.CertBinding{}
+	byBinding := map[string]cfgstore.CertBinding{} // service + " " + hostname
+	for _, p := range prev {
+		service, ok := certBindingService(p)
+		if !ok {
+			continue
+		}
+		byName[p.BindingName] = p
+		key := service + " " + cfgstore.NormalHostname(p.Hostname)
+		if _, seen := byBinding[key]; !seen || p.BindingName == certBindingKey(service, p.Hostname) {
+			byBinding[key] = p
+		}
+	}
+	if len(byName) == 0 {
+		return false
+	}
+	rows, err := s.cfgStore.CertBindings(project)
+	if err != nil {
+		s.log.Warn("deploy: could not put back the cert binding records a failed deploy changed", "project", project, "err", err)
+		onLine("warning: the cert binding records this deploy changed could not all be put back as they were: " + err.Error())
+		return false
+	}
+	wrote := false
+	var failed []string
+	for _, r := range rows {
+		service, ok := certBindingService(r)
+		if !ok {
+			continue
+		}
+		p, had := byName[r.BindingName]
+		if !had {
+			p, had = byBinding[service+" "+cfgstore.NormalHostname(r.Hostname)]
+		}
+		if !had || sameCertBindingRecord(p, r) {
+			continue
+		}
+		p.BindingName = r.BindingName
+		if err := s.cfgStore.SaveCertBinding(ctx, project, p); err != nil {
+			failed = append(failed, r.Hostname+": "+err.Error())
+			continue
+		}
+		wrote = true
+		onLine("put back the cert binding for " + r.Hostname + " as it was before this deploy (the deploy failed)")
+	}
+	if len(failed) > 0 {
+		s.log.Warn("deploy: could not put back the cert binding records a failed deploy changed", "project", project, "err", strings.Join(failed, "; "))
+		onLine("warning: the cert binding records this deploy changed could not all be put back as they were: " + strings.Join(failed, "; "))
+	}
+	return wrote
+}
+
+// reconcileEdgeForCertBindings asks the edge to pick up a changed cert-binding row. Best-effort, as for a
+// deploy: the edge picks it up at its next reconcile.
+func (s *Server) reconcileEdgeForCertBindings(ctx context.Context, project string) {
+	if s.edgeRecon == nil {
+		return
+	}
+	if err := s.edgeRecon.Reconcile(ctx); err != nil {
+		s.log.Warn("edge not reconciled after a cert binding change (it picks it up later)", "project", project, "err", err)
+	}
 }
 
 // certIssueWaitTimeout bounds how long a deploy waits for the managed edge to issue a
@@ -1162,48 +1658,209 @@ func (s *Server) waitForCertBindings(ctx context.Context, def *definition.Defini
 // store into the app's managed cert dir (tls.crt and tls.key 0644, the directory 0755), never
 // through a link. waitForCertBindings runs first, so by here the leaf should exist; the
 // not-issued error remains as a fail-closed backstop.
+//
+// Every copy (deploy and certificate renewal) first checks every binding against the dashboard's and
+// the other apps' hostnames, so one stored before that check existed copies no key; a refused
+// binding also loses the copy an earlier deploy made (removeRefusedCopy). Here every binding is
+// checked before any is copied, and the first problem fails the deploy. def's metadata.slug is the
+// app (loadRepoDefinition sets it to the app's registration slug), and its routes are the ones the app
+// routes itself (defCertBindingConflict).
 func (s *Server) syncCertBindings(rd string, def *definition.Definition) error {
-	root := s.caddyCertRoot
-	if root == "" {
-		root = defaultCaddyCertRoot
-	}
+	ctx := context.Background()
+	own := defRouteHosts(def)
+	var first error
 	for _, name := range sortedServiceNames(def) {
 		for _, cb := range def.Spec.Compose.Services[name].CertBindings {
-			crt, key, ok := findCaddyLeaf(root, cb.Hostname)
-			if !ok {
-				return fmt.Errorf("service %q: the edge has not issued the TLS cert for %s yet — re-deploy once it is issued", name, cb.Hostname)
+			err := s.certBindingConflictOwn(ctx, def.Metadata.Slug, cb.Hostname, own)
+			if err == nil {
+				continue
 			}
-			cdata, err := os.ReadFile(crt) // #nosec G304 -- findCaddyLeaf: <cert root>/<issuer dir>/<host>/<host>.crt, a regular file; host passed the definition's hostname check
-			if err != nil {
-				return fmt.Errorf("service %q cert %s: %w", name, cb.Hostname, err)
+			// Every refused binding loses its copy; the deploy reports the first problem.
+			if _, err = removeRefusedCopy(rd, name, cb.Hostname, err); first == nil {
+				first = err
 			}
-			kdata, err := os.ReadFile(key) // #nosec G304 -- as the cert above: <cert root>/<issuer dir>/<host>/<host>.key
-			if err != nil {
-				return fmt.Errorf("service %q cert %s: %w", name, cb.Hostname, err)
-			}
-			dir := filepath.Join(rd, filepath.FromSlash(definition.ManagedCertDir(name, cb.Hostname)))
-			rel, err := runDirRel(dir, rd)
-			if err != nil {
-				return fmt.Errorf("service %q cert dir escapes the run dir", name)
-			}
-			// The cert dir is bind-mounted into the container, so its non-root user must
-			// be able to TRAVERSE it. EnsureDir also sets the mode of a dir that already exists,
-			// fixing a stale 0700 left by an older deploy (the run dir is not wiped between
-			// deploys). The 0700 run dir keeps the host out.
-			if err := safefs.EnsureDir(rd, rel, 0o755); err != nil {
-				return fmt.Errorf("service %q cert dir: %w", name, err)
-			}
-			if err := atomicWrite(filepath.Join(dir, "tls.crt"), cdata, 0o644, rd); err != nil {
-				return fmt.Errorf("service %q cert: %w", name, err)
-			}
-			// 0644: the cert-binding app (e.g. emqx) reads this key as its own non-root
-			// user from the bind mount; confined on-host by the 0700 run dir.
-			if err := atomicWrite(filepath.Join(dir, "tls.key"), kdata, 0o644, rd); err != nil {
-				return fmt.Errorf("service %q cert key: %w", name, err)
+		}
+	}
+	if first != nil {
+		return first
+	}
+	root := s.certRoot()
+	for _, name := range sortedServiceNames(def) {
+		for _, cb := range def.Spec.Compose.Services[name].CertBindings {
+			if err := copyCertBinding(rd, root, name, cb.Hostname); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
+}
+
+// certCopyProblem is a cert binding a renewal did not copy: refused (Removed: its earlier copy is
+// gone), or its certificate could not be read or written.
+type certCopyProblem struct {
+	Service, Host    string
+	Refused, Removed bool
+	Err              error
+}
+
+// renewCertBindings is syncCertBindings for a renewal: each binding on its own, so a refused one, or
+// one whose certificate the edge doesn't hold, doesn't keep the app's other bindings from their
+// renewed certificates, and judged on the app's stored routes (certBindingConflict). It returns the
+// bindings it did not copy.
+//
+// A binding is copied only while it has its row (rowOfBinding: under its name, or the name an older release
+// gave it). The stored mooring.yaml can still name a binding whose row is gone (a deploy that dropped it
+// removed the row and the copy, then failed before storing its mooring.yaml), and nothing refuses other
+// apps that hostname any more. Such a binding is refused and loses its copy. When the rows can't be read,
+// nothing is copied or removed.
+func (s *Server) renewCertBindings(ctx context.Context, project, rd string, def *definition.Definition) []certCopyProblem {
+	var rows []cfgstore.CertBinding
+	if s.cfgStore != nil {
+		var err error
+		// Read in full (the rows closed) before any other statement runs.
+		if rows, err = s.cfgStore.CertBindings(project); err != nil {
+			var out []certCopyProblem
+			for _, name := range sortedServiceNames(def) {
+				for _, cb := range def.Spec.Compose.Services[name].CertBindings {
+					out = append(out, certCopyProblem{Service: name, Host: cb.Hostname, Err: fmt.Errorf("cert_binding %q: could not read the app's cert bindings: %w", cb.Hostname, err)})
+				}
+			}
+			return out
+		}
+	}
+	hasRow := func(service, host string) bool {
+		return slices.ContainsFunc(rows, func(cb cfgstore.CertBinding) bool { return rowOfBinding(cb, service, host) })
+	}
+	root := s.certRoot()
+	var out []certCopyProblem
+	for _, name := range sortedServiceNames(def) {
+		for _, cb := range def.Spec.Compose.Services[name].CertBindings {
+			err := certBindingNotRegistered(cb.Hostname)
+			if hasRow(name, cb.Hostname) {
+				err = s.certBindingConflict(ctx, project, cb.Hostname)
+			}
+			if err != nil {
+				removed, perr := removeRefusedCopy(rd, name, cb.Hostname, err)
+				out = append(out, certCopyProblem{Service: name, Host: cb.Hostname, Refused: isCertBindingRefusal(err), Removed: removed, Err: perr})
+				continue
+			}
+			if err := copyCertBinding(rd, root, name, cb.Hostname); err != nil {
+				out = append(out, certCopyProblem{Service: name, Host: cb.Hostname, Err: err})
+			}
+		}
+	}
+	return out
+}
+
+// certBindingNotRegistered is a renewal's refusal of a mooring.yaml cert binding that has no row.
+func certBindingNotRegistered(host string) error {
+	return &certBindingRefusal{fmt.Sprintf("cert_binding %q is not registered for this app (a deploy that removed it from mooring.yaml failed, or it could not be registered)", host)}
+}
+
+// certRoot is the managed edge's certificate store.
+func (s *Server) certRoot() string {
+	if s.caddyCertRoot == "" {
+		return defaultCaddyCertRoot
+	}
+	return s.caddyCertRoot
+}
+
+// copyCertBinding copies host's issued leaf cert and key from the edge's store root into service's
+// managed cert dir in rd (tls.crt and tls.key 0644, the directory 0755), never through a link.
+func copyCertBinding(rd, root, service, host string) error {
+	crt, key, ok := findCaddyLeaf(root, host)
+	if !ok {
+		return fmt.Errorf("service %q: the edge has not issued the TLS cert for %s yet — re-deploy once it is issued", service, host)
+	}
+	cdata, err := os.ReadFile(crt) // #nosec G304 -- findCaddyLeaf: <cert root>/<issuer dir>/<host>/<host>.crt, a regular file; host passed the definition's hostname check
+	if err != nil {
+		return fmt.Errorf("service %q cert %s: %w", service, host, err)
+	}
+	kdata, err := os.ReadFile(key) // #nosec G304 -- as the cert above: <cert root>/<issuer dir>/<host>/<host>.key
+	if err != nil {
+		return fmt.Errorf("service %q cert %s: %w", service, host, err)
+	}
+	dir := filepath.Join(rd, filepath.FromSlash(definition.ManagedCertDir(service, host)))
+	rel, err := runDirRel(dir, rd)
+	if err != nil {
+		return fmt.Errorf("service %q cert dir escapes the run dir", service)
+	}
+	// The cert dir is bind-mounted into the container, so its non-root user must
+	// be able to TRAVERSE it. EnsureDir also sets the mode of a dir that already exists,
+	// fixing a stale 0700 left by an older deploy (the run dir is not wiped between
+	// deploys). The 0700 run dir keeps the host out.
+	if err := safefs.EnsureDir(rd, rel, 0o755); err != nil {
+		return fmt.Errorf("service %q cert dir: %w", service, err)
+	}
+	if err := atomicWrite(filepath.Join(dir, "tls.crt"), cdata, 0o644, rd); err != nil {
+		return fmt.Errorf("service %q cert: %w", service, err)
+	}
+	// 0644: the cert-binding app (e.g. emqx) reads this key as its own non-root
+	// user from the bind mount; confined on-host by the 0700 run dir.
+	if err := atomicWrite(filepath.Join(dir, "tls.key"), kdata, 0o644, rd); err != nil {
+		return fmt.Errorf("service %q cert key: %w", service, err)
+	}
+	return nil
+}
+
+// removeRefusedCopy removes the tls.crt and tls.key an earlier copy left in service's managed cert dir
+// for host when err is a refusal. It reports whether they are gone, and returns err, saying so when
+// they could not be removed. Only those two files go, through safefs: a link on the way or in their
+// place is refused and left, never followed. A check that could not be made (not a refusal) removes
+// nothing.
+func removeRefusedCopy(rd, service, host string, err error) (bool, error) {
+	if !isCertBindingRefusal(err) {
+		return false, err
+	}
+	if rerr := removeCertCopy(rd, definition.ManagedCertDir(service, host)); rerr != nil {
+		return false, fmt.Errorf("%w; %w", err, rerr)
+	}
+	return true, err
+}
+
+// errCopyNotRemoved starts removeCertCopy's error.
+var errCopyNotRemoved = errors.New("the copy already in the app directory could not be removed")
+
+// removeCertCopy removes the tls.crt and tls.key a cert-binding copy left in dir, a binding's managed cert
+// dir in the run dir rd. Only those two files go, through safefs: a link on the way or in their place is
+// refused and left, never followed. A file (or folder, or run dir) that isn't there is fine. The error
+// (errCopyNotRemoved) names what could not be removed.
+func removeCertCopy(rd, dir string) error {
+	var failed []string
+	for _, f := range []string{"tls.crt", "tls.key"} {
+		if rerr := safefs.Remove(rd, dir+"/"+f); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			failed = append(failed, rerr.Error())
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("%w: %s", errCopyNotRemoved, strings.Join(failed, "; "))
+	}
+	return nil
+}
+
+// definitionCertBinding reports whether cb is a row registerCertBindings writes for a mooring.yaml
+// cert binding: its binding name and its sync dir are the ones a service and cb's hostname give. The
+// name is certBindingKey's, or legacyCertBindingKey's for a row an older release wrote (until a deploy or
+// a dashboard save of the binding renames it).
+// The legacy form names a binding and picks its folder itself, so its rows don't match (unless one was
+// typed to look exactly like this; registerCertBindings would overwrite that row anyway).
+func definitionCertBinding(cb cfgstore.CertBinding) bool {
+	_, ok := certBindingService(cb)
+	return ok
+}
+
+// certBindingService is the service whose mooring.yaml cert binding cb is the row of (definitionCertBinding).
+func certBindingService(cb cfgstore.CertBinding) (string, bool) {
+	rest, ok := strings.CutPrefix(cb.SyncDirRel, ".mooring/certs/")
+	if !ok {
+		return "", false
+	}
+	service, _, ok := strings.Cut(rest, "/")
+	if !ok || service == "" || cb.SyncDirRel != definition.ManagedCertDir(service, cb.Hostname) ||
+		(cb.BindingName != certBindingKey(service, cb.Hostname) && cb.BindingName != legacyCertBindingKey(service, cb.Hostname)) {
+		return "", false
+	}
+	return service, true
 }
 
 // findCaddyLeaf locates <root>/<issuer>/<host>/<host>.{crt,key} across issuer dirs
@@ -1231,9 +1888,21 @@ func isRegularFile(p string) bool {
 	return err == nil && fi.Mode().IsRegular()
 }
 
-// certBindingKey is a cert-store binding name derived from the service + hostname
-// (the store's key grammar excludes dots).
+// certBindingKey is the cert-store binding name of service's mooring.yaml cert binding on hostname: the
+// service, "_AT_", and the hostname with its dots as underscores. The store's key grammar is
+// [A-Za-z0-9_-]; a service name is [a-z0-9_-] and a hostname [a-z0-9.-], neither with a capital and a
+// hostname without "_", so the name's first capital starts the "AT" and the name reads back to exactly one
+// service and hostname: two bindings never share a row. Having a capital, it is never a name
+// legacyCertBindingKey gave.
 func certBindingKey(service, hostname string) string {
+	return service + "_AT_" + strings.ReplaceAll(cfgstore.NormalHostname(hostname), ".", "_")
+}
+
+// legacyCertBindingKey is the name releases before v0.38.0 gave the row. It is not one name per binding
+// ("web" on mqtt.example.com and "web-mqtt" on example.com both got web-mqtt-example-com, and the second
+// row overwrote the first), so it is only read: a row under it is recognised (definitionCertBinding) until
+// the app's next deploy, or a dashboard save of the binding, writes the row under certBindingKey.
+func legacyCertBindingKey(service, hostname string) string {
 	return service + "-" + strings.ReplaceAll(hostname, ".", "-")
 }
 

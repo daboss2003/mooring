@@ -357,6 +357,7 @@ is loaded:
 | `docker daemons` | Running `dockerd` processes. More than one fails. | yes |
 | `docker installs` | Docker installations in `/usr/bin`, `/usr/local/bin` and `/snap/bin`. Two fail. | yes |
 | `docker logs` | A size limit on Docker's container logs. | no |
+| `loopback guard` | The [loopback guard](./security.md#loopback-guard) rule is loaded and `mooring-loopback-guard.service` is enabled. Lists the interfaces with `route_localnet=1`. Reading the rule needs root. | yes |
 | `dns` | Name resolution on the server. | yes |
 | `net-bind cap` | `CAP_NET_BIND_SERVICE` in the unit. | no |
 | `state dirs` | The directories the service writes exist, belong to `mooring` and are in `ReadWritePaths`. | yes |
@@ -370,6 +371,46 @@ is loaded:
 
 With `--l4`: `nginx` (can fail), `nginx conflict` (can fail), `nginx stream` and `port 53`. With
 `edge.mode: external` there is one skipped `l4` line.
+
+The `loopback guard` line:
+
+| State | Text | `→` fix |
+|---|---|---|
+| ok | `loaded: packets for 127.0.0.0/8 that arrive on an interface other than lo are dropped; <interfaces>` (without systemd, or when the unit's state can't be read: root only) | — |
+| skip | `the state of mooring-loopback-guard.service couldn't be read: systemctl failed (without root it needs D-Bus); <interfaces>` (without root; systemd runs) | `run: sudo mooring doctor` |
+| warn | `the state of mooring-loopback-guard.service couldn't be read: systemctl failed, and the rule isn't loaded; <interfaces>` (root; systemd runs) | `sudo systemctl status mooring-loopback-guard shows why; then sudo mooring setup --yes`, or without `/usr/sbin/nft` `install nftables (on Debian and Ubuntu sudo mooring setup --yes does), then sudo mooring setup --yes` |
+| warn | `mooring-loopback-guard.service is masked (turned off by the operator), so the rule isn't loaded at boot; <interfaces>` | `sudo systemctl unmask mooring-loopback-guard && sudo mooring setup --yes` |
+| fail or warn | `mooring-loopback-guard.service isn't installed, so the rule isn't loaded; <interfaces>` | `install the mooring package again (it ships the unit), then sudo mooring setup --yes; for the raw binary install deploy/systemd/mooring-loopback-guard.service from the release as /usr/local/lib/systemd/system/mooring-loopback-guard.service and deploy/systemd/mooring-loopback-guard.nft as /usr/share/mooring/loopback-guard.nft (see docs/installation.md)` ([Other Linux](./installation.md#other-linux-install-the-raw-binary)) |
+| fail or warn | `/usr/sbin/nft isn't installed, so the unit can't load the rule; <interfaces>` | `install nftables (on Debian and Ubuntu sudo mooring setup --yes does), then sudo mooring setup --yes` |
+| fail or warn | `mooring-loopback-guard.service failed, so the rule isn't loaded; <interfaces>` | `sudo journalctl -u mooring-loopback-guard shows why; then sudo mooring setup --yes` |
+| fail or warn | `mooring-loopback-guard.service stopped this boot and is disabled (setup and the package stop it when it can't load its rule; or it was disabled by hand), so the rule isn't loaded; <interfaces>` (root only: the unit's journal has an entry from this boot) | `sudo journalctl -u mooring-loopback-guard shows why; then sudo mooring setup --yes` |
+| fail or warn | `mooring-loopback-guard.service is <state> and <boot state>, so the rule isn't loaded; <interfaces>`, for example `is inactive and disabled` | `sudo mooring setup --yes` |
+| fail or warn | `the rule isn't loaded (table ip mooring_loopback_guard), though mooring-loopback-guard.service is active: the table was removed or changed (starting nftables.service removes it); <interfaces>` (root only) | `sudo systemctl restart mooring-loopback-guard   (or: sudo mooring setup --yes)` when the unit is enabled, else `sudo mooring setup --yes` |
+| warn | `the rule is loaded, but mooring-loopback-guard.service failed: it may be gone after a reboot; <interfaces>` (root only) | `sudo journalctl -u mooring-loopback-guard shows why; then sudo mooring setup --yes` |
+| warn | `the rule is loaded, but mooring-loopback-guard.service isn't enabled: it is gone after a reboot; <interfaces>` (root only) | `sudo mooring setup --yes` |
+| warn | `mooring-loopback-guard.service is active and <boot state>: the rule is gone after a reboot; <interfaces>` (without root) | `sudo mooring setup --yes` |
+| warn or skip | `mooring-loopback-guard.service is active and enabled; reading the rule itself needs root; <interfaces>` (without root; a warning when an interface has `route_localnet=1`) | `run: sudo mooring doctor` |
+| warn | `systemd isn't running here, so mooring-loopback-guard.service can't load the rule (the guard needs systemd); <interfaces>` (without systemd; an interface has `route_localnet=1`, and the rule is not loaded or doctor runs without root) | `load the rule by hand, and again at every boot: sudo nft -f /usr/share/mooring/loopback-guard.nft (deploy/systemd/mooring-loopback-guard.nft in the release; it drops packets for 127.0.0.0/8 that arrive on an interface other than lo); then sudo mooring doctor shows it loaded`. Without `/usr/sbin/nft` it starts `install the nftables package, then `. |
+| skip | `systemd isn't running here, so the guard (mooring-loopback-guard.service) can't be checked` (without systemd; no interface has `route_localnet=1`) | — |
+
+`<interfaces>` is `no interface has route_localnet=1 now`, or
+`route_localnet=1 on <interfaces> (Docker's userland proxy is off): without the rule, a container can reach services on the host's 127.0.0.1`.
+
+A `fail or warn` line, a rule that isn't loaded, is `fail` (`✗`) while an interface (or `all` or
+`default`) has `route_localnet=1`. While none has, it is `warn` (`!`), its `<interfaces>` is
+`no interface has route_localnet=1, so nothing is exposed now`, and it does not make doctor exit
+with status `1`.
+
+Without systemd means `systemctl show` fails and `/run/systemd/system` does not exist. When the
+folder exists and `systemctl show` fails (without root it needs D-Bus), the line is the `couldn't be read`
+skip without root; as root doctor reads the rule: `ok` when it is loaded, the `couldn't be read … and the
+rule isn't loaded` warning otherwise.
+
+The rule counts as loaded (`ok`) when `nft list table ip mooring_loopback_guard` has a chain on the
+`prerouting` hook at priority `raw - 1` (`-301`) with `policy accept` whose first rule is the drop
+rule (`iifname != "lo" ip daddr 127.0.0.0/8 counter … drop`, the counter optional). In a table
+changed by hand, the drop rule in a chain without that hook, or after another rule, counts as not
+loaded.
 
 ### The app rules lines
 
@@ -400,6 +441,28 @@ each deploy. See [apps Mooring can't start or deploy again](./installation.md#ap
   `; the app keeps running meanwhile, but a setup run fails when it captures the file a setup.produces entry names`.
 - The file is read without the database or the master key.
 
+### The edge host and api deploy lines
+
+With `edge.mode: managed`, doctor reads the routes, cert bindings and API tokens from
+`mooring.db` without changing it.
+
+| Name | State | Text | `→` fix |
+|---|---|---|---|
+| `edge host` | fail | `<host> (app <app>) is not served: <reason>` | See below. |
+| `edge host` | fail | `<host> (a cert binding of app <app>) gets no certificate: <reason>` | See below. |
+| `api deploy` | ok | `POST /api/v1/apps/<app>/deploy through <host> is open at the edge to <ranges> (the address ranges of active API tokens with deploy:write; each request still needs its token)` | — |
+| `api deploy` | ok | `no active API token has deploy:write: POST /api/v1/apps/<app>/deploy through <host> is open only to ip_allowlist` | — |
+| `edge hosts` | skip | `could not read <data_dir>/mooring.db: …` | `run doctor with sudo` |
+
+- One `edge host` line for each hostname the edge leaves out
+  ([Hostnames the edge leaves out](./edge-and-tls.md#hostnames-the-edge-leaves-out)). `<reason>` is
+  `is the dashboard hostname`, with the fix
+  `give it another hostname in the app's mooring.yaml and deploy the app again (the dashboard's is admin.hostname in config.yaml)`;
+  or `uses CA "<name>", which is not in config.yaml edge.cas`, with the fix
+  `add the CA to edge.cas in config.yaml and restart Mooring (sudo systemctl restart mooring), or remove the CA from the app's mooring.yaml and deploy the app again`.
+- `api deploy` appears only with a dashboard hostname. It lists at most 10 ranges, then
+  `and N more`. See [Deploying from CI](./api.md#deploying-from-ci).
+
 ### Security log checks
 
 Run while `security_logs` is on ([Host log access](./security-logs.md#host-log-access)). None can
@@ -420,8 +483,15 @@ Run while `security_logs` is on ([Host log access](./security-logs.md#host-log-a
 sudo mooring setup [--l4] [--restart] [--yes] [--config PATH]
 ```
 
-Prints the steps that install what `doctor` found missing. With `--yes` it runs them. Linux with
-`apt` only.
+Prints the steps that install what `doctor` found missing. With `--yes` it runs them. Linux only.
+On a server without `apt-get` it prints how to install Caddy by hand, then
+`Setup still loads the loopback guard here when systemd runs.`, and plans only the loopback guard. When there is
+nothing to plan, the next line is one of:
+
+| Line | When |
+|---|---|
+| `The loopback guard needs systemd, which isn't running here, so setup can't load it. sudo mooring doctor says whether this host needs the rule and how to load it by hand.` | Systemd is not running: `systemctl show` fails and `/run/systemd/system` does not exist. Exit status `0`. |
+| `The loopback guard is in place — nothing to do.` | The unit is enabled and the rule is loaded (without root: the unit is active). |
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -432,8 +502,8 @@ Prints the steps that install what `doctor` found missing. With `--yes` it runs 
 
 | Exit status | Meaning |
 |---|---|
-| `0` | The plan was printed or applied. |
-| `1` | Not Linux, `--yes` without root, or a step failed. |
+| `0` | The plan was printed or applied, also when a step printed a `WARNING`. |
+| `1` | Not Linux, `--yes` without root, or a step failed. On a server without `apt-get`, also a loopback guard that can't be loaded: `mooring setup: the loopback guard isn't loaded: <reason>`. |
 
 What `--yes` does:
 
@@ -441,9 +511,11 @@ What `--yes` does:
 |---|---|---|
 | Install `caddy` | No `caddy` on `PATH`. Managed edge only. | Adds Caddy's apt repository and installs the package. A failed install stops setup. |
 | Upgrade `caddy` | The system `caddy` is older than 2.11. Managed edge only. | Upgrades from the same repository. On failure setup warns, keeps the current `caddy` and goes on. |
-| Install a Caddy build | A `dns01` plugin is missing, or Caddy is older than 2.11 and a setting needs 2.11, or the file at `<data_dir>/bin/caddy` is not a recorded build. | Downloads a build from `caddyserver.com` to `<data_dir>/bin/caddy` after checking it ([The Caddy build with the DNS plugin](./edge-certificates.md#the-caddy-build-with-the-dns-plugin)). |
+| Install a Caddy build | A `dns01` plugin is missing, or Caddy is older than 2.11 and a setting needs 2.11, or the file at `<data_dir>/bin/caddy` is not a recorded build. | Downloads a build from `caddyserver.com` to `<data_dir>/bin/caddy` after checking it ([The Caddy build with the DNS plugin](./edge-certificates.md#the-caddy-build-with-the-dns-plugin)). With `edge.caddy_sha256` set, a download with another SHA-256 is not installed ([Pin the download](./edge-certificates.md#pin-the-download)). |
 | Install `nginx` | `--l4`. Managed edge only. | Installs `nginx` and `libnginx-mod-stream`. |
 | Disable units | Managed edge only. | Disables the distribution's `caddy` and `nginx` services. |
+| Install `nftables` | `/usr/sbin/nft` is missing, `mooring-loopback-guard.service` is installed, and the loopback guard is to be loaded. `apt-get` only. Without the unit there is no such step, and the loopback guard step warns `mooring-loopback-guard.service isn't installed: …`. | `apt-get install -y nftables`. On failure setup warns and goes on. |
+| Load the loopback guard | `mooring-loopback-guard.service` is not enabled, or its rule is not loaded. Every edge mode, with or without `apt-get`. Not on a server without systemd. When systemd runs but `systemctl` can't read the unit's state, the plan has this step and no `nftables` step; applying it goes ahead and reports the `systemctl` or rule failure, and disables the unit again only after its own `systemctl enable` succeeded. | `systemctl enable` and `systemctl reload-or-restart mooring-loopback-guard`, then checks the rule is loaded and prints `loaded: table ip mooring_loopback_guard` ([Loopback guard](./security.md#loopback-guard)). On failure setup warns and goes on (below). With a masked unit the step is `load the loopback guard (mooring-loopback-guard.service is masked, so setup leaves it off)` and prints `skipped: mooring-loopback-guard is masked (turned off by the operator); unmask it to turn it on`. |
 | Limit Docker logs | Docker's logs have no size limit. | Merges `log-opts.max-size` into `/etc/docker/daemon.json`, keeps a backup, restarts Docker. |
 | Add `mooring` to `adm` | The group exists, the user is not in it, and host logs are on. | `usermod -aG adm mooring`. |
 | Enable the service | The unit is disabled. | `systemctl enable mooring`. |
@@ -457,7 +529,33 @@ Notes:
   load, it leaves Caddy and nginx alone and prints an `edge` warning.
 - Every `apt-get` command runs with `DEBIAN_FRONTEND=noninteractive` and `NEEDRESTART_MODE=l`.
 - Setup does not change host DNS or free port 53. It prints those steps.
+- The loopback guard step runs before the Docker restart.
+- On a masked loopback guard unit the plan always has its skipped step, so setup never prints
+  `Nothing to install`.
 - At the end it prints whether the running service needs a restart. `--restart` does it.
+
+A loopback guard step that fails prints a warning. Setup disables the unit again when the step
+turned it on or found it on, and runs the next step:
+
+```text
+       $ systemctl disable --now mooring-loopback-guard.service
+       WARNING: <reason>
+       The loopback guard stays off (not enabled at boot); the rest of setup goes on. Its log: sudo journalctl -u mooring-loopback-guard; its state: sudo mooring doctor
+```
+
+| `<reason>` | Cause |
+|---|---|
+| `mooring-loopback-guard.service isn't installed: install the mooring package again (it ships the unit), then sudo mooring setup --yes; for the raw binary install deploy/systemd/mooring-loopback-guard.service from the release as /usr/local/lib/systemd/system/mooring-loopback-guard.service and deploy/systemd/mooring-loopback-guard.nft as /usr/share/mooring/loopback-guard.nft (see docs/installation.md)` | No unit file. |
+| `/usr/sbin/nft isn't installed: install the nftables package, then run sudo mooring setup --yes again` | No `nft`. |
+| `mooring-loopback-guard.service couldn't be enabled: <err>` | `systemctl enable` failed. |
+| `mooring-loopback-guard.service couldn't load its rule: <err>` | `systemctl reload-or-restart` failed, for example in an LXC or OpenVZ container or on a kernel without `nf_tables`. |
+| `the rule isn't loaded after starting mooring-loopback-guard.service` | The unit started and the rule is not there, or not in the form doctor counts as loaded. |
+| `apt-get install nftables: <err>` | The `nftables` install failed, for example while another `apt` process holds the lock. |
+| `systemd isn't running here, so mooring-loopback-guard.service can't load the rule` | Systemd stopped running between the plan and the step. |
+
+On a server without `apt-get` the last line is
+`The loopback guard stays off (not enabled at boot). Its log: sudo journalctl -u mooring-loopback-guard; its state: sudo mooring doctor`,
+and setup exits with status `1`.
 
 ```console
 $ sudo mooring setup            # prints the plan
@@ -1316,16 +1414,20 @@ for `auth.password_hash` or a `users` entry. The password must be at least 12 ch
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--memory-mib N` | `8` | Memory cost of the hash in MiB, from 1 to 4194303 (`--memory-mib must be from 1 to 4194303` otherwise). Every account's hash must use the same value. |
+| `--memory-mib N` | `19` | Memory cost of the hash in MiB, from 1 to 4194303 (`--memory-mib must be from 1 to 4194303` otherwise). Every account's hash must use the same value as the owner's. Before v0.38.0 the default was `8`. |
 
 ```console
 $ mooring hash-password
 New password:
 Confirm password:
-password_hash: "$argon2id$v=19$m=8192,t=2,p=1$<salt>$<hash>"
+password_hash: "$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>"
 ```
 
 A changed hash is applied by `sudo systemctl reload mooring`.
+
+A `users` entry hashed with another cost than `auth.password_hash` is refused:
+``users[N].password_hash: argon2 cost must match the auth owner's (m=8 MiB): hash it with `sudo mooring hash-password --memory-mib 8`, or hash every account again with the same settings``.
+`m=` in the owner's hash is in KiB: `m=8192` is 8 MiB, `m=19456` is 19 MiB.
 
 ## `mooring gen-totp`
 

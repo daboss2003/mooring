@@ -1,0 +1,15 @@
+#!/usr/sbin/nft -f
+# Mooring loopback guard, loaded by mooring-loopback-guard.service (see that unit).
+#
+# Drops IPv4 packets addressed to 127.0.0.0/8 that arrive on any interface but lo. The table is
+# Mooring's own, so Docker and other firewalls leave it alone, and its hook runs before the raw
+# table (priority raw - 1). Loading is idempotent: the first two lines create the table if it is
+# missing and delete it, and the block defines it again, all in one transaction.
+add table ip mooring_loopback_guard
+delete table ip mooring_loopback_guard
+table ip mooring_loopback_guard {
+	chain prerouting {
+		type filter hook prerouting priority -301; policy accept;
+		iifname != "lo" ip daddr 127.0.0.0/8 counter drop
+	}
+}

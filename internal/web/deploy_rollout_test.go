@@ -21,6 +21,7 @@ import (
 	"github.com/daboss2003/mooring/internal/audit"
 	"github.com/daboss2003/mooring/internal/config"
 	"github.com/daboss2003/mooring/internal/definition"
+	"github.com/daboss2003/mooring/internal/docker"
 	"github.com/daboss2003/mooring/internal/dockerexec"
 	"github.com/daboss2003/mooring/internal/envstore"
 	"github.com/daboss2003/mooring/internal/gitstore"
@@ -276,7 +277,31 @@ func newPacedServer(t *testing.T, refs map[string]string, initial []monitor.Serv
 	sg.DeployWait, sg.RolloutBudget = rolloutDur(10*time.Millisecond), config.Duration(time.Second)
 	view := &fakeView{docker: docker, slug: "shop", hashes: hashes, imageIDs: ids, initial: initial}
 	e.srv.snapFn = view.snapshot
+	// The read plane lists what the current view shows (a test may wrap snapFn); a view that can't be read is a
+	// list that failed.
+	e.srv.containersFn = viewContainers(e.srv)
 	return &pacedDeployEnv{e: e, docker: docker}
+}
+
+// viewContainers lists every container as s's current view shows them (an error when it can't be read).
+func viewContainers(s *Server) containerLister {
+	return func(context.Context) ([]docker.Container, error) { return snapshotContainers(s.snapFn()) }
+}
+
+// snapshotContainers is the read plane's list of every container as snap shows them (an error when snap can't
+// be read).
+func snapshotContainers(snap *monitor.Snapshot) ([]docker.Container, error) {
+	if snap == nil || !snap.DockerOK || snap.ListFailed {
+		return nil, errors.New("docker: GET /containers/json?all=1: status 502")
+	}
+	var out []docker.Container
+	for _, app := range snap.Apps {
+		for _, c := range app.Services {
+			out = append(out, docker.Container{ID: c.ContainerID, State: c.State, ImageID: c.ImageID,
+				Labels: map[string]string{docker.LabelProject: app.Project, docker.LabelService: c.Service}})
+		}
+	}
+	return out, nil
 }
 
 // connect commits mooringYAML to the app's repo and stages it for deploy.
@@ -639,7 +664,7 @@ spec:
     source: generated
     services:
       cache:
-        image: redis:7
+        image: nginx:1.27
       db:
         image: postgres:16
 `
@@ -659,8 +684,8 @@ spec:
 		{"spec.scaling disables the dashboard policy", twoServices + "  scaling:\n    - {service: cache, enabled: false, min: 1, max: 3, per_replica_mem_mib: 64, per_replica_cpu_milli: 100}\n", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := newPacedServer(t, map[string]string{"cache": "redis:7", "db": "postgres:16"}, []monitor.ServiceStatus{
-				current("cache", "redis:7", 'a'), current("cache", "redis:7", 'b'), current("db", "postgres:16", 'c'),
+			p := newPacedServer(t, map[string]string{"cache": "nginx:1.27", "db": "postgres:16"}, []monitor.ServiceStatus{
+				current("cache", "nginx:1.27", 'a'), current("cache", "nginx:1.27", 'b'), current("db", "postgres:16", 'c'),
 			})
 			p.e.srv.scaling = scale.NewStore(p.e.srv.db)
 			if tc.policy {

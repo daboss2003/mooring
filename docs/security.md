@@ -41,6 +41,7 @@ The dashboard is the HTTP control plane. Every request passes these steps in thi
 | Loopback only | `bind_addr` (default `127.0.0.1:9000`) must be a loopback address. `config.yaml` is refused otherwise. |
 | No dashboard hostname by default | The edge serves the dashboard only when `admin.hostname` or `admin.subdomain` is set. Without it the dashboard is reached through an SSH tunnel. |
 | Separate listener for the edge | With a dashboard hostname, a second loopback listener (`admin.edge_listen`, default `127.0.0.1:9001`) receives the edge's requests. It must be loopback and differ from `bind_addr`. |
+| Edge listener takes loopback peers only | A request on `admin.edge_listen` whose TCP peer is not a loopback address gets `404`, before `X-Forwarded-For` is read, on every path. It writes an `allowlist_deny` audit event whose detail ends `; request on the edge listener not from loopback`. |
 | Timeouts and size caps | Header read 10s, request read 30s, response write 60s, idle 120s, headers 1 MiB. Sign-in bodies are capped at 64 KiB, webhook bodies at 1 MiB. |
 
 ### IP allowlist
@@ -55,6 +56,7 @@ The dashboard is the HTTP control plane. Every request passes these steps in thi
 | `trusted_proxies` limits | Each entry must be /24 or narrower (IPv4) and must not overlap `ip_allowlist`. `trust_proxy` with an empty list is refused. |
 | Second gate at the edge | For the dashboard hostname the edge matches `ip_allowlist` against the TCP peer of the client connection, then overwrites `X-Forwarded-For` with that peer. The dashboard checks the allowlist again on that value. `edge.trusted_proxies` does not apply to this route. |
 | Webhook paths at the edge | On the dashboard hostname the edge forwards, from any address, only a `POST` whose target is exactly `/webhook/<token>` or `/webhook/pr/<token>`. The token is 16 to 128 letters, digits, `-` or `_`. |
+| API deploys at the edge | On the dashboard hostname the edge also forwards a `POST` over HTTPS whose target is exactly `/api/v1/apps/<app>/deploy` (`<app>` matching `[a-z][a-z0-9-]{1,30}`, no query string) from an address inside the CIDRs of an active API token that holds a `deploy:write:<app>` scope, also when the address is outside `ip_allowlist`. The address is the TCP peer, also with `edge.trusted_proxies`. A range that admits every address is left out. Over `http://` this request is not forwarded to the dashboard. The dashboard then checks the token. See [API tokens](#api-tokens). |
 | Other targets at the edge | A query string, a trailing slash, a further segment, a percent-encoded character or another case (`/WEBHOOK/…`) does not match. From outside `ip_allowlist` it gets `404`. A blocked address gets `403` first; `http://` gets `308`. |
 | Webhook paths at the dashboard | From outside `ip_allowlist`, only `POST /webhook/<token>` and `POST /webhook/pr/<token>` pass, the token in the form Mooring issues: 43 letters, digits, `-` or `_`. The checks under [Git and webhooks](#git-and-webhooks) follow. |
 | Other paths at the dashboard | Another method, another case, a percent-encoded character, a trailing slash or a further segment gets `404` and an `allowlist_deny` event. |
@@ -71,14 +73,14 @@ Exemptions from the allowlist:
 |---|---|---|
 | `/healthz` | Liveness probe | Returns no data. No session is loaded |
 | `POST /webhook/<token>`, `POST /webhook/pr/<token>` | CI runners have no fixed address | See [Git and webhooks](#git-and-webhooks) |
-| `/api/v1/...` | A token may be bound to addresses outside `ip_allowlist` | The peer must be inside the CIDRs of at least one active token, then inside the presented token's own CIDRs. At the dashboard hostname the edge still admits only `ip_allowlist` addresses for these paths. See [API tokens](#api-tokens) |
+| `/api/v1/...` | A token may be bound to addresses outside `ip_allowlist` | The peer must be inside the CIDRs of at least one active token, then inside the presented token's own CIDRs. At the dashboard hostname the edge admits only `ip_allowlist` addresses for these paths, except `POST /api/v1/apps/<app>/deploy` from the CIDRs of active tokens with a `deploy:write` scope. See [API tokens](#api-tokens) |
 
 ### Sign-in
 
 | Protection | Mechanism |
 |---|---|
 | No registration or password reset | Operators exist only in `config.yaml` (`auth` and `users`). No dashboard route creates a user or changes a password. |
-| Password hashing | argon2id. `mooring hash-password` uses 8 MiB of memory, 2 iterations, 1 thread by default (`--memory-mib` raises the memory). All users must use the same cost. |
+| Password hashing | argon2id. `mooring hash-password` and `mooring config init` use 19 MiB of memory, 2 iterations, 1 thread (`--memory-mib` changes the memory). A hash made with another cost, such as the 8 MiB default before v0.38.0, keeps working. Every user's hash must have the owner's cost. |
 | No username probing | A sign-in for an unknown username verifies against a dummy hash of the same cost and returns the same message. |
 | Bounded verification | At most 2 password verifications run at once. A third waits up to 2s, then gets `503`. |
 | Lockout | 5 failures for one username from one address within 15 minutes lock that pair for 15 minutes. 50 failures for one username from any address within 1 hour lock the username for 30 minutes. |
@@ -96,6 +98,7 @@ Opt-in:
 | Cookie attributes | `HttpOnly`, `Secure`, `SameSite=Strict`, name prefix `__Host-` (default) or `__Secure-` with `cookie.base_path`. |
 | Timeouts | `session.idle_timeout` (default 10m) and `session.absolute_timeout` (default 12h). The status poll of an unfocused tab does not extend the idle timer. |
 | Revocation on any credential change | Mooring stores a fingerprint of every operator's username, password hash, TOTP secret and role. When it differs at start or at reload, all sessions are deleted. |
+| When the delete fails | The running process refuses every session created before the change. It logs `auth config changed, but the sessions from before it could not be deleted from the database; …` at level `ERROR` and writes a `sessions_revoke` audit event (outcome `error`, level `security`). The new fingerprint is stored only after a delete works, so the next start or reload deletes them. Mooring starts either way. |
 
 ### Roles
 
@@ -202,7 +205,7 @@ The Settings page and `sudo mooring settings` set the `config.yaml` keys listed 
 | Protection | Mechanism |
 |---|---|
 | Owner only | Every Settings route (the page, History, the export, each save, restore and restart) needs the `owner` role. Every state-changing one needs the CSRF check. The **Settings** link is shown to owners only. |
-| What stays in the file | The master key, the operators, `ip_allowlist`, the dashboard's proxy keys, `bind_addr`, the cookie, the dashboard hostname, the GitHub OAuth App, setup scripts, the edge mode, S3 credentials, DNS provider tokens and `settings_lock` are set only in `config.yaml` ([What stays in `config.yaml`](./settings.md#what-stays-in-configyaml)). A stored value for any of them is refused. |
+| What stays in the file | The master key, the operators, `ip_allowlist`, the dashboard's proxy keys, `bind_addr`, the cookie, the dashboard hostname, the GitHub OAuth App, setup scripts, the edge mode, the Caddy build pin (`edge.caddy_sha256`), S3 credentials, DNS provider tokens and `settings_lock` are set only in `config.yaml` ([What stays in `config.yaml`](./settings.md#what-stays-in-configyaml)). A stored value for any of them is refused. |
 | References, not credentials | A `dns01` block in the dashboard settings holds only the name of an `edge.dns01_credentials` entry of `config.yaml`. `edge.trusted_proxies` there is `[]` or `[cloudflare]`. No page, export or CLI output shows a DNS token. The page and its export show `alerting.dead_mans_url` as scheme and host only; `sudo mooring settings get` and `export` show it in full. |
 | Two tiers | Each key is `owner` or `security`. A change of a `security` key needs the owner's password and a 2FA code at every save, and is refused for an owner without two-factor sign-in. A wrong password or code counts toward the sign-in lockout and is audited at level `security`. |
 | Checked as at start | A save, a restore and every `mooring settings` write are refused unless `config.yaml` with the new settings passes the checks `mooring serve` runs at start. A dashboard value is also held to the [limits added in v0.37.0](./host-file.md#limits-added-in-v0370), which a value in `config.yaml` breaks only with a warning. A dashboard value that `config.yaml` overrides is checked too. |
@@ -248,14 +251,33 @@ Mooring reads container state through a socket proxy and changes containers by r
 
 | Protection | Mechanism |
 |---|---|
-| Read-only API | The monitor, log streams and container discovery use `docker-socket-proxy` on `127.0.0.1:2375`. Only `CONTAINERS`, `INFO` and `VERSION` are enabled. `POST`, `EXEC`, `IMAGES`, `VOLUMES`, `NETWORKS`, `BUILD` and the rest are `0`. |
+| Read-only API | The monitor, log streams and container discovery use `docker-socket-proxy` on `127.0.0.1:2375`. Only `CONTAINERS`, `INFO` and `VERSION` are enabled. `EVENTS`, `PING`, `POST`, `EXEC`, `IMAGES`, `VOLUMES`, `NETWORKS`, `BUILD` and the rest are `0`. |
 | Loopback | The proxy publishes on `127.0.0.1` only. `docker.proxy_addr` must be a loopback address. |
 | Container settings | Image pinned by digest, `cap_drop: ALL`, `no-new-privileges`, the Docker socket mounted read-only. |
 | Protected from actions | The proxy's compose project (`mooring-socket-proxy`) and `mooring-ntfy` are excluded from lifecycle actions, self-healing, scaling and git deploys. |
 
 The proxy container's root filesystem is writable. The image writes its HAProxy config at start.
 
-With `docker.external_proxy: true` Mooring does not start the proxy and uses the endpoint at `docker.proxy_addr`.
+With `docker.external_proxy: true` Mooring does not start the proxy and uses the endpoint at `docker.proxy_addr`. The packages install a reference compose file with the same service as the proxy Mooring starts: `/usr/share/mooring/socket-proxy/docker-compose.yml`.
+
+The proxy container is recreated once at the first start of v0.38.0, which added `EVENTS: "0"` and `PING: "0"`.
+
+### Loopback guard
+
+With Docker's userland proxy off (`"userland-proxy": false` in `/etc/docker/daemon.json`), Docker sets `route_localnet=1` on its bridge interfaces. A container that runs as root, or a build step, can then send packets to `127.0.0.1` on the server and reach services bound to the server's loopback address, such as the dashboard on `bind_addr` and `admin.edge_listen`.
+
+| Protection | Mechanism |
+|---|---|
+| Rule | An nftables rule drops IPv4 packets addressed to `127.0.0.0/8` that arrive on an interface other than `lo`. It is in its own table, `ip mooring_loopback_guard`, hooked at `prerouting` with priority `-301`, before Docker's rules. The server still reaches its own `127.0.0.1` services and ports published on `127.0.0.1`. |
+| Unit | `mooring-loopback-guard.service` loads `/usr/share/mooring/loopback-guard.nft` at boot, before Docker and Mooring start, and again when `nftables.service` is restarted or reloaded. Loading it again replaces the table; it never adds a second rule. |
+| Turned on by | The package, at install and at every upgrade, when systemd runs and `nft` is installed: `systemctl enable`, then `systemctl reload-or-restart`. `sudo mooring setup --yes` does the same on every server with systemd, with or without `apt`, and installs `nftables` with `apt-get` when `nft` is missing and `mooring-loopback-guard.service` is installed. Without the unit setup installs no `nftables`, and its loopback guard step warns `mooring-loopback-guard.service isn't installed: …`. See [Run setup](./installation.md#run-setup). |
+| When it can't load | The package and setup print a warning and leave the unit disabled (`systemctl disable --now`). The package install and the rest of setup go on. Without `nft` the package prints `mooring: nftables is not installed; run sudo mooring setup --yes to install it and turn on the loopback guard` (on a server without `apt-get`, such as an RPM install: `mooring: nftables is not installed; install the nftables package, then run sudo mooring setup --yes to turn on the loopback guard`), and a package upgrade disables a guard that was enabled; when the rule does not load, `mooring: the loopback guard could not load its rule; see sudo mooring doctor`. Doctor's `loopback guard` line says why the rule is not loaded. |
+| Checked by | The `loopback guard` line of `sudo mooring doctor`. It also lists the interfaces that have `route_localnet=1`. Reading the rule needs root. The rule counts as loaded only when the drop rule is the first rule of a chain of the table on the `prerouting` hook at priority `-301` (`raw - 1`); a table changed by hand otherwise counts as not loaded. A rule that isn't loaded is `✗`, or `!` while no interface has `route_localnet=1` ([the loopback guard line](./cli.md#mooring-doctor)). When systemd runs but `systemctl` can't read the unit's state (without root it needs D-Bus), the line is skipped without root; as root doctor reads the rule, `✓` when it is loaded and `!` otherwise. Without systemd (no `/run/systemd/system`) the line is skipped while no interface has `route_localnet=1`; otherwise it is `!` with the command that loads the rule by hand, `sudo nft -f /usr/share/mooring/loopback-guard.nft` (after installing the `nftables` package when `nft` is missing), or `✓` when doctor runs as root and finds the rule loaded. |
+| With the userland proxy on | Docker does not set `route_localnet`, the kernel drops such packets itself, and the rule changes nothing. |
+| Turning it off | Mask the unit: `sudo systemctl mask --now mooring-loopback-guard`. The package and setup leave a masked unit off, and turn a disabled one on again at the next upgrade or setup run. Setup lists the step as `skipped: mooring-loopback-guard is masked (turned off by the operator); unmask it to turn it on`, and doctor shows `!` with the command that puts it back. To turn it back on: `sudo systemctl unmask mooring-loopback-guard && sudo mooring setup --yes`. |
+| Removed with the package | Removing the package disables and stops the unit. When systemd runs the system, it also deletes the table; inside a chroot the table is left alone. |
+
+Known limit: starting `nftables.service` while the guard is loaded removes the guard's table (and Docker's). The unit stays active. `sudo mooring doctor`, run as root, reports the missing rule; `sudo systemctl restart mooring-loopback-guard` loads it again.
 
 ### Docker commands
 
@@ -295,7 +317,7 @@ Docker resolves a bind source on the server each time it starts a container, and
 - `compose_validation.mode: review` does not change the start check.
 - Mooring's own projects (`mooring-socket-proxy`, `mooring-ntfy`) are not checked.
 
-Before a deploy writes anything into the run dir, it stops each running container of the app that conflicts in this way with the new release. A conflicting container that is already stopped but has a restart policy is left stopped. When the deploy ends before it starts the new release's services, or its release command fails, the containers it stopped are started again, each through the start check. Once it has started the new release's services, whatever the outcome, it removes each of these containers that still exists and is not running. For these starts and removals the end of the deploy waits up to 15 minutes for the docker slot. When the slot stays busy that long, the containers stay stopped and unchecked, and the deploy log and Mooring's log say so. See [what a deploy does](./gitops.md#what-a-deploy-does).
+Before a deploy writes anything into the run dir, it stops each running container of the app that conflicts in this way with the new release. A conflicting container that is already stopped but has a restart policy is left stopped. When the deploy ends before it starts the new release's services, its release command fails, or a paced start starts none of them, the containers it stopped are started again, each through the start check. Once it has started the new release's services, whatever the outcome, it removes each of these containers that still exists and is not running. A paced start that started none counts as started when a failed start left a container of the new release; the deploy reads the app's containers from Docker to tell, not from the dashboard's container view. When it can't read them, the containers it stopped are still started again through the start check, which refuses while the app's containers can't be read ([when a deploy fails](./gitops.md#when-a-deploy-fails)). For these starts and removals the end of the deploy waits up to 15 minutes for the docker slot. When the slot stays busy that long, the containers stay stopped and unchecked, and the deploy log and Mooring's log say so. See [what a deploy does](./gitops.md#what-a-deploy-does).
 
 From the stop step until the deploy ends, an operator's **Start**, **Restart** and **Redeploy** of the app are refused (`409`), and a paced one stops before its next start. **Stop** is never refused.
 
@@ -310,6 +332,7 @@ Known limit: Docker's own restart policy (`restart: always`, `on-failure`, `unle
 | No operator compose | Mooring generates the compose file from `mooring.yaml`. A `docker-compose.yml` in the repository is ignored and never written into the run dir. There is no field for raw compose. |
 | Compose file out of reach | The file is `<data_dir>/compose/<slug>/docker-compose.yml`, `0600` in `0700` folders. No bind source may reach `data_dir`. Every compose command takes the file and the project directory from the app's name, never from container labels. |
 | Unknown keys refused | `mooring.yaml` is decoded strictly. An unknown key at any level fails validation. Keys such as `privileged`, `cap_add`, `devices` and `network_mode` do not exist in the schema. |
+| No raw sockets | Every generated service, scheduled task, release job and PR preview service runs with `cap_drop: [NET_RAW]`, unless the service sets `net_raw: true` ([`net_raw`](./definition-file.md#services)). Without `NET_RAW` a container can't capture packets or send crafted or spoofed packets (ARP, ICMP) on the app's network. |
 | Validator on the generated file | Before every deploy the generated compose is checked. The file is parsed first; each value is then filled in on its own, as docker compose does. A multi-document file is refused. |
 | Tags and repeated keys | An explicit YAML tag (`!!binary`, `!!int`, `!reset`, `!override`, …) and a key written twice in one mapping are refused before any other check. Generated compose has neither. |
 | Env values are content | An env value can hold any text except a NUL byte: YAML syntax, `#`, quotes, `---`, tabs. It reaches the container unchanged and cannot add a key, a list entry, a comment or a second document to the compose file. |
@@ -330,7 +353,8 @@ What the validator accepts:
 | Part | Accepted |
 |---|---|
 | Top-level keys | `name`, `services`, `volumes`, `version`, and keys starting with `x-`. |
-| Service keys | `image`, `build`, `restart`, `ports`, `volumes`, `environment`, `command`, `healthcheck`, `depends_on`, `mem_limit`, `mem_reservation`, `stop_grace_period`, `ulimits`, `cpus`, `scale`, `shm_size`, `profiles`. |
+| Service keys | `image`, `build`, `restart`, `ports`, `volumes`, `environment`, `command`, `healthcheck`, `depends_on`, `mem_limit`, `mem_reservation`, `stop_grace_period`, `ulimits`, `cpus`, `scale`, `shm_size`, `profiles`, `cap_drop`. |
+| `cap_drop` | Exactly `[NET_RAW]`, written out, not through a variable. Anything else gets `cap_drop must be [NET_RAW], the form Mooring writes (net_raw: true in mooring.yaml keeps NET_RAW)`. `cap_add` is refused. |
 | `build` | `context: .` and `dockerfile: .mooring/Dockerfile.<service>`. No other option. |
 | Long-form volume | `type` (`bind` or `volume`), `source`, `target`, `read_only`. |
 | Short-form volume | `source:target`, `source:target:ro` or `source:target:rw`. A one-letter name before `:` is refused. |
@@ -377,15 +401,18 @@ The edge is a Caddy process that Mooring starts and configures. Mooring renders 
 
 | Protection | Mechanism |
 |---|---|
-| Recorded Caddy builds | Mooring records the SHA-256 of each Caddy build it installs, under an HMAC keyed from `encryption_key`, and does not run an unrecorded file at `<data_dir>/bin/caddy`. A process that can write files under `data_dir` without the key cannot make the edge run its binary. The download itself is protected by TLS only, and the system `caddy` package is not checked. See [Edge certificates](./edge-certificates.md#the-record-of-installed-builds). |
+| Recorded Caddy builds | Mooring records the SHA-256 of each Caddy build it installs, under an HMAC keyed from `encryption_key`, and does not run an unrecorded file at `<data_dir>/bin/caddy`. A process that can write files under `data_dir` without the key cannot make the edge run its binary. The download itself is protected by TLS only unless `edge.caddy_sha256` is set (opt-in, below), and the system `caddy` package is not checked. See [Edge certificates](./edge-certificates.md#the-record-of-installed-builds). |
 | No operator Caddy config | There is no Caddyfile, no raw config field and no snippet mechanism. Routes come from `mooring.yaml` and from `config.yaml`. |
 | Admin API not routable | `admin.listen` must be a unix socket (default `/run/mooring/caddy-admin.sock`, in a `0700` directory) or `127.0.0.1:2019`. The config sets `enforce_origin` with loopback origins. |
 | Only configured hostnames | Certificates are requested only for hostnames of stored routes, certificate bindings and the dashboard hostname. On-demand TLS is not rendered. A request for an unknown hostname gets `404`. |
 | Upstream checks | A route's upstream may not use port 9000, 2019 or 2375, a loopback, link-local or unspecified address, or `localhost`. Checked when the route is stored and again at render. |
 | Container addresses only | The edge dials the addresses of the app's running containers, read through the socket proxy. A service name is never handed to Caddy. A route with no running container answers `503`. |
-| One owner per hostname | A deploy fails when one of its hostnames belongs to another app. |
+| One owner per hostname | A deploy fails when a route's hostname and path belong to another app, when a route's hostname is the dashboard hostname, when a hostname new to the app's routes is a cert binding of another app, when a catch-all new to the app would serve another app's cert binding (one label below its base domain) on a hostname that app does not route itself, and when a cert binding's hostname is the dashboard hostname, one another app routes or binds, or one another app's catch-all serves and the app does not route itself (at a deploy, in the `mooring.yaml` deployed). These refusals, and those of scaling entries and the `ops_interface` block, come before the build. Cert binding hostnames are compared in any case, with one trailing dot ignored. An app's own routes must differ in hostname or path. |
+| Cert binding keys | A cert binding copies the hostname's certificate and private key into the app. The check above runs again before every copy, at deploy and at the hourly renewal. A refused binding gets no copy, and the copy made earlier is removed ([Certificates for app containers](./edge-certificates.md#certificates-for-app-containers)). A binding deleted on the dashboard, or dropped from `mooring.yaml` (removed by the deploy before it builds), loses its copy too: `tls.crt` and `tls.key` are removed with its row, never through a symbolic link; a dashboard delete removes the copy also when the binding has no row. A deploy that fails while no container of its version may run removes the rows and copies of the bindings it added, except those that had a row before it, and gives each row it keeps its values from before the deploy back (a changed `ca`, say); once a container of its version may run, they stay. A paced start whose failed start left a container of the new release, or that can't read the app's containers, counts as one that may run. A row that can't be written, or a failure to record that the deploy wrote them, fails the deploy before the build, and the rows it wrote are put back as they were, with no copy made. The hourly renewal copies a binding only while it has its row, and removes the copy of a binding of the stored `mooring.yaml` without one (`critical` `cert_binding_not_copied`). The first start of v0.38.0 writes the missing row of each binding of a stored `mooring.yaml` that a deploy would accept and the store does not refuse, without copying a key; an app whose stored `mooring.yaml` could not be read then gets its rows at the first later start at which it reads. An app a v0.38.0 deploy registered is never registered by it again, also when its first run has not finished, so a binding that deploy removed is not written back. It makes its copies under the git lock, taken without waiting, so a deploy or dashboard change can't remove a binding between the renewal's read and its copy; while the lock is busy, the rest of that hourly check copies nothing. |
+| Hostnames left out | The edge serves no route and requests no certificate for a hostname that is the dashboard hostname, or whose `ca` is not in `edge.cas`. The dashboard hostname keeps working. An `edge_route_not_served` alert (`critical`) names each one ([Hostnames the edge leaves out](./edge-and-tls.md#hostnames-the-edge-leaves-out)). |
 | Rejected config changes nothing | A render that fails validation is not sent. A config Caddy rejects leaves the running config in place. |
 | Dashboard route | Rendered only with a dashboard hostname, with the allowlist matcher described under [IP allowlist](#ip-allowlist). Its upstream is fixed to `admin.edge_listen`. |
+| API deploy route | On the dashboard hostname, only `POST /api/v1/apps/<app>/deploy` over HTTPS, from the CIDRs of active tokens with a `deploy:write` scope, matched on the TCP peer. Placed after the block list. Not rendered while no such token exists, and not in the configuration a newly started Caddy boots on: the first refresh adds it. |
 | HTTP redirected | An `http://` request for an app route or the dashboard hostname gets a `308` redirect to `https://`, except a request for exactly `/.well-known/acme-challenge/<token>` and on a route with `redirect_http: false`. `Strict-Transport-Security` (`hsts: true`) is sent on HTTPS responses only. |
 | Catch-all routes | A `subdomain: "*"` route needs `catch_all: true` on its base domain in `config.yaml` and a DNS-01 wildcard. One per base domain. |
 | PR previews | A preview's routes are forced onto the base app's base domain. Custom hostnames, certificate bindings, L4 routes and published host ports from the pull request are dropped. |
@@ -397,6 +424,7 @@ Opt-in:
 
 - `edge.trusted_proxies` with `edge.client_ip_header`: take the client address from a header when the TCP peer is a listed proxy or CDN. Applies to app routes and the block list, not to the dashboard route. See [Proxies and load balancing](./edge-proxies-and-load-balancing.md).
 - `edge.l4_nginx_digest`: the L4 load balancer's `nginx` binary is started only when its SHA-256 equals this value.
+- `edge.caddy_sha256`: every Caddy build Mooring downloads (setup, the DNS plugin install at start, the build refresh) must have this SHA-256; another build is deleted before it runs and the current Caddy stays in use ([Pin the download](./edge-certificates.md#pin-the-download)).
 - The block list and automated blocking. See [Security monitoring](#security-monitoring).
 
 With `edge.mode: external` Mooring starts no edge. `trust_proxy` and a specific `trusted_proxies` entry are then required.
@@ -409,13 +437,16 @@ A connected repository is treated as hostile input.
 
 | Protection | Mechanism |
 |---|---|
-| Remote URL | `https` or `ssh` only. No credentials in the URL. `localhost` and literal loopback or link-local addresses are refused. |
+| Remote URL | `https` or `ssh` only. No credentials in the URL. Leading and trailing spaces are removed; a URL that then starts with `-` gets `repo URL must not start with "-"`, and one with a whitespace or control character inside it gets `repo URL must not contain spaces or control characters (write a space in the path as %20)`, or, in the scp form (`git@host:path`, which git sends as written), `repo URL must not contain spaces or control characters (for a path with a space, write it as ssh://user@host/path with the space as %20)`. A percent-encoded control character (`%00` to `%1F`, `%7F`) anywhere, in every form, gets `repo URL must not contain a percent-encoded control character (%00 to %1F, or %7F)`. In an `https://` or `ssh://` URL (git decodes `%XX` in an `ssh://` URL's user and host before it passes them to ssh), a user or host that starts with `-` once decoded (from the start of the part after `://`, or after any `@` in it, `%40` included, inside brackets too) gets `repo URL user or host must not start with "-" (also when percent-encoded as %2D)`. Git gets the URL after `--`, never as an option. `localhost` and literal loopback or link-local addresses are refused. The host is an IP address, or a DNS name of letters, digits and `-` in dot-separated labels whose last label starts with a letter: each label 1 to 63 characters, not starting or ending with `-`, the name at most 253 characters, no trailing dot. Numeric forms such as `127.1`, `2130706433` or `0x7f000001`, underscores, and names that are not ASCII (write them in their `xn--` form) get `repo URL host must be a DNS name (letters, digits and hyphens, dot-separated) or an IP address`. An IPv6 address goes in brackets, in the `ssh://` and `https://` forms and in the scp form (`git@[2001:db8::1]:owner/repo.git`), and gets the same address checks. Brackets that hold anything but an IPv6 address get `repo URL host in brackets must be an IPv6 address, as in git@[2001:db8::1]:owner/repo.git`; an IPv6 zone (`%eth0`) in any form gets `repo URL host must not name an IPv6 zone (%…)`. The rule is checked again before every fetch of a stored URL. |
+| Host checked before every fetch | Before every fetch the host is resolved. The fetch is refused when any address is loopback, link-local (`169.254.169.254` included), multicast or unspecified: `git: the repo host resolves to a loopback address (127.0.0.1); Mooring doesn't fetch from loopback, link-local or metadata addresses`. A name that does not resolve is refused: `git: could not resolve the repo host — check the repo URL and the server's DNS`. When the fetch's deadline or a cancel comes during this lookup, the fetch fails with `git: fetch timed out` or `git: fetch cancelled`. Private addresses are allowed. |
+| Fetch pinned to the checked addresses | A fetch connects only to the checked addresses: at most 8, in the order the resolver returned them. HTTPS: every fetch passes all of them to git (`http.curloptResolve`); git 2.37 or later tries them in order (Ubuntu 24.04 ships 2.43). Older git ignores the setting, and curl resolves the name itself after Mooring's check (Ubuntu 22.04 ships 2.34 and is not pinned). SSH connects to one address per attempt, with a 20-second connect timeout, and tries the next address only when the last line of ssh's own log (`ssh -E`) is ssh's failure to connect to that address (connection refused, timed out, no route to host, network unreachable), at most 4 addresses. Git's stderr, which carries the server's messages, is not read for this. A host key, authentication or repository error ends the fetch at that address. The host key is checked under the host name (`[host]:port` on a port other than 22, the form `ssh-keyscan -p` writes). |
 | No config or hooks | Every `git` command runs with the system and global config disabled and `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `core.symlinks=false`, `protocol.ext.allow=never`, `protocol.file.allow=never`, `submodule.recurse=false`, LFS smudge disabled. |
 | No worktree | Files are read from the object store with `git cat-file` at a full commit sha. Diffs use `--no-textconv --no-ext-diff`. Symlink and submodule entries are refused when a file is read. |
 | Credentials | An HTTPS token is passed through an askpass helper, an SSH key through `GIT_SSH_COMMAND` with `StrictHostKeyChecking=yes` and a stored `known_hosts`. Neither appears in a command argument. |
 | Fetch only | Mooring never pushes. |
 | Commit pinning | A deploy from the dashboard names a 40-character sha that must still equal the fetched commit. A rewritten history (force-push) is never deployed automatically. |
-| One at a time | One fetch or deploy runs at a time across all apps. A fetch is capped at 90s. |
+| One at a time | One fetch or deploy runs at a time across all apps. A fetch is capped at 90s. A fetch or checkout that reaches its deadline or is cancelled has git and every process in its process group killed, and returns within about 5 seconds, also when a process git started holds its output open. The fetch fails with `git: fetch timed out` or `git: fetch cancelled`. |
+| Stale lock retry | When git's own stderr has git's lock error (another git process seems to be running, or a `*.lock` file exists), Mooring removes the clone's top-level `*.lock` files and the locks of its staged and deployed refs, and fetches once more. Fetches run one at a time, so no live git command holds them. ssh's own log (`ssh -E`), which can hold any line the server sends in its disconnect message, is not read for this. |
 
 ### Push webhook
 
@@ -439,6 +470,9 @@ What a valid webhook call does: it fetches the app's configured branch. If `auto
 | Protection | Mechanism |
 |---|---|
 | Signature | GitHub's `X-Hub-Signature-256` over the raw body, under the app's signing secret. |
+| Freshness | A `pull_request` event's `pull_request.updated_at` must be at most 5 minutes old, at most 60 seconds ahead of the server's clock, and not before the Mooring process started. A missing or unreadable `updated_at` is refused too. Answered `401`. A `closed` event is not checked for freshness: it is accepted whatever its age, also across a restart. |
+| Repository | The event's `repository.full_name` and `pull_request.base.repo.full_name` must both equal the owner and name in the app's repository URL, in any case, a trailing `.git` in the URL ignored. The head repository is not compared, so pull requests from forks work. A repository URL without an owner and name refuses every event: `422` `the app's repo URL has no GitHub owner/name — update it in Mooring`. Another repository is answered `422` `the pull request is not for this app's repository — if the repository was renamed or transferred, update the app's repo URL in Mooring`. |
+| Replay | The same signed body is accepted once. A second delivery answers `409` `replay rejected`. A copy of a `closed` event is refused only within 6 minutes of the accepted one; a later copy removes that pull request's preview again. |
 | Rate limit | 30 correctly signed calls per minute per webhook. A wrong signature answers `401` before the limit is counted. |
 | Limits | 10 live previews per app. A preview is removed when the pull request closes, or after 14 days. |
 | Secrets | A preview does not receive the base app's secret values. Generated secrets are created for the preview at its first deploy. At each push the preview keeps only the secrets the pull request's `mooring.yaml` declares or uses, and removes the others ([previews](./config-files-and-secrets.md#previews)). A base app variable with the name of a kept secret is not copied. A preview keeps the last 3 versions of its env values. |
@@ -458,8 +492,9 @@ A preview builds and runs code from the pull request on the server. Turn preview
 | Denials of a valid token | A request outside the token's scopes or CIDRs writes an `api_request` audit event at most once per token and kind (scope, CIDR) every 5 minutes. |
 | No cookies | A request to `/api/v1` that carries a session cookie is refused. |
 | Deploy scope | `POST /api/v1/apps/<app>/deploy` fetches the configured branch and deploys its head. The caller cannot name a commit. A rewritten history is refused, and so is an app whose automatic deploys were paused by a rollback. |
+| Deploys through the edge | The CIDRs of active tokens that hold a `deploy:write:<app>` scope reach `POST /api/v1/apps/<app>/deploy` on the dashboard hostname, also from outside `ip_allowlist` ([IP allowlist](#ip-allowlist)). Tokens with only read scopes add nothing at the edge. `sudo mooring doctor` lists the ranges on its `api deploy` line. |
 
-The allowlist reads the active tokens' CIDRs every 2 minutes, at a reload and at a restart. A token created or revoked with the CLI is in or out of the allowlist within 2 minutes, or at once after `sudo systemctl reload mooring`. A token revoked in the dashboard leaves it at once. A revoked token is rejected on its next request in every case. See [API](./api.md).
+The allowlist reads the active tokens' CIDRs every 2 minutes, at a reload and at a restart. A token created or revoked with the CLI is in or out of the allowlist within 2 minutes, or at once after `sudo systemctl reload mooring`. A token revoked in the dashboard leaves it at once. The edge's API deploy route follows the deploy-scoped tokens on the same schedule, and at once after a revoke in the dashboard or an app delete; the edge config is written again when its ranges change. A revoked token is rejected on its next request in every case. See [API](./api.md).
 
 ## Outbound requests
 
@@ -470,6 +505,7 @@ Mooring makes outbound requests to addresses that an app or an operator supplies
 | App ops interface probes: destination | The base URL is set by the operator and may not be loopback, link-local or a control port (9000, 2019, 2375). The app can supply only a relative path matching `^/[A-Za-z0-9._/-]{0,128}$`. |
 | App ops interface probes: connection | Each connection re-checks the resolved address and refuses loopback, link-local, multicast and unspecified addresses. Redirects are not followed. Responses are capped at 1 MiB. |
 | Alert channels (webhook, Slack, Discord, Telegram, ntfy) and the heartbeat URL | The connection is refused when the resolved address is loopback, link-local or unspecified. Redirects are not followed. Private addresses are allowed. |
+| SMTP and Gmail alert channels | The same rule, on the address the connection is made to after DNS: `alert: refusing to deliver to a loopback/link-local address (smtp host <host>)`. There is no exception for a relay on the server itself. TLS is required (implicit on 465, STARTTLS otherwise). Connecting may take 10 seconds, the whole exchange 30 seconds. |
 | Managed ntfy channel | Dials loopback only. |
 | Threat-intelligence and GeoIP feeds | HTTPS to a fixed list of host names. Every resolved address must be public. No proxy, no redirects. |
 | Git remotes | See [Git](#git). |
@@ -479,7 +515,6 @@ These clients have no address guard and connect to what the operator configured 
 | Client | Destination |
 |---|---|
 | S3 (backups, security-log archive) | `backups.s3.endpoint` and the archive endpoint |
-| SMTP and Gmail alert channels | The channel's host and port. TLS is required (implicit on 465, STARTTLS otherwise). |
 | Update check | `api.github.com` |
 | GitHub sign-in for repositories | `github.com` and `api.github.com` |
 | Caddy build download (DNS-01 plugins) | `caddyserver.com`, HTTPS only |
@@ -602,9 +637,13 @@ sha256sum --check --ignore-missing checksums.txt
 - App containers share the Docker daemon and its networks with each other. Mooring does not add network policy between apps.
 - Caddy and `nginx` run in the same unit and as the same user as Mooring.
 - There is no outbound network filter by default. A flaw in an outbound client is limited only by that client's own checks.
-- Base images of generated Dockerfiles and the volume backup helper image (`busybox:1.36`) are referenced by tag.
+- Base images of generated Dockerfiles are referenced by tag. The helper image of volume backups and of the volume-owner fix is pinned by digest (`busybox:1.36@sha256:73aaf090…`).
+- A git fetch over HTTPS is pinned to the checked addresses only with git 2.37 or later. A redirect from the git server to another host is not checked.
+- ssh writes some fields the SSH server sends into its own log as they arrive. A hostile server can end that log with a line that looks like ssh's failure to connect, and the fetch then tries the next checked address of the same name.
+- Git's stderr carries what the git server prints: its `remote: ` lines, and over SSH the server's own stderr, unprefixed. A hostile server can print git's lock error there, and Mooring then removes the clone's lock files and fetches once more.
+- A `closed` pull request event has no time window: a copy of a signed `closed` event, sent again more than 6 minutes after it was accepted or after a restart, removes that pull request's preview again.
 - The webhook nonce cache is in memory and is empty after a restart. A push webhook call signed before the Mooring process started is refused; a call signed in the second of the start is accepted.
-- The default argon2id memory cost is 8 MiB, chosen for small servers. Raise it with `mooring hash-password --memory-mib`.
+- Password hashes made by `mooring hash-password` and `mooring config init` use 19 MiB of memory. Raise it with `--memory-mib`. API token secrets are 32 random bytes and are hashed with 8 MiB.
 - Mooring manages one server. There is no failover and no second copy of the control plane.
 - `compose_validation.mode: review` and `MOORING_DEV_INSECURE_PERMS=1` each turn off a check described on this page.
 - The integrity check of the dashboard settings detects a changed version, not a removed one. Someone who can write `mooring.db` can delete the newest versions, and the newest one left that verifies is then in force.

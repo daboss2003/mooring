@@ -133,8 +133,9 @@ func (s *ConfigStore) Get(project string) (Config, bool, error) {
 	return c, true, nil
 }
 
-// Set upserts an app's ops config, encrypting a provided secret.
-func (s *ConfigStore) Set(project string, in SetInput) error {
+// ValidateSetInput is Set's check of in, which writes nothing: the base URL (only when enabling), the
+// ops mode, base_path, the secret header name and the length of a replacement secret.
+func ValidateSetInput(in SetInput) error {
 	// Validate the base URL only when enabling ops, so disabling/clearing always
 	// succeeds even if the base_url field is blank or stale (review #6).
 	if in.Enabled {
@@ -142,25 +143,36 @@ func (s *ConfigStore) Set(project string, in SetInput) error {
 			return err
 		}
 	}
+	if in.OpsMode != "" && !validOpsModes[in.OpsMode] {
+		return errors.New("ops_mode must be auto, rich, or basic")
+	}
+	// The canonical §4.1 grammar, on the value Set stores (review #4).
+	if basePath := strings.TrimRight(strings.TrimSpace(in.BasePath), "/"); basePath != "" && !opsclient.ValidateRelPath(basePath) {
+		return errors.New("base_path must be a relative path like /ops")
+	}
+	if header := strings.TrimSpace(in.SecretHeader); header != "" && !opsclient.ValidHeaderName(header) {
+		return errors.New("secret header name must match [A-Za-z0-9-], 1-64 chars (e.g. X-Ops-Secret)")
+	}
+	if in.NewSecret != nil && *in.NewSecret != "" && len(*in.NewSecret) < minSecretLen {
+		return errors.New("shared secret must be at least 16 characters")
+	}
+	return nil
+}
+
+// Set upserts an app's ops config, encrypting a provided secret.
+func (s *ConfigStore) Set(project string, in SetInput) error {
+	if err := ValidateSetInput(in); err != nil {
+		return err
+	}
 	if in.OpsMode == "" {
 		in.OpsMode = "auto"
-	}
-	if !validOpsModes[in.OpsMode] {
-		return errors.New("ops_mode must be auto, rich, or basic")
 	}
 	if in.Adapter == "" {
 		in.Adapter = "ops.v1"
 	}
-	// Normalize + validate base_path against the canonical §4.1 grammar so the
-	// stored value is exactly what the prober will use (review #4).
+	// Normalized so the stored value is exactly what the prober will use (review #4).
 	basePath := strings.TrimRight(strings.TrimSpace(in.BasePath), "/")
-	if basePath != "" && !opsclient.ValidateRelPath(basePath) {
-		return errors.New("base_path must be a relative path like /ops")
-	}
 	header := strings.TrimSpace(in.SecretHeader)
-	if header != "" && !opsclient.ValidHeaderName(header) {
-		return errors.New("secret header name must match [A-Za-z0-9-], 1-64 chars (e.g. X-Ops-Secret)")
-	}
 
 	now := time.Now().Unix()
 	enabled := 0
@@ -180,10 +192,7 @@ func (s *ConfigStore) Set(project string, in SetInput) error {
 		secretEnc = existing
 	case *in.NewSecret == "": // clear
 		secretEnc = nil
-	default: // replace
-		if len(*in.NewSecret) < minSecretLen {
-			return errors.New("shared secret must be at least 16 characters")
-		}
+	default: // replace (ValidateSetInput checked its length)
 		ct, err := s.cipher.Seal([]byte(*in.NewSecret))
 		if err != nil {
 			return err

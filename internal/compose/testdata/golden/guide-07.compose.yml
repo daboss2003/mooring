@@ -4,7 +4,11 @@ services:
         image: ghcr.io/example/shop-api:1.4.0
         mem_limit: 512m
         stop_grace_period: 30s
+        cap_drop:
+            - NET_RAW
     worker:
         image: ghcr.io/example/shop-worker:1.4.0
         cpus: 0.5
         scale: 2
+        cap_drop:
+            - NET_RAW

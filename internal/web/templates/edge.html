@@ -11,6 +11,29 @@
   {{if .Reason}}<div class="error" role="alert">Edge not owned on this host: {{.Reason}}. Routes apply once the edge is up.</div>{{end}}
   {{range .Dark}}<div class="error" role="alert">Catch-all <code>*.{{.Apex}}</code> serves no certificate — every name it catches fails TLS: {{.Cause}}</div>{{end}}
 
+  {{if .NotServed}}
+  <section class="panel">
+    <h2>Not served</h2>
+    <p class="muted">The edge leaves these hostnames out. A route on one gets no traffic and no certificate; a cert binding
+      gets no certificate. Each one raises an <code>edge_route_not_served</code> alert.</p>
+    <div class="table-scroll"><table class="grid">
+      <thead><tr><th>Hostname</th><th>App</th><th>Reason</th><th>Fix</th></tr></thead>
+      <tbody>
+        {{range .NotServed}}
+        <tr>
+          <td class="mono">{{.Hostname}}{{if .CertOnly}} <span class="muted">(cert binding)</span>{{end}}</td>
+          <td class="mono">{{if .AppID}}{{.AppID}}{{else}}—{{end}}</td>
+          <td>{{.Reason}}</td>
+          <td>{{if eq .Fix "ca"}}Add the CA back to config.yaml <code>edge.cas</code> and restart Mooring, or change the {{if .CertOnly}}cert binding{{else}}route{{end}}'s <code>ca</code> and deploy.
+            {{- else if eq .Fix "dashboard"}}Pick another hostname for the {{if .CertOnly}}cert binding{{else}}route{{end}} and deploy, or move the dashboard hostname back.
+            {{- else}}—{{end}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table></div>
+  </section>
+  {{end}}
+
   <section class="panel">
     <h2>Routes</h2>
     {{if .Routes}}

@@ -2,8 +2,10 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/daboss2003/mooring/internal/audit"
 	"github.com/daboss2003/mooring/internal/config"
 	"github.com/daboss2003/mooring/internal/definition"
+	"github.com/daboss2003/mooring/internal/docker"
 	"github.com/daboss2003/mooring/internal/dockerexec"
 	"github.com/daboss2003/mooring/internal/monitor"
 	"github.com/daboss2003/mooring/internal/selfheal"
@@ -46,6 +49,11 @@ type deployRollout struct {
 type deployRolloutResult struct {
 	steps    []string // the services it started or tried to, in order
 	problems []rolloutProblem
+	// before holds the ids of the app's containers as the read plane listed them just before the first start
+	// (appContainerIDs; nil when that read failed, beforeErr says why): a container it lacks was created by the
+	// rollout (failedStartsLeftContainers).
+	before    map[string]bool
+	beforeErr error
 }
 
 // deployStartFailed reports whether a rollout problem is a failed start command ("start failed: …"), not a
@@ -63,6 +71,24 @@ func (r deployRolloutResult) failedToStart(svcs []string) []string {
 	var out []string
 	for _, svc := range svcs {
 		if failed[svc] {
+			out = append(out, svc)
+		}
+	}
+	return out
+}
+
+// failedStartsThatRan returns the services among svcs with a failed start whose docker call ran: one the start
+// guard refused (rolloutProblem.Refused) created and started nothing.
+func (r deployRolloutResult) failedStartsThatRan(svcs []string) []string {
+	ran := map[string]bool{}
+	for _, p := range r.problems {
+		if deployStartFailed(p) && !p.Refused {
+			ran[p.Service] = true
+		}
+	}
+	var out []string
+	for _, svc := range svcs {
+		if ran[svc] {
 			out = append(out, svc)
 		}
 	}
@@ -91,6 +117,7 @@ func (s *Server) runDeployRollout(ctx context.Context, d deployRollout, onLine f
 		changed[svc] = true
 	}
 
+	var res deployRolloutResult
 	unchanged := s.unchangedServices(ctx, d, services, changed, onLine)
 	var kept []string
 	for _, name := range services {
@@ -110,7 +137,6 @@ func (s *Server) runDeployRollout(ctx context.Context, d deployRollout, onLine f
 	}
 
 	steps := deployRolloutSteps(d.def, services, unchanged, changed, d.base, s.startGateSettings())
-	var res deployRolloutResult
 	var recreate []string
 	for _, st := range steps {
 		res.steps = append(res.steps, st.Service)
@@ -123,6 +149,8 @@ func (s *Server) runDeployRollout(ctx context.Context, d deployRollout, onLine f
 		releaseKept()
 		return res, nil
 	}
+	// The app's containers before the first start: a failed start is judged against them.
+	res.before, res.beforeErr = s.appContainerIDs(ctx, d.slug)
 	onLine(fmt.Sprintf("starting %d service(s) one at a time: %s", len(steps), strings.Join(res.steps, ", ")))
 	if len(recreate) > 0 {
 		onLine("force-recreating (changed config/secret/cert): " + strings.Join(recreate, ", "))
@@ -145,6 +173,82 @@ func (s *Server) runDeployRollout(ctx context.Context, d deployRollout, onLine f
 		releaseKept()
 	}
 	return res, err
+}
+
+// failedStartsLeftContainers returns, for a paced deploy's rollout r whose every start that ran failed, the
+// services among those starts with a container the rollout may have created all the same: the app's containers,
+// read now from the read plane (appServiceContainers, as the read before the rollout was), include one of the
+// service whose id r.before lacks, in any state. Compose creates a service's new container before it starts it
+// and doesn't remove it when the start fails, and a call its timeout cut off may have started it. ok is false
+// when it can't tell, because either read failed (no read plane, or the socket proxy is down; the reason goes to
+// Mooring's log). Without a failed start that ran a docker call (none ran, or the start guard refused each one
+// before docker ran it) it reads nothing.
+func (s *Server) failedStartsLeftContainers(ctx context.Context, slug string, r deployRolloutResult) (svcs []string, ok bool) {
+	failed := r.failedStartsThatRan(r.steps)
+	if len(failed) == 0 {
+		return nil, true
+	}
+	const cantTell = "deploy: could not tell whether a failed start left a container of the new release"
+	if r.before == nil {
+		s.log.Warn(cantTell, "project", slug, "reason", "the app's containers could not be read before the rollout", "err", r.beforeErr)
+		return nil, false
+	}
+	// Detached: the rollout may have ended because the deploy's deadline passed; the read plane's client bounds the
+	// read itself.
+	cs, err := s.appServiceContainers(context.WithoutCancel(ctx), slug)
+	if err != nil {
+		s.log.Warn(cantTell, "project", slug, "reason", "the app's containers could not be read", "err", err)
+		return nil, false
+	}
+	for _, svc := range failed {
+		if slices.ContainsFunc(cs, func(c docker.Container) bool { return c.Service() == svc && !r.before[c.ID] }) {
+			svcs = append(svcs, svc)
+		}
+	}
+	return svcs, true
+}
+
+// containerLister lists every container on the host, in any state, as the read plane does.
+type containerLister func(context.Context) ([]docker.Container, error)
+
+// appServiceContainers returns slug's containers in any state, one-offs (a release job, a scheduled task, a
+// backup) left out, as the read plane lists them now: as appContainers reads them, with no docker child and no
+// docker slot. Not the monitor's view: a deploy may get one up to deploySnapshotMaxAge old, and on a host with
+// more containers than the monitor lists the view is cut short at every poll. An error means they can't be read
+// (no read plane, or the socket proxy is down).
+func (s *Server) appServiceContainers(ctx context.Context, slug string) ([]docker.Container, error) {
+	list := s.containersFn
+	if list == nil {
+		if s.docker == nil {
+			return nil, errors.New("the container view (read plane) is unavailable")
+		}
+		list = func(ctx context.Context) ([]docker.Container, error) { return s.docker.ListContainers(ctx, true) }
+	}
+	all, err := list(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []docker.Container
+	for _, c := range all {
+		if c.Project() == slug && !c.OneOff() {
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+// appContainerIDs is the set of the ids of slug's containers (appServiceContainers): empty, never nil, when it
+// has none.
+func (s *Server) appContainerIDs(ctx context.Context, slug string) (map[string]bool, error) {
+	cs, err := s.appServiceContainers(ctx, slug)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(cs))
+	for _, c := range cs {
+		out[c.ID] = true
+	}
+	return out, nil
 }
 
 // deployRolloutSteps lists a paced deploy's steps: every service that isn't unchanged, in dependency order

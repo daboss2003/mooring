@@ -3,3 +3,5 @@ services:
     web:
         image: nginx:1.27
         restart: unless-stopped
+        cap_drop:
+            - NET_RAW

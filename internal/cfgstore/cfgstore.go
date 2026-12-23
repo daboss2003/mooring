@@ -49,6 +49,7 @@ type CertBinding struct {
 type CertHost struct {
 	Hostname string
 	CA       string
+	Project  string // the app whose binding it is
 }
 
 // Store persists config files + cert bindings.
@@ -202,7 +203,7 @@ func (s *Store) CertBindings(project string) ([]CertBinding, error) {
 // each hostname + its chosen issuer (spec.cert_bindings) — for the managed edge to
 // issue. Deduped by hostname (first CA wins if a hostname is bound twice).
 func (s *Store) AllCertHosts() []CertHost {
-	rows, err := s.db.Query(`SELECT hostname, tls_ca FROM app_cert_bindings ORDER BY hostname`)
+	rows, err := s.db.Query(`SELECT hostname, tls_ca, project FROM app_cert_bindings ORDER BY hostname`)
 	if err != nil {
 		return nil
 	}
@@ -210,29 +211,102 @@ func (s *Store) AllCertHosts() []CertHost {
 	var out []CertHost
 	seen := map[string]bool{}
 	for rows.Next() {
-		var h, ca string
-		if err := rows.Scan(&h, &ca); err != nil {
+		var h, ca, project string
+		if err := rows.Scan(&h, &ca, &project); err != nil {
 			return out
 		}
 		if seen[h] {
 			continue
 		}
 		seen[h] = true
-		out = append(out, CertHost{Hostname: h, CA: ca})
+		out = append(out, CertHost{Hostname: h, CA: ca, Project: project})
 	}
 	return out
 }
 
-// SaveCertBinding upserts a cert binding (validating the sync dir is confinable).
+// NormalHostname is the form cert-binding hostnames are stored and compared in: lower case, one
+// trailing dot taken off, no surrounding space.
+func NormalHostname(h string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+}
+
+// CertBindingOwner returns an app other than exceptProject with a cert binding for hostname, the first
+// by name when several have one. Both sides are compared as NormalHostname, so a row stored before
+// hostnames were normalised (capitals, a trailing dot) still matches.
+func (s *Store) CertBindingOwner(ctx context.Context, hostname, exceptProject string) (string, bool, error) {
+	want := NormalHostname(hostname)
+	if want == "" {
+		return "", false, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT project, hostname FROM app_cert_bindings WHERE project <> ? ORDER BY project, binding_name`, exceptProject)
+	if err != nil {
+		return "", false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var project, h string
+		if err := rows.Scan(&project, &h); err != nil {
+			return "", false, err
+		}
+		if NormalHostname(h) == want {
+			return project, true, nil
+		}
+	}
+	return "", false, rows.Err()
+}
+
+// CertBindingsUnder returns every cert binding of an app other than exceptProject on a hostname exactly
+// one label below apex (a name a catch-all route `*.apex` serves): its app, its hostname as NormalHostname
+// and its CA, by project and binding name. Both sides are compared as NormalHostname. The rows are closed
+// before it returns.
+func (s *Store) CertBindingsUnder(ctx context.Context, apex, exceptProject string) ([]CertHost, error) {
+	want := NormalHostname(apex)
+	if want == "" {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT project, hostname, tls_ca FROM app_cert_bindings WHERE project <> ? ORDER BY project, binding_name`, exceptProject)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CertHost
+	for rows.Next() {
+		var c CertHost
+		if err := rows.Scan(&c.Project, &c.Hostname, &c.CA); err != nil {
+			return nil, err
+		}
+		c.Hostname = NormalHostname(c.Hostname)
+		if label, rest, ok := strings.Cut(c.Hostname, "."); ok && label != "" && rest == want {
+			out = append(out, c)
+		}
+	}
+	return out, rows.Err()
+}
+
+// ErrInvalidCertBinding is what a binding SaveCertBinding refuses before writing anything matches (errors.Is):
+// its name, hostname or sync dir. Any other error from SaveCertBinding is the database's.
+var ErrInvalidCertBinding = errors.New("invalid cert binding")
+
+// invalidCertBinding is a SaveCertBinding refusal; its text is the reason alone.
+type invalidCertBinding struct{ reason error }
+
+func (e invalidCertBinding) Error() string   { return e.reason.Error() }
+func (e invalidCertBinding) Unwrap() []error { return []error{ErrInvalidCertBinding, e.reason} }
+
+// SaveCertBinding upserts a cert binding (validating the sync dir is confinable). The hostname is
+// stored as NormalHostname. A binding it refuses is an error matching ErrInvalidCertBinding.
 func (s *Store) SaveCertBinding(ctx context.Context, project string, cb CertBinding) error {
 	if !cfgfile.ValidKey(cb.BindingName) {
-		return errors.New("binding name must be a simple identifier")
+		return invalidCertBinding{errors.New("binding name must be a simple identifier")}
 	}
-	if strings.TrimSpace(cb.Hostname) == "" {
-		return errors.New("hostname is required")
+	host := NormalHostname(cb.Hostname)
+	if host == "" {
+		return invalidCertBinding{errors.New("hostname is required")}
 	}
 	if err := validateRelPath(cb.SyncDirRel); err != nil {
-		return fmt.Errorf("sync dir: %w", err)
+		return invalidCertBinding{fmt.Errorf("sync dir: %w", err)}
 	}
 	req := 0
 	if cb.Required {
@@ -243,7 +317,7 @@ func (s *Store) SaveCertBinding(ctx context.Context, project string, cb CertBind
 		 VALUES(?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(project, binding_name) DO UPDATE SET
 		   hostname=excluded.hostname, sync_dir_rel=excluded.sync_dir_rel, required=excluded.required, tls_ca=excluded.tls_ca, updated_at=excluded.updated_at`,
-		project, cb.BindingName, strings.TrimSpace(cb.Hostname), filepath.Clean(cb.SyncDirRel), req, cb.CA, time.Now().Unix())
+		project, cb.BindingName, host, filepath.Clean(cb.SyncDirRel), req, cb.CA, time.Now().Unix())
 	return err
 }
 
@@ -251,6 +325,46 @@ func (s *Store) SaveCertBinding(ctx context.Context, project string, cb CertBind
 func (s *Store) DeleteCertBinding(ctx context.Context, project, name string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM app_cert_bindings WHERE project = ? AND binding_name = ?`, project, name)
 	return err
+}
+
+// PruneCertBindings removes the project's cert bindings that stale reports, in one transaction, and
+// returns them. The rows are read first and the read is finished before the transaction starts (one
+// connection); a row whose hostname or sync dir changed in between is kept.
+func (s *Store) PruneCertBindings(ctx context.Context, project string, stale func(CertBinding) bool) ([]CertBinding, error) {
+	all, err := s.CertBindings(project)
+	if err != nil {
+		return nil, err
+	}
+	var candidates []CertBinding
+	for _, cb := range all {
+		if stale(cb) {
+			candidates = append(candidates, cb)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() // a no-op after Commit
+	var gone []CertBinding
+	for _, cb := range candidates {
+		res, err := tx.ExecContext(ctx,
+			`DELETE FROM app_cert_bindings WHERE project = ? AND binding_name = ? AND hostname = ? AND sync_dir_rel = ?`,
+			project, cb.BindingName, cb.Hostname, cb.SyncDirRel)
+		if err != nil {
+			return nil, err
+		}
+		if n, err := res.RowsAffected(); err == nil && n > 0 {
+			gone = append(gone, cb)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return gone, nil
 }
 
 // validateRelPath ensures a relative path stays under run_dir (no abs, no ..).

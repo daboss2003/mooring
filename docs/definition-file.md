@@ -201,10 +201,25 @@ Keys of `spec.compose.services.<name>`.
 | `logs.retain` | duration | server default (48h) | How far back captured logs are kept (`72h`, `30d`). Capped by `server.service_log_max_retain`. |
 | `logs.max_lines` | int | server default (2000) | Most recent captured lines kept, `1`–`10000000`. Capped by `server.service_log_max_lines`. |
 | `shm_size` | string | Docker's (64 MB) | Size of `/dev/shm`. Same form as `mem_limit`. |
+| `net_raw` | bool | `false` | `true` keeps Docker's `NET_RAW` capability (raw sockets). With `false` the service runs with `cap_drop: [NET_RAW]`. See below. |
 
 `replicas` above 1 is refused for a service that has a writable volume, publishes a host port, or
-uses a database, broker or store image. `replicas` is refused together with a `spec.scaling` entry
-or a scheduled task for the same service. A PR preview runs one copy and ignores `logs`.
+uses a database, broker or store image. The same holds for an enabled `spec.scaling` entry that
+allows more than one copy ([Scaling](#scaling)). `replicas` is refused together with a
+`spec.scaling` entry or a scheduled task for the same service. A PR preview runs one copy and
+ignores `logs`.
+
+Without `net_raw: true` a service can't open raw sockets:
+
+| Tool | Without `NET_RAW` |
+|---|---|
+| `ping` in Alpine and other busybox images | Works. |
+| `ping` in Debian and Ubuntu based images | Does not start: `ping: Operation not permitted`. Their `/bin/ping` carries the `cap_net_raw` file capability. |
+| `tcpdump`, `arping`, `nmap` | Need `NET_RAW`. |
+
+Set `net_raw: true` on a service that needs one of them. The rule applies to services, scheduled
+tasks, release jobs and PR previews. The containers of an app deployed before v0.38.0 are
+recreated once at its next deploy.
 
 Each value of a service that holds a variable (a `{ secret: NAME }` env value, a `${…}` in
 `command` or `healthcheck`) counts once for each of its `replicas` toward the 16 MiB
@@ -361,7 +376,21 @@ Entries of `services.<name>.cert_bindings`. See [edge certificates](./edge-certi
 | `subdomain` | string | — | One DNS label, expanded to `<subdomain>.<base domain>`. `"*"` is refused here. |
 | `base_domain` | string | `spec.edge.base_domain` | With `subdomain` only: the name of a base domain from `config.yaml` `edge.base_domains`. |
 | `mount` | string | required | Absolute folder in the container. No `$`. Holds `tls.crt` and `tls.key`, read-only. |
-| `ca` | string | the default issuer | Name of a CA from `config.yaml` `edge.cas`: `^[a-z][a-z0-9-]{0,30}$`. An undefined name fails the deploy. |
+| `ca` | string | `edge.acme_ca` | Name of a CA from `config.yaml` `edge.cas`: `^[a-z][a-z0-9-]{0,30}$`. An undefined name fails the deploy. A CA removed from `edge.cas` after the deploy leaves the hostname without a certificate ([Hostnames the edge leaves out](./edge-and-tls.md#hostnames-the-edge-leaves-out)). |
+
+The hostname must not be the dashboard hostname, nor a hostname another app routes or has a cert
+binding for, compared in any case with one trailing dot ignored. Nor may it be exactly one label
+below the base domain of another app's catch-all route (`subdomain: "*"`), unless this app routes
+the hostname itself, on any path, in the `mooring.yaml` being deployed: a route and a cert binding
+added in one commit deploy, and a commit that removes the route but keeps the binding is refused.
+When the deploy that adds them fails before a container of the new version may run, the binding
+is removed again ([When a deploy fails](./gitops.md#when-a-deploy-fails)).
+A deploy that breaks this fails before the build:
+`cert_binding "…" is the dashboard hostname — pick a different one`,
+`cert_binding "…" is used by app "…" — a cert binding can only name this app's own hostnames or one no other app uses` or
+`cert_binding "…" is served by app "…"'s catch-all route "*.…" — a cert binding can only name this app's own hostnames or one no other app uses`.
+Removing an entry and deploying removes the cert binding. See
+[Hostnames a cert binding may name](./edge-certificates.md#hostnames-a-cert-binding-may-name).
 
 ### Healthcheck
 
@@ -465,11 +494,46 @@ Entries of `spec.edge.routes`. A deploy replaces the app's routes with the file'
 | `security_headers` | bool | `false` | Send `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. |
 | `redirect_http` | bool | `true` | `false` serves `http://` requests for this route's hostname and path instead of redirecting them to `https://`. |
 | `upstream_scheme` | string | `http` | `http` or `https`: how the edge connects to the service. |
-| `ca` | string | the default issuer | Name of a CA from `config.yaml` `edge.cas`. An undefined name fails the deploy. Ignored on a catch-all route. |
+| `ca` | string | `edge.acme_ca` | Name of a CA from `config.yaml` `edge.cas`. An undefined name fails the deploy. A CA removed from `edge.cas` after the deploy leaves the hostname not served ([Hostnames the edge leaves out](./edge-and-tls.md#hostnames-the-edge-leaves-out)). Ignored on a catch-all route. |
 | `lb` | string | `least_conn` | How a copy is chosen when the service runs several: `least_conn`, `round_robin`, `ip_hash` or `cookie`. |
 
-A hostname and `path_prefix` pair that another app already routes fails the deploy:
-`hostname "…" is already in use by app "…"`.
+Each route needs its own hostname and `path_prefix` pair. Hostnames are compared in any case, with
+one trailing dot ignored; paths with trailing slashes ignored, so `""` and `/` are one path, and so are
+`/api` and `/api/`. Two `subdomain` routes with the same subdomain and base domain are the same
+hostname. A route declared twice is refused at its second entry:
+
+```yaml
+    routes:
+      - hostname: shop.example.com
+        path_prefix: /api
+        service: api
+        port: 3000
+      - hostname: shop.example.com
+        path_prefix: /api/
+        service: web
+        port: 8080
+```
+
+```text
+mooring.yaml:21:9: edge route "shop.example.com/api/" is declared twice — keep one
+```
+
+`mooring validate` and a deploy refuse it, the deploy before the build. A deploy also refuses a
+`subdomain` route that expands to the hostname and path of another route, such as `subdomain: api`
+beside `hostname: api.<base domain>`. A `mooring.yaml` stored before v0.38.0 with a route declared
+twice still reads, and the app keeps running; its next deploy, a rollback to it, and every
+dashboard save that stores the app's definition (the **Auto-scaling** panel, **Managed config
+files**) are refused with the same message. The app is listed as
+[an app that can't be deployed again](./installation.md#apps-mooring-cant-start-or-deploy-again).
+
+A deploy fails before the build when a route's hostname:
+
+| Is | Message |
+|---|---|
+| Routed with the same `path_prefix` by another app | `hostname "…" is already in use by app "…" — pick a different one` |
+| The dashboard hostname | `route "…" is the dashboard hostname — pick a different one` |
+| A cert binding of another app, and not already a hostname of this app's routes | `route "…" is a cert binding of app "…" — pick a different one` |
+| A catch-all (`subdomain: "*"`) the app does not have yet, while another app has a cert binding exactly one label below its base domain and has no route on that hostname | `catch-all route "*.…" would serve "…", a cert binding of app "…" — remove that binding first or pick a different namespace` |
 
 ### L4 routes
 
@@ -514,7 +578,22 @@ policy it already has.
 | `metrics` | list | none | Extra signals. See below. |
 
 A value of `0` for a threshold, window or cooldown means the default. Thresholds that break a rule
-above fail the deploy when the policy is saved, after the services have started.
+above, and an enabled entry without `per_replica_mem_mib` and `per_replica_cpu_milli`, fail the
+deploy before the build: `apply scaling for "web": scaling policy invalid: …`, or
+`apply scaling for "web": scaling requires non-zero per-replica memory and cpu reservations`.
+
+An enabled entry that allows more than one copy (`max`, or `min` when it is larger, above 1) is
+refused for a service that has a writable volume, publishes a host port, or uses a database, broker
+or store image. `mooring validate`, a deploy and the dashboard's scaling form refuse it:
+
+```text
+service "web" scaling max 3: volume "/data" is writable — copies can't share it (mount it read_only or run one copy)
+service "web" scaling max 3: port 8080 is published on the host — copies would collide (route it through the edge or run one copy)
+service "db" scaling max 2: "postgres:16" is a stateful image (database, broker or store) — run one copy
+```
+
+An app deployed before v0.38.0 with such an entry keeps running. Its next deploy is refused until
+the entry changes.
 
 Entries of `spec.scaling[].metrics`:
 
@@ -562,6 +641,9 @@ Keys of `spec.ops_interface` (the app) and `services.<name>.ops_interface` (one 
 | `base_path` | string | none | Path prefix under `base_url` (`/ops`). |
 | `adapter` | string | `ops.v1` | Response format. |
 | `alerts` | list | none | Alerts on values the endpoint reports. At most 16. Needs `enabled: true`. At most 8 `ops_interface` blocks per app may have alerts. |
+
+An app-level block the ops settings refuse, for example with a shared secret under 16 characters,
+fails the deploy before the build: `apply ops_interface: shared secret must be at least 16 characters`.
 
 Entries of `alerts`:
 

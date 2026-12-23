@@ -8,3 +8,5 @@ services:
         environment:
             - NODE_ENV=production
             - MOORING_COMMIT=0123456789abcdef0123456789abcdef01234567
+        cap_drop:
+            - NET_RAW

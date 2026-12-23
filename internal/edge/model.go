@@ -86,6 +86,15 @@ type caddyServer struct {
 	Allow0RTT *bool `json:"allow_0rtt,omitempty"`
 	// Protocols limits the HTTP versions served (nil = Caddy's default h1, h2, h3).
 	Protocols []string `json:"protocols,omitempty"`
+	// AutomaticHTTPS adjusts Caddy's automatic HTTPS for this server (nil = Caddy's default).
+	AutomaticHTTPS *caddyAutoHTTPS `json:"automatic_https,omitempty"`
+}
+
+// caddyAutoHTTPS is a server's automatic_https. Skip lists hostnames automatic HTTPS leaves alone even
+// though a host matcher names them: no certificate is managed for them and no http→https redirect is
+// added (Caddy ≥ 2.0).
+type caddyAutoHTTPS struct {
+	Skip []string `json:"skip,omitempty"`
 }
 
 // caddyIPSource is an http.ip_sources module, named by its inline key "source". Mooring only uses

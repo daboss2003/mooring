@@ -14,6 +14,7 @@ import (
 	"github.com/daboss2003/mooring/internal/config"
 	"github.com/daboss2003/mooring/internal/definition"
 	"github.com/daboss2003/mooring/internal/dockerexec"
+	"github.com/daboss2003/mooring/internal/monitor"
 	"github.com/daboss2003/mooring/internal/startgate"
 )
 
@@ -342,6 +343,12 @@ func TestDeployRolloutWithEveryStepFailedRestartsWhatItStopped(t *testing.T) {
 	sg.MaxSettle, sg.ServiceSettle = config.Duration(10*time.Millisecond), config.Duration(50*time.Millisecond)
 	sg.DeployWait, sg.RolloutBudget = rolloutDur(10*time.Millisecond), config.Duration(time.Second)
 	m.docker.failUp(t, "all")
+	// The container view lists web's own container only, as the read plane does: the failed start left none of
+	// the new release.
+	m.e.srv.snapFn = func() *monitor.Snapshot {
+		return &monitor.Snapshot{At: time.Now(), DockerOK: true, Apps: []monitor.App{{Project: "shop",
+			Services: []monitor.ServiceStatus{{Service: "web", ContainerID: webID, State: "exited", Inspected: true}}}}}
+	}
 	m.sha = gitObjStoreFixture(t, m.e.srv.gitObjectDir("shop"), mountReleaseYAML("          - {source: data/sub, target: /sub}\n"))
 	m.cfg = configureRepo(t, m.e, "shop", m.sha)
 	_, err := m.e.srv.deployRepoApp(context.Background(), m.cfg, m.sha, "manual", "operator", false, false, func(l string) {

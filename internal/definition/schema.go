@@ -116,6 +116,11 @@ type Definition struct {
 	Kind       string   `yaml:"kind"`
 	Metadata   Metadata `yaml:"metadata"`
 	Spec       Spec     `yaml:"spec"`
+
+	// BaseVersion is not part of the file: it is the id of the stored version Store.Current read this
+	// definition from (0 for one parsed from a file or built in code). SaveCanonical stores a definition
+	// with a BaseVersion only while that version is still the app's newest (ErrChanged).
+	BaseVersion int64 `yaml:"-" json:"-"`
 }
 
 // Metadata carries the immutable app slug.
@@ -229,6 +234,62 @@ type Service struct {
 	Logs *ServiceLogs `yaml:"logs,omitempty"`
 	// ShmSize sizes the container's /dev/shm ("256m", "1g"); empty = docker's 64m default.
 	ShmSize string `yaml:"shm_size,omitempty"`
+	// NetRaw keeps Docker's NET_RAW capability (raw sockets: tcpdump, arping, nmap). false (the
+	// default) = the generated service drops it (cap_drop: [NET_RAW]). busybox ping (Alpine) still
+	// works; ping in Debian/Ubuntu images does not start (its binary carries cap_net_raw).
+	NetRaw bool `yaml:"net_raw,omitempty"`
+}
+
+// CheckScalingCopies refuses an enabled scaling entry that can run more than one copy
+// (max(min, max) > 1) of a service the copies can't share: a stateful image, a writable volume
+// or a port published on the host. The messages match the `replicas` refusals. Disabled entries
+// and entries for services not in spec pass.
+func CheckScalingCopies(spec *Spec, entry Scaling) error {
+	if spec == nil {
+		return nil
+	}
+	key, n, ok := scalingCopies(entry)
+	if !ok {
+		return nil
+	}
+	svc, declared := spec.Compose.Services[entry.Service]
+	if !declared {
+		return nil
+	}
+	if why := copiesConflict(svc); why != "" {
+		return fmt.Errorf("service %q scaling %s %d: %s", entry.Service, key, n, why)
+	}
+	if why := statefulConflict(svc); why != "" {
+		return fmt.Errorf("service %q scaling %s %d: %s", entry.Service, key, n, why)
+	}
+	return nil
+}
+
+// scalingCopies reports whether an entry can run more than one copy: enabled with max(min, max) > 1
+// (the controller runs at least min). key/n name the field that allows it: max, or min when max is
+// lower (unset).
+func scalingCopies(sc Scaling) (key string, n int, ok bool) {
+	key, n = "max", sc.Max
+	if sc.Min > sc.Max {
+		key, n = "min", sc.Min
+	}
+	return key, n, sc.Enabled && n > 1
+}
+
+// copiesConflict says why copies of svc can't share what it mounts or publishes: a writable volume,
+// a port published on the host. "" = nothing. The words are shared by replicas and scaling.
+func copiesConflict(svc Service) string {
+	for _, v := range svc.Volumes {
+		if !v.ReadOnly {
+			return fmt.Sprintf("volume %q is writable — copies can't share it (mount it read_only or run one copy)", v.Target)
+		}
+	}
+	for _, p := range svc.Ports {
+		if p.Publish {
+			return fmt.Sprintf("port %d is published on the host — copies would collide (route it through the edge or run one copy)", p.Internal)
+		}
+	}
+	return ""
 }
 
 // ServiceLogs is a service's log-capture retention.
@@ -1076,15 +1137,8 @@ func (s *Spec) validateServiceSizing(name string, svc Service) error {
 		}
 	}
 	if svc.Replicas > 1 {
-		for _, v := range svc.Volumes {
-			if !v.ReadOnly {
-				return atf(sp+".replicas", "service %q replicas %d: volume %q is writable — copies can't share it (mount it read_only or run one copy)", name, svc.Replicas, v.Target)
-			}
-		}
-		for _, p := range svc.Ports {
-			if p.Publish {
-				return atf(sp+".replicas", "service %q replicas %d: port %d is published on the host — copies would collide (route it through the edge or run one copy)", name, svc.Replicas, p.Internal)
-			}
+		if why := copiesConflict(svc); why != "" {
+			return atf(sp+".replicas", "service %q replicas %d: %s", name, svc.Replicas, why)
 		}
 	}
 	if svc.ShmSize != "" && !memSizeRe.MatchString(svc.ShmSize) {
@@ -1933,6 +1987,11 @@ func (s *Spec) validateNewInput() error {
 			return atf(fmt.Sprintf("spec.edge.l4_routes[%d].listen", i), "edge l4_route listen port 9001 is not allowed: %s", mooringHostPorts[9001])
 		}
 	}
+	// Here, not in validateEdge: a definition stored with a route twice must stay readable; the dashboard
+	// refuses it at its next deploy or edit (checkRoutes).
+	if err := s.DuplicateRoute(); err != nil {
+		return err
+	}
 	// A negative per-copy reservation would wrap around in the scaler's capacity math (which now saturates).
 	for i, sc := range s.Scaling {
 		for _, r := range []struct {
@@ -1941,6 +2000,13 @@ func (s *Spec) validateNewInput() error {
 		}{{"per_replica_mem_mib", sc.PerReplicaMemMiB}, {"per_replica_cpu_milli", sc.PerReplicaCPUMilli}} {
 			if r.v < 0 {
 				return atf(fmt.Sprintf("spec.scaling[%d].%s", i, r.name), "scaling %q: %s must be >= 0", sc.Service, r.name)
+			}
+		}
+		// Here, not in Spec.validate (where replicas is checked): a stored definition that
+		// autoscales such a service must stay readable; its next deploy is refused instead.
+		if key, n, ok := scalingCopies(sc); ok {
+			if why := copiesConflict(s.Compose.Services[sc.Service]); why != "" {
+				return atf(fmt.Sprintf("spec.scaling[%d].%s", i, key), "service %q scaling %s %d: %s", sc.Service, key, n, why)
 			}
 		}
 	}
@@ -2079,6 +2145,33 @@ func (s *Spec) validateSecrets() (err error) {
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// DuplicateRoute refuses, at the first repeat, an edge route declared twice: the same hostname (any case,
+// one trailing dot ignored) on the same path_prefix (trailing slashes ignored, as the edge store compares
+// them, so "" and "/" are one path). The store holds one route per hostname and path. A route in the
+// subdomain form is its subdomain in its namespace (its base_domain, else spec.edge.base_domain); once the
+// dashboard has expanded the subdomains, every route is a full hostname and is compared as one.
+func (s *Spec) DuplicateRoute() error {
+	seen := make(map[string]bool, len(s.Edge.Routes))
+	for i, r := range s.Edge.Routes {
+		id := r.Hostname
+		key := "host\x00" + strings.ToLower(strings.TrimSuffix(strings.TrimSpace(r.Hostname), "."))
+		if r.Hostname == "" {
+			ns := strings.TrimSpace(r.BaseDomain)
+			if ns == "" {
+				ns = strings.TrimSpace(s.Edge.BaseDomain)
+			}
+			id = r.Subdomain
+			key = "sub\x00" + r.Subdomain + "\x00" + ns
+		}
+		key += "\x00" + strings.TrimRight(r.PathPrefix, "/")
+		if seen[key] {
+			return atf(fmt.Sprintf("spec.edge.routes[%d]", i), "edge route %q is declared twice — keep one", id+r.PathPrefix)
+		}
+		seen[key] = true
 	}
 	return nil
 }

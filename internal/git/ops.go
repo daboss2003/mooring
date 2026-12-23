@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path"
@@ -30,8 +31,20 @@ func (r *Repo) Fetch(ctx context.Context, repoURL, ref string, creds Creds) (str
 	if err := ValidateRepoURL(repoURL); err != nil {
 		return "", err
 	}
+	repoURL = strings.TrimSpace(repoURL) // git gets the URL ValidateRepoURL checked
 	if ref == "" {
 		return "", errors.New("git: a fully-qualified ref is required (e.g. refs/heads/main)")
+	}
+	// The host is resolved and checked here, before every fetch, and git is pinned to the
+	// checked addresses: https through curl's resolve list, which holds them all; ssh through
+	// HostName, one address per attempt, moving on only when ssh could not connect.
+	// Intentional: two paths are still resolved by git/curl itself, unchecked — the target of
+	// an https redirect (git's http.followRedirects default is kept: an owner decision) and
+	// any https fetch on git < 2.37 (Ubuntu 22.04 ships 2.34), which ignores http.curloptResolve
+	// as it ignores any setting it doesn't know.
+	rm, err := checkRemote(ctx, repoURL)
+	if err != nil {
+		return "", err
 	}
 	credDir, err := os.MkdirTemp("", "hm-git-")
 	if err != nil {
@@ -41,34 +54,148 @@ func (r *Repo) Fetch(ctx context.Context, repoURL, ref string, creds Creds) (str
 	if err := os.Chmod(credDir, 0o700); err != nil { // #nosec G302 -- a directory: 0700 is owner-only (x is needed to enter it)
 		return "", err
 	}
-	env, err := credEnv(credDir, repoURL, creds)
-	if err != nil {
-		return "", err
+	var pin []string
+	if rm.scheme == "https" && rm.named {
+		pin = []string{"-c", "http.curloptResolve=" + curlResolveEntry(rm)}
+	}
+	attempts := 1 // curl walks the resolve list itself
+	sshLog := ""
+	if rm.scheme == "ssh" {
+		attempts = min(len(rm.addrs), maxSSHAttempts)
+		sshLog = filepath.Join(credDir, sshLogName)
 	}
 
 	refspec := "+" + ref + ":" + StagedRef
-	sha, err := r.fetchOnce(ctx, env, repoURL, refspec)
-	if err != nil && StaleLock(err) {
-		// A crashed/killed/cancelled/rebooted fetch leaves a *.lock (e.g. shallow.lock) behind and
-		// wedges the clone FOREVER — every later fetch fails "File exists". Git ops on this repo are
-		// single-flighted by the caller (the gitDeploy semaphore), so a lock present now means a
-		// PREVIOUS op died with no live holder — safe to clear and retry ONCE (self-heal, mirroring
-		// the container-name-conflict recovery).
-		r.clearStaleLocks()
-		sha, err = r.fetchOnce(ctx, env, repoURL, refspec)
+	var sha string
+	for i := 0; i < attempts; i++ {
+		rm.addr = rm.addrs[i]
+		env, cerr := credEnv(credDir, creds, rm) // rewrites the same credential files each attempt
+		if cerr != nil {
+			return "", cerr
+		}
+		sha, err = r.fetchOnce(ctx, env, pin, repoURL, refspec, sshLog)
+		if err != nil && StaleLock(err) {
+			// A crashed/killed/cancelled/rebooted fetch leaves a *.lock (e.g. shallow.lock) behind and
+			// wedges the clone FOREVER — every later fetch fails "File exists". Git ops on this repo are
+			// single-flighted by the caller (the gitDeploy semaphore), so a lock present now means a
+			// PREVIOUS op died with no live holder — safe to clear and retry ONCE (self-heal, mirroring
+			// the container-name-conflict recovery).
+			r.clearStaleLocks()
+			sha, err = r.fetchOnce(ctx, env, pin, repoURL, refspec, sshLog)
+		}
+		// The host key, the credentials and the repo are the same at every address: only a
+		// connection ssh could not open is worth another address.
+		if err == nil || ctx.Err() != nil || sshLog == "" || !sshCouldNotConnect(readSSHLog(sshLog), rm.addr) {
+			break
+		}
 	}
 	return sha, err
 }
 
-// fetchOnce runs a single shallow fetch of refspec into the staged ref.
-func (r *Repo) fetchOnce(ctx context.Context, env []string, repoURL, refspec string) (string, error) {
-	_, errb, ferr := r.run(ctx, env,
-		"fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
-		"--force", "--quiet", "--depth=1", repoURL, refspec)
-	if ferr != nil {
-		return "", classifyErr(errb, ferr)
+// maxSSHAttempts caps how many of the checked addresses one ssh fetch tries.
+const maxSSHAttempts = 4
+
+// sshLogName is the file in the credential dir that ssh writes its own messages to (-E), apart
+// from git's stderr, which carries the server's lines without a "remote: " prefix.
+const sshLogName = "ssh.log"
+
+// maxSSHLog bounds how much of ssh's log a fetch reads: the end of it.
+const maxSSHLog = 64 << 10
+
+// readSSHLog returns the last maxSSHLog bytes of the ssh log at path; nil when path is "" or
+// ssh wrote none.
+func readSSHLog(path string) []byte {
+	if path == "" {
+		return nil
 	}
-	return r.ResolveRef(ctx, StagedRef)
+	f, err := os.Open(path) // #nosec G304 -- ssh.log in the 0700 credential dir Fetch made
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err == nil && st.Size() > maxSSHLog {
+		if _, err := f.Seek(st.Size()-maxSSHLog, io.SeekStart); err != nil {
+			return nil
+		}
+	}
+	b, _ := io.ReadAll(io.LimitReader(f, maxSSHLog))
+	return b
+}
+
+// sshCouldNotConnect reports whether ssh's own log (its -E file) ends with ssh's "ssh: connect to
+// host <addr> port …" line for this attempt's address, a connection that was never made (refused,
+// timed out, no route, no usable address family); ssh exits right after writing it. Git's stderr
+// is never read for this.
+// Intentional: the last line only, and a server can still forge it — ssh logs some fields of the
+// SSH protocol verbatim, line breaks included: a disconnect message (ssh writes a line of its own
+// after it) and the algorithms of an offer it can't accept (it doesn't). That moves the fetch to the
+// next checked address of the same name, which the server could as well get by refusing the
+// connection.
+func sshCouldNotConnect(log []byte, addr netip.Addr) bool {
+	s := strings.TrimRight(strings.ToLower(string(log)), "\r\n\t ")
+	last := strings.TrimSpace(s[strings.LastIndexByte(s, '\n')+1:])
+	return strings.HasPrefix(last, "ssh: connect to host "+addr.String()+" port ") && connectFailReason(last)
+}
+
+// sshConnectFailed reports whether text holds an "ssh: connect to host …" line for a connection
+// that was never made. It only picks the classified message (some of ssh's reasons, such as "no
+// route to host", match no other check); sshCouldNotConnect alone decides whether another
+// address is tried.
+func sshConnectFailed(text string) bool {
+	for _, l := range strings.Split(strings.ToLower(text), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), "ssh: connect to host ") && connectFailReason(l) {
+			return true
+		}
+	}
+	return false
+}
+
+// connectFailReason reports whether a lower-case ssh connect line gives a reason that means the
+// connection was never made.
+func connectFailReason(l string) bool {
+	for _, why := range []string{"connection refused", "timed out", "no route to host", "network is unreachable",
+		"host is unreachable", "host is down", "address family not supported", "cannot assign requested address"} {
+		if strings.Contains(l, why) {
+			return true
+		}
+	}
+	return false
+}
+
+// fetchOnce runs a single shallow fetch of refspec into the staged ref. pin holds `-c`
+// settings that must precede the subcommand; sshLog is the file ssh's -E option names ("" over
+// https). "--" ends git's options, so git reads repoURL as the repository whatever it starts
+// with (ValidateRepoURL refuses a leading "-" as well).
+func (r *Repo) fetchOnce(ctx context.Context, env, pin []string, repoURL, refspec, sshLog string) (string, error) {
+	if sshLog != "" {
+		_ = os.Remove(sshLog) // ssh appends to it: each run reads only its own messages
+	}
+	args := append(append([]string{}, pin...),
+		"fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+		"--force", "--quiet", "--depth=1", "--", repoURL, refspec)
+	_, errb, ferr := r.run(ctx, env, args...)
+	if ferr != nil {
+		return "", fetchError(ctx, readSSHLog(sshLog), errb, ferr)
+	}
+	sha, err := r.ResolveRef(ctx, StagedRef)
+	if err != nil && ctx.Err() != nil {
+		return "", fetchError(ctx, nil, []byte(RawStderr(err)), err)
+	}
+	return sha, err
+}
+
+// curlResolveEntry is the CURLOPT_RESOLVE entry pinning rm's host and port to its checked
+// addresses, comma-separated in resolver order (an IPv6 address in brackets); curl 7.59 and
+// later take the list and try the addresses in turn.
+func curlResolveEntry(rm remote) string {
+	list := make([]string, len(rm.addrs))
+	for i, a := range rm.addrs {
+		list[i] = a.String()
+		if a.Is6() {
+			list[i] = "[" + list[i] + "]"
+		}
+	}
+	return rm.host + ":" + rm.port + ":" + strings.Join(list, ",")
 }
 
 // clearStaleLocks removes the lock files a crashed git op can strand in the bare repo: the
@@ -86,25 +213,32 @@ func (r *Repo) clearStaleLocks() {
 }
 
 // credEnv writes credential material into credDir (0600) and returns the git env
-// extras that reference it (askpass helper for https, GIT_SSH_COMMAND for ssh).
-func credEnv(credDir, repoURL string, creds Creds) ([]string, error) {
-	if creds.SSHKey != "" {
-		keyPath := filepath.Join(credDir, "id")
-		// Normalize line endings: a private key pasted into a browser <textarea> is submitted with
-		// CRLF (per the HTML form spec), and OpenSSH rejects a key file containing '\r' as "invalid
-		// format" — which surfaces as an opaque "authentication failed". Strip CR to LF.
-		if err := os.WriteFile(keyPath, []byte(ensureTrailingNL(stripCR(creds.SSHKey))), 0o600); err != nil {
-			return nil, err
+// extras that reference it (askpass helper for https, GIT_SSH_COMMAND for ssh). Every ssh
+// remote gets GIT_SSH_COMMAND, key or not, so ssh connects to the checked address.
+func credEnv(credDir string, creds Creds, rm remote) ([]string, error) {
+	if rm.scheme == "ssh" {
+		// -E: ssh writes its own messages to a file the server can't reach (sshCouldNotConnect).
+		sshCmd := "ssh -E " + shJoin(filepath.Join(credDir, sshLogName))
+		if creds.SSHKey != "" {
+			keyPath := filepath.Join(credDir, "id")
+			// Normalize line endings: a private key pasted into a browser <textarea> is submitted with
+			// CRLF (per the HTML form spec), and OpenSSH rejects a key file containing '\r' as "invalid
+			// format" — which surfaces as an opaque "authentication failed". Strip CR to LF.
+			if err := os.WriteFile(keyPath, []byte(ensureTrailingNL(stripCR(creds.SSHKey))), 0o600); err != nil {
+				return nil, err
+			}
+			khPath := filepath.Join(credDir, "known_hosts")
+			if err := os.WriteFile(khPath, []byte(stripCR(creds.KnownHosts)), 0o600); err != nil {
+				return nil, err
+			}
+			// StrictHostKeyChecking=yes with a pinned known_hosts; empty known_hosts
+			// fails closed. IdentitiesOnly so only our key is offered.
+			sshCmd += fmt.Sprintf(" -i %s -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=%s -o BatchMode=yes",
+				shJoin(keyPath), shJoin(khPath))
+		} else {
+			sshCmd += " -o BatchMode=yes"
 		}
-		khPath := filepath.Join(credDir, "known_hosts")
-		if err := os.WriteFile(khPath, []byte(stripCR(creds.KnownHosts)), 0o600); err != nil {
-			return nil, err
-		}
-		// StrictHostKeyChecking=yes with a pinned known_hosts; empty known_hosts
-		// fails closed. IdentitiesOnly so only our key is offered.
-		sshCmd := fmt.Sprintf("ssh -i %s -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=%s -o BatchMode=yes",
-			shJoin(keyPath), shJoin(khPath))
-		return []string{"GIT_SSH_COMMAND=" + sshCmd}, nil
+		return []string{"GIT_SSH_COMMAND=" + sshCmd + " " + sshPinOptions(rm)}, nil
 	}
 	if tok := strings.TrimSpace(creds.Token); tok != "" {
 		tokPath := filepath.Join(credDir, "token")
@@ -123,6 +257,19 @@ func credEnv(credDir, repoURL string, creds Creds) ([]string, error) {
 	}
 	// Public repo (no creds) — fine for https public clones.
 	return nil, nil
+}
+
+// sshPinOptions makes ssh connect to rm.addr, this attempt's checked address (HostName), while it still checks
+// the host key recorded under the name (HostKeyAlias; "[host]:port" off port 22, the form
+// `ssh-keyscan -p` writes). CheckHostIP=no: no second known_hosts lookup by address.
+func sshPinOptions(rm remote) string {
+	alias := rm.host
+	if rm.port != "22" {
+		alias = "[" + rm.host + "]:" + rm.port
+	}
+	// ConnectTimeout: a blackholed address would otherwise hold an attempt for the kernel's TCP timeout
+	// (~2 min on Linux) before the next checked address is tried.
+	return "-o CheckHostIP=no -o HostName=" + shJoin(rm.addr.String()) + " -o HostKeyAlias=" + shJoin(alias) + " -o ConnectTimeout=20"
 }
 
 // IsAncestor reports whether commit a is an ancestor of commit b (i.e. b
@@ -276,6 +423,8 @@ func (r *Repo) ArchiveTo(ctx context.Context, sha, destDir string, skip func(rel
 	defer cancel()
 	cmd := exec.CommandContext(actx, r.binary, append(r.hardenedFlags(), "archive", "--format=tar", sha)...) // #nosec G204 -- r.binary is "git" (Open); the argv is static flags and a full sha checked above; no shell
 	cmd.Env = r.baseEnv()
+	inOwnGroup(cmd)
+	cmd.WaitDelay = gitWaitDelay
 	var errb cappedBuffer
 	errb.cap = 64 << 10
 	cmd.Stderr = &errb
@@ -299,6 +448,8 @@ func (r *Repo) ArchiveTo(ctx context.Context, sha, destDir string, skip func(rel
 	switch {
 	case in.tooLarge:
 		return fmt.Errorf("git: the commit's files are larger than %s, the checkout limit", sizeString(archiveLimit))
+	case (xerr != nil || werr != nil) && ctx.Err() != nil:
+		return ctx.Err() // the cut-off stream and the killed git are the cancel's doing
 	case werr != nil && (xerr == nil || (cmd.ProcessState.Exited() && !cmd.ProcessState.Success())):
 		// git failed on its own (a missing object, say): that, not the cut-off stream, is the cause. A
 		// git that had already exited 0 when the cancel above came reports the cancel, not a failure.

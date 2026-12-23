@@ -34,6 +34,9 @@ edge:
   # Off by default.
   # l4_enabled: true
   # l4_nginx_digest: ""               # optional SHA-256 pin of the nginx binary
+  # Optional: the SHA-256 (sha256sum) of the Caddy build Mooring downloads for DNS plugins or a
+  # newer version. A download with another SHA-256 is refused. Unset: any download is used.
+  # caddy_sha256: "<64 lower-case hex characters>"
   # DNS provider tokens for wildcard certificates (DNS-01). A dns01 block names one with
   # credential: "<name>"; the dashboard's Settings page offers these names.
   # dns01_credentials:

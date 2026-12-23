@@ -180,7 +180,7 @@ var Movable = []MovableKey{
 var FileOnly = []string{
 	"bind_addr", "encryption_key", "encryption_key_previous", "ip_allowlist", "trust_proxy", "trusted_proxies",
 	"auth", "users", "admin", "cookie", "github", "setup",
-	"edge.mode", "edge.cas", "edge.l4_nginx_digest", "edge.client_ip_header", "edge.dns01_credentials",
+	"edge.mode", "edge.cas", "edge.l4_nginx_digest", "edge.caddy_sha256", "edge.client_ip_header", "edge.dns01_credentials",
 	"docker.proxy_addr", "docker.external_proxy",
 	"caddy_editor", "compose_validation", "protected_projects",
 	"server.file_roots", "server.deb_cache_dir",

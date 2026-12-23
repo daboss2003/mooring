@@ -17,13 +17,36 @@ A service can be auto-scaled when all of these hold:
 | Rule | Checked by Mooring |
 |---|---|
 | It is reached through an [edge route](./definition-file.md#edge-routes) or an [L4 route](./definition-file.md#l4-routes). | No. You confirm it. |
-| It publishes no host port. | No. You confirm it. |
+| It publishes no host port (`publish: true` under `ports`). | By `mooring validate`, by a deploy and when the policy is saved in the dashboard. |
 | It keeps no state of its own between requests and can be stopped at any time. | No. You confirm it. |
-| It has no writable volume. | Every check of the scaler. |
-| Its image is not a database, cache, broker or store (`postgres`, `redis`, `rabbitmq`, `minio`, `prometheus` and similar). | When the policy is saved in the dashboard, and every check of the scaler. |
+| It has no writable volume. | By `mooring validate`, by a deploy, when the policy is saved in the dashboard, and every check of the scaler. |
+| Its image is not a database, cache, broker or store (`postgres`, `redis`, `rabbitmq`, `minio`, `prometheus` and similar). | By `mooring validate`, by a deploy, when the policy is saved in the dashboard, and every check of the scaler. |
 | It has no `replicas`, is not a scheduled-task service and is not the target of a `forward: kernel` L4 route. | When `mooring.yaml` is read. |
 
 A service that stops meeting a checked rule is scaled back to `min` and left at that count.
+
+The checks by `mooring validate`, a deploy and the dashboard apply to an enabled policy that allows
+more than one copy (`max`, or `min` when it is larger, above 1). The messages are listed under
+[`spec.scaling`](./definition-file.md#scaling); the dashboard answers `422`
+`scaling policy rejected: <message>`. An app deployed before v0.38.0 with such a policy keeps
+running, and its next deploy is refused until `mooring.yaml` changes.
+
+The dashboard checks the service in the app's stored `mooring.yaml`. Without a readable one:
+
+| App | Policy saved in the dashboard |
+|---|---|
+| Its stored `mooring.yaml` can't be read, for example it fails its integrity check | Refused. |
+| Created before `mooring.yaml` (a provisioned app) | Checked against the service in its stored spec, with the same messages. |
+| Any other app without a stored `mooring.yaml` | Refused. |
+
+The refusals, each after `scaling policy rejected: `:
+
+- `app "<slug>" has no stored mooring.yaml yet — deploy it once, then set scaling`
+- `app "<slug>"'s stored mooring.yaml can't be read — deploy it again, then set scaling`
+- `app "<slug>"'s stored spec can't be read`
+- `service "<service>" is not in app "<slug>"'s stored spec`
+
+A policy that is turned off, or allows one copy, is saved without this check.
 
 A stream service (DNS, MQTT) can be auto-scaled behind an L4 route. This needs the
 [L4 load balancer](./edge-proxies-and-load-balancing.md#the-l4-load-balancer).
@@ -70,8 +93,10 @@ A stream service (DNS, MQTT) can be auto-scaled behind an L4 route. This needs t
 4. Open the service's page. **Desired replicas** shows the number of copies the scaler is keeping.
 
 - `per_replica_mem_mib` and `per_replica_cpu_milli` are required for an enabled policy. Without
-  them the deploy fails with
-  `scaling requires non-zero per-replica memory and cpu reservations`, after the services started.
+  them the deploy fails before the build with
+  `apply scaling for "api": scaling requires non-zero per-replica memory and cpu reservations`,
+  and the app's state is `update_blocked`. So does a policy whose thresholds the scaler refuses
+  (`apply scaling for "api": scaling policy invalid: …`).
 - Set `mem_limit` on the service. The memory signal is measured against it; a copy without
   `mem_limit` gives no memory reading.
 - All keys and defaults: [`spec.scaling`](./definition-file.md#scaling).
@@ -86,6 +111,22 @@ A stream service (DNS, MQTT) can be auto-scaled behind an L4 route. This needs t
 4. Tick **Enable auto-scaling for this service** and click **Save scaling policy**.
 
 The policy applies at once, without a deploy. Saving needs the `deployer` or `owner` role.
+
+A refused save answers `422` `scaling policy rejected: <message>` and stores nothing. Besides the
+[rules above](#which-services-can-be-auto-scaled), the save is refused when a scaling entry, a route
+or the `ops_interface` block of the app's stored `mooring.yaml` would be refused at a deploy, for
+example:
+
+```text
+scaling policy rejected: apply scaling for "web": scaling policy invalid: cpu up/down thresholds must differ by >= 20 points (dead band)
+scaling policy rejected: apply scaling for "web": scaling requires non-zero per-replica memory and cpu reservations
+scaling policy rejected: apply ops_interface: shared secret must be at least 16 characters
+```
+
+When another dashboard save or a deploy stores the app's `mooring.yaml` between the save's read of
+it and its write, the save stores nothing and answers `422`
+`scaling policy rejected: mooring.yaml changed meanwhile (another save or a deploy) — reload the page and try again`.
+Save the policy again.
 
 - A deploy applies the `spec.scaling` entries in `mooring.yaml`. A service without an entry keeps
   the policy it has.

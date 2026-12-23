@@ -1037,6 +1037,13 @@ func FuzzRenderRedirect(f *testing.F) {
 		if h == "other.example.org" {
 			return // collides with the fixed route; the store never allows it
 		}
+		if h == "admin.example.com" {
+			// Left out (RefusedHosts): the dashboard's own redirects are the only ones on its hostname.
+			if bytes.Contains(out, []byte("172.18.0.5")) {
+				t.Fatalf("a route on the dashboard hostname was rendered:\n%s", out)
+			}
+			return
+		}
 		redirects := 0
 		for _, rt := range rdRoutes(t, out) {
 			if len(rt.sets) == 1 && rt.sets[0].Protocol == "http" && len(rt.sets[0].Host) == 1 && rt.sets[0].Host[0] == h {
@@ -1437,9 +1444,14 @@ func TestRenderDashboardWebhookAbusePaths(t *testing.T) {
 			t.Errorf("%d targets are passed on; the table lists 6", forwarded)
 		}
 	}
-	// A route of an app that claims the dashboard hostname is still refused.
-	if _, err := Render(adminBase(), []Route{rdRoute1("admin.example.com", "/webhook", "172.18.0.5:8080")}, nil); err == nil || !strings.Contains(err.Error(), "collides with the admin vhost") {
-		t.Errorf("an app route on the dashboard hostname must fail the render, got %v", err)
+	// A route of an app that claims the dashboard hostname is left out (RefusedHosts): the render does not
+	// fail, and is the one without that route.
+	claimed, err := Render(adminBase(), []Route{rdRoute1("admin.example.com", "/webhook", "172.18.0.5:8080")}, nil)
+	if err != nil {
+		t.Fatalf("an app route on the dashboard hostname must be left out, not fail the render: %v", err)
+	}
+	if plain := rdRender(t, adminBase(), nil); !bytes.Equal(claimed, plain) {
+		t.Errorf("an app route on the dashboard hostname must render nothing:\n%s", claimed)
 	}
 }
 

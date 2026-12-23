@@ -12,5 +12,7 @@ services:
             - ./.mooring/certs/broker/mqtt.example.com:/mosquitto/certs:ro
         environment:
             - LOG_DEST=stdout
+        cap_drop:
+            - NET_RAW
 volumes:
     broker_data: null

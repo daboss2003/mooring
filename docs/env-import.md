@@ -50,12 +50,12 @@ and, for an app with no stored values, against the
 | Rule | Detail |
 |---|---|
 | Lines | `KEY=value`. Empty lines and lines starting with `#` are skipped. A leading `export ` is dropped. |
-| Keys | `^[A-Z_][A-Z0-9_]*$`: upper-case letters, digits and `_`. Any other key refuses the whole import. |
+| Keys | `^[A-Z_][A-Z0-9_]*$`: upper-case letters, digits and `_`. Any other key refuses the whole import. The dashboard also refuses a key that looks like a credential ([refusals](#refusals)). |
 | Quotes | One pair of matching `"` or `'` around the value is removed. |
 | Expansion | None. `$VAR` and `${VAR}` are stored as text. |
 | Multi-line values | Not supported: each line is one value. |
 | Size | At most 256 KiB. |
-| NUL bytes | A value with a NUL byte refuses the import. |
+| NUL bytes | A value with a NUL byte refuses the import. The dashboard also refuses a value with a carriage return. |
 
 ## Import from the dashboard
 
@@ -63,7 +63,21 @@ and, for an app with no stored values, against the
 2. Under **Import from a `.env` file**, choose the file and press **Import**.
 3. The page lists the new keys under **Variables** and **Secrets**.
 
-Keys that already exist are updated, secrets included.
+Keys that already exist are updated. When the file would change the value of a secret that already
+has one, or turn a secret into a variable, nothing is saved. The page answers `409` and shows:
+
+```text
+This import would change these secrets: DATABASE_URL, API_TOKEN (API_TOKEN stops being a secret). Nothing was saved.
+```
+
+To apply the whole file, tick **Confirm these changes**, choose the same file again under
+**Choose the same file again** and press **Import and change these secrets**. When the stored
+secrets changed in the meantime and the file now changes other secrets, nothing is saved and the
+page adds:
+`The secrets it would change are not the ones you confirmed: the environment changed after the list was shown. Check the list again.`
+
+The audit entry `env_import_file` has the counts, `N added, N changed, N unchanged, N applied`,
+followed by `; N rotations confirmed` after a confirmed import.
 
 ## Import from the CLI
 
@@ -132,11 +146,18 @@ That file can't change Compose's settings either:
 
 ## Refusals
 
+The dashboard checks the file in the order of the first three rows and imports nothing when one
+refuses it. Its refusals name lines, never keys or values: every line the check applies to (a key
+set on several lines is listed on each), at most 10 line numbers, then `and N more`.
+
 | Message | Cause |
 |---|---|
-| `env key "…" is invalid (must match ^[A-Z_][A-Z0-9_]*$)` | A key with lower-case letters or other characters. |
+| `import rejected: the key on line 3 looks like a credential, not a variable name — write it as NAME=value`, `import rejected: the keys on lines 1, 3 look like credentials, not variable names — write them as NAME=value` | The dashboard: a key of 24 characters or more with a lower-case letter, an upper-case letter and a digit and no `_`; of 24 characters or more, all capital letters and the digits `2`–`7` (base32), with at least one digit; or of 32 characters or more, all hex digits. Every line is checked, keys already stored included. |
+| `import rejected: env key on line 3 is invalid (must match ^[A-Z_][A-Z0-9_]*$)`, `import rejected: env keys on lines 1, 3 are invalid (…)` | The dashboard: a key with lower-case letters or other characters, for example a pasted URL. |
+| `import rejected: the value on line 3 must not contain NUL or newlines`, `import rejected: the values on lines 2, 3 must not contain NUL or newlines` | The dashboard: a value with a NUL byte or a carriage return. |
+| `env key "…" is invalid (must match ^[A-Z_][A-Z0-9_]*$)` | The CLI: a key with lower-case letters or other characters. |
+| `env value for "…" contains a NUL byte` | The CLI: a binary value. |
 | `import too large (… bytes, max 262144)` | The file is over 256 KiB. |
-| `env value for "…" contains a NUL byte` | A binary value. |
 | `the app's environment would take … in Mooring's store, more than the 16 MiB it keeps per app (env values and secrets together); …` | The import would take the app's stored values over 16 MiB ([size limit](./config-files-and-secrets.md#size-limit)). The dashboard prefixes it with `env not saved: `. Nothing is imported. |
 | `slug must match [a-z][a-z0-9-]{1,30}` | A wrong `--slug`. |
 | `env not changed: <message>` | The dashboard: the app's stored values [can't be read](./config-files-and-secrets.md#when-the-stored-values-cant-be-read). Nothing is imported. |

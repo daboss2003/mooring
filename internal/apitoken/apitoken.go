@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -199,6 +200,32 @@ func CIDRUnion(records []Record, now int64) []netip.Prefix {
 		}
 	}
 	return out
+}
+
+// DeployCIDRUnion returns the address ranges of every ACTIVE token that holds a deploy:write:<slug>
+// scope, each once, sorted: the ranges the managed edge forwards POST /api/v1/apps/<slug>/deploy
+// on the dashboard hostname from (the dashboard still verifies the token, its scope and its own
+// ranges). A 0-bit range is left out whatever the record says: ParseCIDRs refuses one at mint, and
+// the edge must never open the endpoint to every address.
+func DeployCIDRUnion(records []Record, now int64) []netip.Prefix {
+	var out []netip.Prefix
+	for _, r := range records {
+		if !r.active(now) || !slices.ContainsFunc(r.Scopes, deployRe.MatchString) {
+			continue
+		}
+		for _, p := range r.CIDRs {
+			if p.IsValid() && p.Bits() > 0 {
+				out = append(out, p.Masked())
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b netip.Prefix) int {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		return a.Bits() - b.Bits()
+	})
+	return slices.Compact(out)
 }
 
 func randHex(n int) (string, error) {

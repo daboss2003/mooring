@@ -401,7 +401,7 @@ func TestCatchAllConsentKeepsAPendingDomainChange(t *testing.T) {
 
 func TestRestoreVolumeHelperImageFromTheEffectiveConfig(t *testing.T) {
 	const dash = "registry.example/tools/tar:1.2"
-	const def = "busybox:1.36"
+	def := (&config.Config{}).BackupHelperImage() // the pinned busybox
 	cases := []struct {
 		name  string
 		file  string // appended to config.yaml

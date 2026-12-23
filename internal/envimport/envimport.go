@@ -24,6 +24,9 @@ const maxImportBytes = 256 << 10
 // importKeyRe is the §7.9 import key grammar — UPPER_SNAKE only.
 var importKeyRe = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
 
+// ValidKey reports whether key is a name Parse accepts (^[A-Z_][A-Z0-9_]*$).
+func ValidKey(key string) bool { return importKeyRe.MatchString(key) }
+
 // secretKeyHint biases classification toward "secret" by NAME (a value that doesn't
 // look high-entropy but whose key says SECRET/TOKEN/etc. is still treated as secret).
 var secretKeyHint = regexp.MustCompile(`(SECRET|TOKEN|PASSWORD|PASSWD|_PASS|PRIVATE|CREDENTIAL|APIKEY|API_KEY|_KEY|AUTH|SALT|SEED|DSN|CONNECTION_STRING|ACCESS_KEY)`)

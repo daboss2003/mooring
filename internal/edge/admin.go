@@ -163,7 +163,67 @@ const (
 	RouteLastKnown  RouteState = "last_known" // discovery unavailable: proxies to the addresses it last confirmed (≤ lkgTTL old)
 	RouteUnroutable RouteState = "unroutable" // no running container, or discovery unavailable past lkgTTL: answers 503
 	RoutePending    RouteState = "pending"    // saved after this pass's discovery ran: 503 until the next reconcile
+	RouteRefused    RouteState = "refused"    // not served at all (RefusedHosts): Reason says why
 )
+
+// Refused is a hostname the last committed reconcile left out (RefusedHosts): a route's or a cert
+// binding's (CertOnly). AppID is the app that declared it, "" when none is known.
+type Refused struct {
+	Hostname string
+	AppID    string
+	CertOnly bool
+	Reason   string
+}
+
+// Refused returns the hostnames the last committed reconcile left out, sorted by Hostname. Empty
+// when none (or before the first committed reconcile).
+func (r *Reconciler) Refused() []Refused {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]Refused(nil), r.refusedHosts...)
+}
+
+// refusedList is Refused for one render: one entry per refused host (lower case), from its first enabled
+// route (AppID) or, for a host no enabled route names, its first cert-only entry (CertOnly), sorted by
+// Hostname. nil when nothing is refused.
+func refusedList(routes []Route, certOnly []CertHost, refused map[string]string) []Refused {
+	if len(refused) == 0 {
+		return nil
+	}
+	byHost := map[string]Refused{}
+	add := func(host string, e Refused) {
+		h := strings.ToLower(strings.TrimSpace(host))
+		why, ok := refused[h]
+		if _, dup := byHost[h]; !ok || dup {
+			return
+		}
+		e.Hostname, e.Reason = h, why
+		byHost[h] = e
+	}
+	for _, rt := range routes {
+		if rt.Enabled {
+			add(rt.Hostname, Refused{AppID: rt.AppID})
+		}
+	}
+	for _, ch := range certOnly {
+		add(ch.Hostname, Refused{AppID: ch.AppID, CertOnly: true})
+	}
+	out := make([]Refused, 0, len(byHost))
+	for _, e := range byHost {
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })
+	return out
+}
+
+// SetAPIDeployRanges registers the source of BaseConfig.APIDeployRanges, read on every reconcile
+// under the reconcile lock: fn must be lock-free and quick, and the slice it returns is never
+// modified.
+func (r *Reconciler) SetAPIDeployRanges(fn func() []netip.Prefix) {
+	r.hooksMu.Lock()
+	r.apiDeployRanges = fn
+	r.hooksMu.Unlock()
+}
 
 // RouteStatus is the served state of one enabled route after the last committed reconcile.
 type RouteStatus struct {
@@ -242,8 +302,10 @@ type Reconciler struct {
 	// about each entry the render leaves out (see SetBlocklist, SetBlockDrop).
 	blocklist   func() []netip.Prefix
 	onBlockDrop func(p netip.Prefix, why string)
+	// apiDeployRanges returns BaseConfig.APIDeployRanges for this cycle (SetAPIDeployRanges).
+	apiDeployRanges func() []netip.Prefix
 
-	// hooksMu guards poolFn, onStatus, blocklist and onBlockDrop: they are wired after the Caddy
+	// hooksMu guards poolFn, onStatus, blocklist, onBlockDrop and apiDeployRanges: they are wired after the Caddy
 	// supervisor has started, and a Caddy launch reconciles from its own goroutine.
 	hooksMu sync.RWMutex
 	// pendingAllow is a dashboard allowlist set by SetAdminAllowlist that no accepted render carries
@@ -273,7 +335,9 @@ type Reconciler struct {
 	committedGen uint64                  // generation of the discovery behind the committed render
 	lkg          map[string]lkgPool      // PoolKey → last confirmed endpoints
 	status       map[string]RouteStatus  // routeKey → served state
+	refusedHosts []Refused               // the hosts the committed render left out (RefusedHosts), sorted
 	blockDropped map[netip.Prefix]string // block list entries the last render left out, and why
+	apiDropped   map[netip.Prefix]string // API deploy ranges the last render left out, and why
 
 	dmu      sync.Mutex
 	draining map[string]time.Time // container id → exclusion expiry
@@ -698,12 +762,45 @@ func (r *Reconciler) renderBase() BaseConfig {
 		base.Wildcards = r.wildcards()
 	}
 	r.hooksMu.RLock()
-	bl := r.blocklist
+	bl, api := r.blocklist, r.apiDeployRanges
 	r.hooksMu.RUnlock()
 	if bl != nil {
 		base.Blocked = bl()
 	}
+	if api != nil {
+		base.APIDeployRanges = api()
+	}
 	return base
+}
+
+// newAPIDeployDrops returns the API deploy ranges base's render leaves out that the previous reconcile
+// didn't (or left out for another reason), and remembers the current set. Called under r.mu.
+func (r *Reconciler) newAPIDeployDrops(base BaseConfig) []blockDrop {
+	_, dropped := filterAPIDeployRanges(base.APIDeployRanges)
+	cur := make(map[netip.Prefix]string, len(dropped))
+	var fresh []blockDrop
+	for _, d := range dropped {
+		if _, dup := cur[d.p]; dup {
+			continue
+		}
+		cur[d.p] = d.why
+		if why, ok := r.apiDropped[d.p]; !ok || why != d.why {
+			fresh = append(fresh, d)
+		}
+	}
+	r.apiDropped = cur
+	return fresh
+}
+
+// logAPIDeployDrops logs each newly left-out API deploy range. Render can't log; the Reconciler tells
+// once per range while it stays left out. Called without r.mu.
+func (r *Reconciler) logAPIDeployDrops(drops []blockDrop) {
+	if r.log == nil {
+		return
+	}
+	for _, d := range drops {
+		r.log.Warn("edge: an API deploy address range is left out of the edge", "prefix", d.p.String(), "why", d.why)
+	}
 }
 
 // newBlockDrops returns the block list entries base's render leaves out that the previous reconcile
@@ -787,13 +884,17 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 	// revoked catch-all stops serving now rather than lingering until the app redeploys (fail-open).
 	routes = r.keepCatchAlls(routes)
 	now := r.clock()
-	lkg, status, changes := r.plan(routes, disc, poolFn != nil, now)
 	base := r.renderBase()
+	certOnly := r.certOnly()
+	// The hosts this render leaves out (Render applies the same rule): their routes are reported as
+	// refused, never dialed.
+	refused := RefusedHosts(base, routes, certOnly)
+	lkg, status, changes := r.plan(routes, disc, poolFn != nil, now, refused)
 	pendAllow := r.pendingAdminAllowlist()
 	if pendAllow != nil {
 		base.AdminAllowlist = *pendAllow
 	}
-	cfg, err := Render(base, routes, r.certOnly())
+	cfg, err := Render(base, routes, certOnly)
 	// listErr is Render's refusal of the pending list, once the list is given up for it.
 	var listErr error
 	if err != nil && pendAllow != nil {
@@ -801,7 +902,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		// route) it stays pending for the reconcile after that is fixed.
 		prev := base
 		prev.AdminAllowlist = r.base.AdminAllowlist
-		if prevCfg, perr := Render(prev, routes, r.certOnly()); perr == nil {
+		if prevCfg, perr := Render(prev, routes, certOnly); perr == nil {
 			// Intentional: the reconcile goes on with the previous list instead of returning here. It
 			// may be a deploy's or the scaler's, carrying a route or pool change that must not wait for
 			// the next reconcile because a reload's list was refused. The refused list is in no render
@@ -813,9 +914,14 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		}
 	}
 	dropFn, drops := r.newBlockDrops(base)
+	apiDrops := r.newAPIDeployDrops(base)
+	report := func() {
+		reportBlockDrops(dropFn, drops)
+		r.logAPIDeployDrops(apiDrops)
+	}
 	if err != nil {
 		r.mu.Unlock()
-		reportBlockDrops(dropFn, drops)
+		report()
 		return fmt.Errorf("edge: render: %w", err) // unsafe route → never applied
 	}
 	// Idempotent: a render byte-identical to the last applied one (the common case for the periodic
@@ -856,7 +962,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 				r.refused, r.refusedCfg = lerr.Error(), cfg
 			}
 			r.mu.Unlock()
-			reportBlockDrops(dropFn, drops)
+			report()
 			if listErr != nil {
 				// Nothing was applied: the load's own error, with the list's (it is given up either way).
 				return errors.Join(lerr, listErr)
@@ -872,6 +978,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 	r.refused, r.refusedCfg = "", nil
 	r.committedGen = gen
 	r.lkg, r.status = lkg, status
+	r.refusedHosts = refusedList(routes, certOnly, refused)
 	// The owner records each refusal before the lock is released, so a concurrent reconcile already
 	// leaves the refused wildcard out instead of running the whole isolation again.
 	for i := range rejected {
@@ -881,7 +988,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		}
 	}
 	r.mu.Unlock()
-	reportBlockDrops(dropFn, drops)
+	report()
 	if allowChanged {
 		r.notifyAllowlistAccepted()
 	}
@@ -1092,9 +1199,10 @@ func tokenForms(tok string) []string {
 
 // plan decides, for every enabled route, what the edge dials — setting routes[i].Pool or
 // routes[i].Unroutable — and returns the next last-known-good pools, the route statuses, and the
-// routes whose state changed. It never lets a route fall back to its service-name upstream. Called
-// under r.mu.
-func (r *Reconciler) plan(routes []Route, disc Discovery, discovering bool, now time.Time) (map[string]lkgPool, map[string]RouteStatus, []StatusChange) {
+// routes whose state changed. It never lets a route fall back to its service-name upstream. A route on
+// a refused host (RefusedHosts: refused) is RouteRefused with the reason: it is not rendered, so it is
+// neither dialed nor answered with a 503. Called under r.mu.
+func (r *Reconciler) plan(routes []Route, disc Discovery, discovering bool, now time.Time, refused map[string]string) (map[string]lkgPool, map[string]RouteStatus, []StatusChange) {
 	lkg := make(map[string]lkgPool, len(r.lkg))
 	for k, v := range r.lkg {
 		lkg[k] = v
@@ -1107,14 +1215,17 @@ func (r *Reconciler) plan(routes []Route, disc Discovery, discovering bool, now 
 		if !rt.Enabled {
 			continue
 		}
+		st := RouteStatus{Hostname: rt.Hostname, PathPrefix: rt.PathPrefix, AppID: rt.AppID, Upstream: rt.Upstream}
 		key := PoolKey(*rt)
 		live[key] = true
-		st := RouteStatus{Hostname: rt.Hostname, PathPrefix: rt.PathPrefix, AppID: rt.AppID, Upstream: rt.Upstream}
+		why, isRefused := refused[strings.ToLower(strings.TrimSpace(rt.Hostname))]
 		svc := rt.AppID + "/" + upstreamService(rt.Upstream)
 		pool := disc.Pools[key]
 		prev, havePrev := lkg[key]
 		fresh := havePrev && now.Sub(prev.confirmed) < lkgTTL
 		switch {
+		case isRefused:
+			st.State, st.Reason = RouteRefused, why
 		case len(rt.dials()) > 0:
 			// The upstream is already an IP literal (tests, hand-seeded routes): nothing to discover.
 			st.State, st.Dials = RouteRoutable, rt.dials()

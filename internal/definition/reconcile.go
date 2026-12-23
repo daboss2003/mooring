@@ -96,6 +96,7 @@ func toProvisionSpec(d *Definition) provision.Spec {
 			MemLimit: svc.MemLimit, MemReservation: svc.MemReservation, StopGracePeriod: svc.StopGracePeriod,
 			Ulimits:  toProvisionUlimits(svc.Ulimits),
 			Replicas: svc.Replicas, CPUs: svc.CPUs, ShmSize: svc.ShmSize,
+			NetRaw:    svc.NetRaw,
 			Scheduled: scheduled[name],
 		}
 		if svc.Build != nil {
@@ -190,15 +191,35 @@ func ValidateForSubmit(d *Definition) error {
 	}
 	// The stateful image list grows between versions, so this check can't live in Parse.
 	for _, name := range d.Spec.serviceNames() {
-		if svc := d.Spec.Compose.Services[name]; svc.Replicas > 1 && svc.Image != "" && scale.StatefulImage(svc.Image) {
-			return fmt.Errorf("service %q replicas %d: %q is a stateful image (database, broker or store) — run one copy", name, svc.Replicas, svc.Image)
+		if svc := d.Spec.Compose.Services[name]; svc.Replicas > 1 {
+			if why := statefulConflict(svc); why != "" {
+				return fmt.Errorf("service %q replicas %d: %s", name, svc.Replicas, why)
+			}
 		}
 		// Here rather than in Parse: a release deployed before Mooring set the variable may still be regenerated.
 		if _, ok := d.Spec.Compose.Services[name].Env[provision.CommitEnvKey]; ok {
 			return fmt.Errorf("service %q env %s is set by Mooring (the deployed commit) — remove it", name, provision.CommitEnvKey)
 		}
 	}
+	// Autoscaling that can run more than one copy: refused like replicas (the volume and port
+	// checks ran in validateNewInput above; the stateful image list is checked here only).
+	for _, sc := range d.Spec.Scaling {
+		if key, n, ok := scalingCopies(sc); ok {
+			if why := statefulConflict(d.Spec.Compose.Services[sc.Service]); why != "" {
+				return fmt.Errorf("service %q scaling %s %d: %s", sc.Service, key, n, why)
+			}
+		}
+	}
 	return nil
+}
+
+// statefulConflict says why copies of svc's image can't run side by side: it is a stateful image.
+// Checked at submit only (the list grows between versions).
+func statefulConflict(svc Service) string {
+	if svc.Image != "" && scale.StatefulImage(svc.Image) {
+		return fmt.Sprintf("%q is a stateful image (database, broker or store) — run one copy", svc.Image)
+	}
+	return ""
 }
 
 // Validate runs the full reconcile validation: the submit-time checks, §5.6 over the

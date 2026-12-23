@@ -11,7 +11,8 @@ import (
 // composeFile is the ENTIRE shape the generator can emit. There is deliberately
 // no field for privileged / cap_add / devices / network_mode / pid / ipc / uts /
 // security_opt / host binds / :80:443 — they cannot be expressed, so no input can
-// produce them. yaml.Marshal (never string concatenation) renders it.
+// produce them. cap_drop only ever takes away NET_RAW. yaml.Marshal (never string
+// concatenation) renders it.
 type composeFile struct {
 	Name     string                    `yaml:"name"`
 	Services map[string]composeService `yaml:"services"`
@@ -35,6 +36,9 @@ type composeService struct {
 	CPUs            float64         `yaml:"cpus,omitempty"`
 	Scale           int             `yaml:"scale,omitempty"`
 	ShmSize         string          `yaml:"shm_size,omitempty"`
+	// CapDrop is [NET_RAW] unless the service sets net_raw: raw sockets (packet capture, ARP and
+	// ICMP spoofing on the app network) are off by default. Nothing else is ever written here.
+	CapDrop []string `yaml:"cap_drop,omitempty"`
 	// Profiles gates a service out of the default `up` (compose only starts a profiled service
 	// when its profile is enabled or via `compose run`). Mooring uses it for scheduled-only
 	// (cron) services so they exist in the compose but never run as long-lived containers.
@@ -97,6 +101,10 @@ func composeArgs(argv []string) []composeArg {
 // service's profile automatically).
 const scheduledProfile = "mooring-scheduled"
 
+// netRawCap is the one capability the generator drops (the compose validator allows cap_drop in
+// exactly this form).
+const netRawCap = "NET_RAW"
+
 // nullYAML marshals to an empty mapping value (the `volname:` named-volume form).
 type nullYAML struct{}
 
@@ -126,6 +134,9 @@ func Generate(spec Spec) ([]byte, error) {
 		}
 		cs.Scale = svc.Replicas
 		cs.ShmSize = svc.ShmSize
+		if !svc.NetRaw {
+			cs.CapDrop = []string{netRawCap}
+		}
 		if svc.Ulimits != nil && svc.Ulimits.Nofile != nil {
 			cs.Ulimits = &composeUlimits{Nofile: &composeNofile{Soft: svc.Ulimits.Nofile.Soft, Hard: svc.Ulimits.Nofile.Hard}}
 		}

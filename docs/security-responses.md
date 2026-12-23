@@ -488,8 +488,8 @@ and the apply counts as failed (the `security_blocking` alert after 3 in a row).
 
 ## Fail2Ban
 
-Mooring does not install, configure or run Fail2Ban, and does not change the host firewall. The
-two keep separate lists.
+Mooring does not install, configure or run Fail2Ban, and its block list does not change the host
+firewall. The two keep separate lists.
 
 | | Mooring's block list | Fail2Ban |
 |---|---|---|

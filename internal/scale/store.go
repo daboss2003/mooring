@@ -70,8 +70,19 @@ func (pr *PolicyRow) unmarshalSignals(raw string) error {
 	return nil
 }
 
-// SavePolicy validates + upserts a policy. A policy must pass Policy.Valid() and
-// carry non-zero per-replica reservations before it can be enabled.
+// Validate is SavePolicy's check of pr, which writes nothing: Policy.Valid() with the custom metrics
+// mirrored into the signals, and non-zero per-replica reservations for an enabled policy.
+func (pr PolicyRow) Validate() error {
+	pr.syncSignals() // on this copy, so Valid() sees the custom signals
+	if ok, why := pr.Policy.Valid(); !ok {
+		return errors.New("scaling policy invalid: " + why)
+	}
+	if pr.Enabled && (pr.PerReplicaMem == 0 || pr.PerReplicaCPU == 0) {
+		return errors.New("scaling requires non-zero per-replica memory and cpu reservations")
+	}
+	return nil
+}
+
 // DeleteApp removes ALL scaling policies and controller state for every service of an
 // app. Used by the app-delete teardown.
 func (s *Store) DeleteApp(ctx context.Context, app string) error {
@@ -82,13 +93,11 @@ func (s *Store) DeleteApp(ctx context.Context, app string) error {
 	return err
 }
 
+// SavePolicy validates (Validate) + upserts a policy. A policy must pass Policy.Valid() and
+// carry non-zero per-replica reservations before it can be enabled.
 func (s *Store) SavePolicy(ctx context.Context, k Key, pr PolicyRow) error {
-	pr.syncSignals() // so Valid() sees the custom signals
-	if ok, why := pr.Policy.Valid(); !ok {
-		return errors.New("scaling policy invalid: " + why)
-	}
-	if pr.Enabled && (pr.PerReplicaMem == 0 || pr.PerReplicaCPU == 0) {
-		return errors.New("scaling requires non-zero per-replica memory and cpu reservations")
+	if err := pr.Validate(); err != nil {
+		return err
 	}
 	sigJSON, err := marshalSignals(pr.Metrics)
 	if err != nil {

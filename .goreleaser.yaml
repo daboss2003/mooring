@@ -35,6 +35,8 @@ archives:
       - README.md
       - docs/**/*
       - deploy/systemd/mooring.service
+      - deploy/systemd/mooring-loopback-guard.service
+      - deploy/systemd/mooring-loopback-guard.nft
       - deploy/socket-proxy/docker-compose.yml
 
 nfpms:
@@ -71,6 +73,13 @@ nfpms:
       # public edge and/or the L4 load balancer (see the file header).
       - src: deploy/systemd/mooring-privileged-ports.conf
         dst: /usr/share/mooring/systemd/mooring-privileged-ports.conf
+      # The loopback guard: an nftables rule that drops packets for 127.0.0.0/8 arriving on an
+      # interface other than lo. Turned on by the package at install and upgrade when nft is there
+      # (postinstall), and by `mooring setup`; removing the package stops it (preremove).
+      - src: deploy/systemd/mooring-loopback-guard.service
+        dst: /usr/lib/systemd/system/mooring-loopback-guard.service
+      - src: deploy/systemd/mooring-loopback-guard.nft
+        dst: /usr/share/mooring/loopback-guard.nft
       - src: deploy/socket-proxy/docker-compose.yml
         dst: /usr/share/mooring/socket-proxy/docker-compose.yml
       - src: deploy/nfpm/config.example.yaml

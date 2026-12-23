@@ -15,7 +15,7 @@ func TestHashOwnerPasswordMemoryBounds(t *testing.T) {
 		}
 	}
 	h, err := hashOwnerPassword(pw, defaultArgon2MemMiB)
-	if err != nil || !strings.Contains(h, "$m=8192,") {
-		t.Errorf("default: hash %q, err %v; want m=8192", h, err)
+	if err != nil || !strings.Contains(h, "$m=19456,") {
+		t.Errorf("default: hash %q, err %v; want m=19456", h, err)
 	}
 }

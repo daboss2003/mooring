@@ -285,9 +285,11 @@ func (r *Runner) pruneBuildCacheHeld(ctx context.Context, keep string, onLine fu
 	return r.runArgv(ctx, "", []string{"builder", "prune", "-a", "-f", r.keepStorageFlag(ctx), keep}, onLine)
 }
 
-// reconcileHelperImage is the tiny throwaway image (busybox has stat + chown) used to read and fix a
-// data volume's ownership. Pinned to the same version as the backup helper.
-const reconcileHelperImage = "busybox:1.36"
+// ReconcileHelperImage is the tiny throwaway image (busybox has stat + chown) used to read and fix a
+// data volume's ownership: the same pinned image as the backup helper (config's default
+// backups.helper_image). The digest is busybox 1.36's multi-arch index (linux/amd64, linux/arm64/v8),
+// so a registry or tag change can't swap what runs next to an app's data.
+const ReconcileHelperImage = "busybox:1.36@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
 
 // ReconcileVolumeOwner ensures a named docker volume's root is owned by uid (recursively), but only
 // when it currently differs — STAT-FIRST, so an already-correct volume costs one cheap helper-container
@@ -313,7 +315,7 @@ func (r *Runner) ReconcileVolumeOwner(ctx context.Context, volName string, uid i
 	// Read the current owner UID of the volume root (read-only mount; --network none — no network is
 	// needed to stat/chown, only the volume is exposed, so the blast radius is that one volume).
 	var out bytes.Buffer
-	statArgv := []string{"run", "--rm", "--network", "none", "-v", volName + ":/v:ro", reconcileHelperImage, "stat", "-c", "%u", "/v"}
+	statArgv := []string{"run", "--rm", "--network", "none", "-v", volName + ":/v:ro", ReconcileHelperImage, "stat", "-c", "%u", "/v"}
 	if err := r.runStreamHeld(ctx, statArgv, &out, func(string) {}); err != nil {
 		return 0, false, err
 	}
@@ -324,7 +326,7 @@ func (r *Runner) ReconcileVolumeOwner(ctx context.Context, volName string, uid i
 	if cur == uid {
 		return cur, false, nil // already correct — the common case, no tree walk
 	}
-	chownArgv := []string{"run", "--rm", "--network", "none", "-v", volName + ":/v", reconcileHelperImage, "chown", "-R", fmt.Sprintf("%d:%d", uid, uid), "/v"}
+	chownArgv := []string{"run", "--rm", "--network", "none", "-v", volName + ":/v", ReconcileHelperImage, "chown", "-R", fmt.Sprintf("%d:%d", uid, uid), "/v"}
 	if err := r.runStreamHeld(ctx, chownArgv, io.Discard, onLine); err != nil {
 		return cur, false, err // chown failed — ownership is unchanged (still cur)
 	}

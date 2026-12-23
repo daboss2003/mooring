@@ -263,9 +263,9 @@ func TestEveryComposeCallUsesTheAppsComposeFile(t *testing.T) {
 		{"certificate renewal", func(t *testing.T) (*Server, []string, string) {
 			calls := lcDocker(t, "")
 			e, _ := lcEnv(t, false)
-			cfg, def := certRenewFixture(t, e)
+			cfg, _ := certRenewFixture(t, e)
 			decoy := cpDecoy(t, e.srv, "shop")
-			e.srv.refreshCertsForApp(ctx, cfg, def)
+			e.srv.refreshCertsForApp(ctx, cfg)
 			if c := calls(); len(c) != 1 || !strings.HasSuffix(c[0], " up -d --no-build --force-recreate -- broker") {
 				t.Fatalf("calls = %q, want one recreate of broker", c)
 			}
@@ -337,6 +337,7 @@ func certRenewFixture(t *testing.T, e *testEnv) (cfg gitstore.Config, def *defin
 	if def, err = definition.Parse([]byte(yaml)); err != nil {
 		t.Fatal(err)
 	}
+	storeRenewable(t, e, "shop", def) // as the deploy left it
 	return cfg, def
 }
 
@@ -429,11 +430,11 @@ func TestScheduledTasksAndRenewalsValidateTheComposeFile(t *testing.T) {
 	t.Run("certificate renewal refuses a file that fails", func(t *testing.T) {
 		calls := lcDocker(t, "")
 		e, _ := lcEnv(t, false)
-		cfg, def := certRenewFixture(t, e)
+		cfg, _ := certRenewFixture(t, e)
 		if err := e.srv.writeComposeFile("shop", []byte(plantedPrivileged)); err != nil {
 			t.Fatal(err)
 		}
-		e.srv.refreshCertsForApp(ctx, cfg, def)
+		e.srv.refreshCertsForApp(ctx, cfg)
 		if len(calls()) != 0 {
 			t.Fatalf("no docker call may run: %q", calls())
 		}
@@ -444,11 +445,11 @@ func TestScheduledTasksAndRenewalsValidateTheComposeFile(t *testing.T) {
 	t.Run("paced certificate renewal refuses a file that fails", func(t *testing.T) {
 		calls := lcDocker(t, "")
 		e, _ := lcEnv(t, true)
-		cfg, def := certRenewFixture(t, e)
+		cfg, _ := certRenewFixture(t, e)
 		if err := e.srv.writeComposeFile("shop", []byte(plantedPrivileged)); err != nil {
 			t.Fatal(err)
 		}
-		e.srv.refreshCertsForApp(ctx, cfg, def)
+		e.srv.refreshCertsForApp(ctx, cfg)
 		if len(calls()) != 0 {
 			t.Fatalf("no docker call may run: %q", calls())
 		}

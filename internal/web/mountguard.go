@@ -775,9 +775,10 @@ func (m *mountStops) newReleaseStarting() {
 }
 
 // newReleaseNotStarted undoes newReleaseStarting when the new release's start call ended with nothing of it
-// created or started (a paced rollout where every step that ran failed, none ran included; an up the start
-// guard refused before compose ran): the containers the deploy stopped are then handled as before the boundary
-// (started again, or removed when they can't start next to what runs).
+// created or started (a paced rollout where every step that ran failed and left no container of the new
+// release, none ran included, or where the app's containers couldn't be read to tell; an up the start guard
+// refused before compose ran): the containers the deploy stopped are then handled as before the boundary
+// (started again through the start guard, or removed when they can't start next to what runs).
 func (m *mountStops) newReleaseNotStarted() {
 	if m != nil {
 		m.started = false

@@ -37,6 +37,9 @@ services:
       INFO: "1"
       VERSION: "1"
       # --- everything else: deny (deny-by-default) ---
+      # EVENTS and PING are on in the image's defaults; Mooring never reads /events or /_ping.
+      EVENTS: "0"
+      PING: "0"
       POST: "0"
       EXEC: "0"
       IMAGES: "0"

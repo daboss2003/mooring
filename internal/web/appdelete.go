@@ -240,6 +240,7 @@ func (s *Server) teardownApp(ctx context.Context, slug string) (error, []error) 
 	if s.cfgStore != nil {
 		add("config files", s.cfgStore.DeleteApp(ctx, slug))
 	}
+	add("cert binding registration", s.dropCertBindingRecordsApp(ctx, slug))
 	if s.scaling != nil {
 		add("scaling", s.scaling.DeleteApp(ctx, slug))
 	}
@@ -270,6 +271,7 @@ func (s *Server) teardownApp(ctx context.Context, slug string) (error, []error) 
 	if s.apiTokens != nil {
 		_, err := s.apiTokens.RevokeAppScoped(ctx, slug)
 		add("api tokens", err)
+		s.refreshTokenUnion(ctx) // the revoked tokens' ranges leave /api/v1 and the edge now, not at the next refresh
 	}
 	// Monitor + deploy history (re-created only for LIVE projects, and this one is gone).
 	if s.db != nil {

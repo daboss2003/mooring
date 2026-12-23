@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/daboss2003/mooring/internal/audit"
@@ -64,7 +65,12 @@ func (s *Server) handleConfigFilesGet(w http.ResponseWriter, r *http.Request) {
 	// Per-service first: an app with a stored definition edits config files + cert
 	// bindings PER SERVICE (dashboard-editable; mooring.yaml may also seed them).
 	// Legacy provisioned apps (no stored definition) keep the app-level cfgStore editor.
-	if def := s.currentDef(project); def != nil {
+	def, derr := s.configDef(project)
+	if derr != nil {
+		unreadableDefinition(w, project, "open config files")
+		return
+	}
+	if def != nil {
 		s.populateCanonicalConfig(&data, def, project)
 		s.render(w, r, "config_files.html", data)
 		return
@@ -130,7 +136,12 @@ func (s *Server) handleConfigFileSave(w http.ResponseWriter, r *http.Request) {
 	}
 	// Per-service edit: store the file under its service's config_files in the app's
 	// stored definition, then reconcile. Falls back to the legacy cfgStore.
-	if def := s.currentDef(project); def != nil {
+	def, derr := s.configDef(project)
+	if derr != nil {
+		unreadableDefinition(w, project, "change config files")
+		return
+	}
+	if def != nil {
 		s.saveCanonicalConfigFile(w, r, def, project)
 		return
 	}
@@ -163,7 +174,12 @@ func (s *Server) handleConfigFileDelete(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "protected project", http.StatusForbidden)
 		return
 	}
-	if def := s.currentDef(project); def != nil {
+	def, derr := s.configDef(project)
+	if derr != nil {
+		unreadableDefinition(w, project, "change config files")
+		return
+	}
+	if def != nil {
 		s.deleteCanonicalConfigFile(w, r, def, project)
 		return
 	}
@@ -221,7 +237,24 @@ func (s *Server) handleCertBindingSave(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "protected project", http.StatusForbidden)
 		return
 	}
-	if def := s.currentDef(project); def != nil {
+	release, why := s.certBindingGate(project)
+	if why != "" {
+		http.Error(w, why, http.StatusConflict)
+		return
+	}
+	defer release()
+	// Read with the gate held: no deploy stores a definition between this read and the save.
+	def, derr := s.configDef(project)
+	if derr != nil {
+		unreadableDefinition(w, project, "change cert bindings")
+		return
+	}
+	// The dashboard's hostname and another app's are refused on both paths below.
+	if err := s.certBindingConflict(r.Context(), project, strings.TrimSpace(r.PostFormValue("hostname"))); err != nil {
+		http.Error(w, "cert binding rejected: "+err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	if def != nil {
 		s.saveCanonicalCertBinding(w, r, def, project)
 		return
 	}
@@ -250,7 +283,18 @@ func (s *Server) handleCertBindingDelete(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "protected project", http.StatusForbidden)
 		return
 	}
-	if def := s.currentDef(project); def != nil {
+	release, why := s.certBindingGate(project)
+	if why != "" {
+		http.Error(w, why, http.StatusConflict)
+		return
+	}
+	defer release()
+	def, derr := s.configDef(project)
+	if derr != nil {
+		unreadableDefinition(w, project, "change cert bindings")
+		return
+	}
+	if def != nil {
 		s.deleteCanonicalCertBinding(w, r, def, project)
 		return
 	}
@@ -298,10 +342,7 @@ func (s *Server) materializeConfigFiles(app *monitor.App, env compose.Env) error
 	if err != nil {
 		return err
 	}
-	certByName := map[string]cfgstore.CertBinding{}
-	for _, c := range certs {
-		certByName[c.BindingName] = c
-	}
+	certByName := newCertBindingLookup(certs)
 
 	// Cert-wait ordering gate (plan §7.5): required cert files must already exist.
 	// Gate the union of {crt,key} and any fields actually referenced by config
@@ -310,7 +351,7 @@ func (s *Server) materializeConfigFiles(app *monitor.App, env compose.Env) error
 		if !cb.Required {
 			continue
 		}
-		for _, fn := range gatedCertFiles(cb.BindingName, files) {
+		for _, fn := range gatedCertFiles(cb, files, certByName) {
 			rel, err := runDirRel(filepath.Join(runDir, cb.SyncDirRel, fn), runDir)
 			if err != nil {
 				return fmt.Errorf("cert binding %q sync dir escapes the app directory", cb.BindingName)
@@ -360,14 +401,17 @@ func (s *Server) materializeConfigFiles(app *monitor.App, env compose.Env) error
 }
 
 // gatedCertFiles returns the cert filenames to gate for a binding: crt+key
-// always, plus tls.ca iff a config file references cert:<binding>.ca.
-func gatedCertFiles(binding string, files []cfgstore.ConfigFile) []string {
+// always, plus tls.ca iff a config file references cert:<binding>.ca (by any name certs resolves to it).
+func gatedCertFiles(cb cfgstore.CertBinding, files []cfgstore.ConfigFile, certs certBindingLookup) []string {
 	out := []string{"tls.crt", "tls.key"}
 	for _, f := range files {
 		for _, b := range f.Bindings {
 			if kind, arg, err := cfgfile.ParseSource(b.Source); err == nil && kind == "cert" {
 				name, field, _ := strings.Cut(arg, ".")
-				if name == binding && field == "ca" {
+				if field != "ca" {
+					continue
+				}
+				if got, ok, err := certs.find(name); err == nil && ok && got.BindingName == cb.BindingName {
 					return append(out, "tls.ca")
 				}
 			}
@@ -376,10 +420,71 @@ func gatedCertFiles(binding string, files []cfgstore.ConfigFile) []string {
 	return out
 }
 
+// certBindingLookup finds the cert-binding row a legacy config file's cert:<name> names: the app's row of
+// that name, else the row a deploy wrote for a mooring.yaml cert binding whose name before v0.38.0
+// (legacyCertBindingKey) it is. A legacy config file may still use that name after a deploy renamed the
+// row (certBindingKey).
+type certBindingLookup struct {
+	byName map[string]cfgstore.CertBinding
+	byOld  map[string][]cfgstore.CertBinding // old name → the renamed rows that had it
+}
+
+func newCertBindingLookup(certs []cfgstore.CertBinding) certBindingLookup {
+	l := certBindingLookup{byName: map[string]cfgstore.CertBinding{}, byOld: map[string][]cfgstore.CertBinding{}}
+	for _, c := range certs {
+		l.byName[c.BindingName] = c
+	}
+	for _, c := range certs {
+		service, ok := certBindingService(c)
+		if !ok {
+			continue // a legacy-form row never had another name
+		}
+		if old := legacyCertBindingKey(service, c.Hostname); old != c.BindingName {
+			l.byOld[old] = append(l.byOld[old], c)
+		}
+	}
+	return l
+}
+
+// find returns the row name names (ok=false: none). An old name that several bindings had (the old names
+// collided) is an error naming each of them: which one the file means can't be told.
+func (l certBindingLookup) find(name string) (cfgstore.CertBinding, bool, error) {
+	if c, ok := l.byName[name]; ok {
+		return c, true, nil
+	}
+	rows := l.byOld[name]
+	switch len(rows) {
+	case 0:
+		return cfgstore.CertBinding{}, false, nil
+	case 1:
+		return rows[0], true, nil
+	}
+	type named struct{ service, host, current string }
+	var all []named
+	for _, c := range rows {
+		service, _ := certBindingService(c)
+		all = append(all, named{service, c.Hostname, c.BindingName})
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].service != all[j].service {
+			return all[i].service < all[j].service
+		}
+		return all[i].host < all[j].host
+	})
+	had, current := make([]string, len(all)), make([]string, len(all))
+	for i, n := range all {
+		had[i] = fmt.Sprintf("service %q's cert binding on %s", n.service, n.host)
+		current[i] = n.current
+	}
+	list := strings.Join(had[:len(had)-1], ", ") + " and " + had[len(had)-1]
+	return cfgstore.CertBinding{}, false, fmt.Errorf("cert binding %q is ambiguous: an older release gave that name to %s — use one of their current names: %s",
+		name, list, strings.Join(current, ", "))
+}
+
 // bindingResolver builds the typed resolver for one file's bindings. What it fills into the file is
 // bounded (boundedResolver), and an env that couldn't be built (envError) fails every env or secret
 // binding with its reason.
-func (s *Server) bindingResolver(app *monitor.App, env compose.Env, bindings []cfgfile.Binding, certByName map[string]cfgstore.CertBinding, runDir string) cfgfile.Resolver {
+func (s *Server) bindingResolver(app *monitor.App, env compose.Env, bindings []cfgfile.Binding, certByName certBindingLookup, runDir string) cfgfile.Resolver {
 	byKey := map[string]cfgfile.Binding{}
 	for _, b := range bindings {
 		byKey[b.Key] = b
@@ -422,7 +527,10 @@ func (s *Server) bindingResolver(app *monitor.App, env compose.Env, bindings []c
 			}
 		case "cert":
 			name, field, _ := strings.Cut(arg, ".")
-			cb, ok := certByName[name]
+			cb, ok, err := certByName.find(name)
+			if err != nil {
+				return "", false, err
+			}
 			if !ok {
 				return "", false, fmt.Errorf("cert binding %q not defined", name)
 			}

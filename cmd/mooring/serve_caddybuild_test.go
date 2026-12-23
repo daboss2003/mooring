@@ -394,7 +394,7 @@ func TestServeCaddyWiringGoesThroughTheGuard(t *testing.T) {
 	r := newCaddyPinRig(t)
 	pin := r.start()
 	state := edge.NewDNSPlugins([]string{"cloudflare"})
-	inst := ownedCaddyInstaller(r.cfg.DataDir, pin, state, r.log)
+	inst := ownedCaddyInstaller(r.cfg.DataDir, pin, "", state, r.log)
 	if inst.Pin != pin || inst.DataDir != r.cfg.DataDir || inst.State != state || inst.Log != r.log {
 		t.Fatalf("installer = %+v", inst)
 	}
@@ -438,8 +438,8 @@ func TestServeCaddyWiringGoesThroughTheGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"dnsInstaller = ownedCaddyInstaller(ownedDir, caddyPin, dnsPlugins, log)",
-		"refresher = ownedCaddyInstaller(ownedDir, caddyPin, edge.NewDNSPlugins(nil), log)",
+		"dnsInstaller = ownedCaddyInstaller(ownedDir, caddyPin, cfg.Edge.CaddySHA256, dnsPlugins, log)",
+		"refresher = ownedCaddyInstaller(ownedDir, caddyPin, cfg.Edge.CaddySHA256, edge.NewDNSPlugins(nil), log)",
 		"caddyBin := caddyPin.Resolve",
 		"pinnedRelaunchCheck(c, caddyPin, procExe(sup.PID()), cfg, checkBuild)",
 		"openBlocker(ctx, cfg, db, alertStore, late, caddyPin, log)",

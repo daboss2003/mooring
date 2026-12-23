@@ -81,6 +81,10 @@ sudo ufw enable
 Check: `sudo ufw status` lists the four rules. Open no other port. The dashboard port 9000 stays
 closed.
 
+Mooring adds one nftables rule of its own, the [loopback guard](./security.md#loopback-guard), in
+its own table. The package loads it at install, and `mooring setup` when the package could not. It
+opens and closes no port.
+
 ---
 
 ## The steps
@@ -143,6 +147,19 @@ Run on the server.
    ```
 
    These are the next four sections of this page.
+
+   When the package cannot turn on the [loopback guard](./security.md#loopback-guard), it also
+   prints one of these lines. The install succeeds; `mooring setup` in the next section loads the
+   guard.
+
+   ```text
+   mooring: nftables is not installed; run sudo mooring setup --yes to install it and turn on the loopback guard
+   mooring: the loopback guard could not load its rule; see sudo mooring doctor
+   ```
+
+   On a server without `apt-get` (an `.rpm` install), the first line is
+   `mooring: nftables is not installed; install the nftables package, then run sudo mooring setup --yes to turn on the loopback guard`.
+
 3. Check the install:
 
    ```console
@@ -159,7 +176,8 @@ The package creates:
 | The config directory (`root:mooring`, mode `0750`) | `/etc/mooring` |
 | The state directories (owned by `mooring`, mode `0700`) | `/var/lib/mooring`, `/var/lib/mooring-apps`, `/var/lib/caddy` |
 | The systemd unit, not enabled and not started | `/usr/lib/systemd/system/mooring.service` |
-| The example config file and the JSON Schemas | `/usr/share/mooring/` |
+| The loopback guard unit, enabled and started when `nft` is installed (otherwise setup does it) | `/usr/lib/systemd/system/mooring-loopback-guard.service` |
+| The example config file, the JSON Schemas and the loopback guard rules (`loopback-guard.nft`) | `/usr/share/mooring/` |
 
 The `adm` group lets Mooring read the server's sign-in logs for
 [security monitoring](./security-overview.md).
@@ -187,7 +205,7 @@ Mooring runs to serve your apps over HTTPS.
    sudo mooring setup --yes
    ```
 
-   On a fresh server the plan is:
+   On a fresh server where the package loaded the loopback guard, the plan is:
 
    ```text
    Plan — 7 step(s):
@@ -200,20 +218,53 @@ Mooring runs to serve your apps over HTTPS.
      7. enable the mooring service (start on boot)
    ```
 
-   It ends with `Done.`
+   When the guard is not loaded, the plan has
+   `load the loopback guard: drop packets for 127.0.0.0/8 that arrive on an interface other than lo (mooring-loopback-guard.service, at every boot)`
+   before the Docker log cap, and on a server without `/usr/sbin/nft` that has
+   `mooring-loopback-guard.service` installed,
+   `install nftables (the loopback guard loads its rule with nft)` before that. After the loopback
+   guard step setup prints `loaded: table ip mooring_loopback_guard`. It ends with `Done.`
 
 | Setup does | Detail |
 |---|---|
 | Installs Caddy | From Caddy's own APT repository. A Caddy older than 2.11 (the Ubuntu and Debian package is 2.6.2) is upgraded from that repository. |
 | Stops and disables `caddy.service` | Mooring starts its own Caddy process. The packaged service would hold ports 80 and 443. |
+| Loads the loopback guard | When the package did not: enables and starts `mooring-loopback-guard.service`. It loads an nftables rule that drops packets for `127.0.0.0/8` arriving on an interface other than `lo`, at every boot, before Docker starts. Installs `nftables` when `nft` is missing and the unit is installed. See [Loopback guard](./security.md#loopback-guard). |
 | Caps Docker's container logs | Adds `max-size: 10m` and `max-file: 3` to `/etc/docker/daemon.json` (the old file is kept as `daemon.json.mooring.bak`) and restarts Docker. Running containers restart. |
 | Enables `mooring.service` | The service starts at boot. Setup does not start it now. |
 | Adds `mooring` to the `adm` group | Only when the user is not in it. |
 
 - `sudo mooring setup --l4 --yes` also installs nginx with its stream module and disables
   `nginx.service`. You need it only for [the L4 load balancer](#the-l4-load-balancer).
-- Setup never changes the server's DNS settings or its firewall.
-- Setup uses `apt-get`. On a server without it, setup prints a message and changes nothing.
+- Setup never changes the server's DNS settings. The only firewall rule it adds is the loopback
+  guard, in its own nftables table (`ip mooring_loopback_guard`).
+- A masked `mooring-loopback-guard.service` stays off. The plan lists
+  `load the loopback guard (mooring-loopback-guard.service is masked, so setup leaves it off)`,
+  and applying it prints
+  `skipped: mooring-loopback-guard is masked (turned off by the operator); unmask it to turn it on`.
+- When the loopback guard can't be loaded (no unit, no `nft`, the rule does not load, or the
+  `nftables` install fails), setup prints a warning, leaves the unit disabled and runs the next
+  step:
+
+  ```text
+         $ systemctl disable --now mooring-loopback-guard.service
+         WARNING: the rule isn't loaded after starting mooring-loopback-guard.service
+         The loopback guard stays off (not enabled at boot); the rest of setup goes on. Its log: sudo journalctl -u mooring-loopback-guard; its state: sudo mooring doctor
+  ```
+
+  The reasons are listed under [`mooring setup`](./cli.md#mooring-setup). Without the unit, setup
+  does not install `nftables`; the warning is
+  `mooring-loopback-guard.service isn't installed: …`.
+- Setup installs packages with `apt-get`. On a server without it, setup prints a message and only
+  loads the loopback guard. Install `nftables` first. There a guard that can't be loaded makes
+  setup exit with status `1`: `mooring setup: the loopback guard isn't loaded: <reason>`. When
+  there is nothing to load, setup prints
+  `The loopback guard is in place — nothing to do.`, or, when systemd is not running,
+  `The loopback guard needs systemd, which isn't running here, so setup can't load it. sudo mooring doctor says whether this host needs the rule and how to load it by hand.`
+- When systemd runs but `systemctl` can't read the guard unit's state, the plan still has the
+  loopback guard step. Applying it runs `systemctl enable` and `systemctl reload-or-restart` and
+  reports their failure or a rule that is not loaded.
+- With `edge.mode: external` the plan has no Caddy or nginx step. It still loads the loopback guard.
 - When the Caddy upgrade cannot run (another `apt` process holds the lock), setup prints a
   `WARNING`, keeps the current Caddy and continues. Run it again later.
 
@@ -225,6 +276,8 @@ v2.11.0 h1:…
 $ systemctl is-enabled caddy
 disabled
 $ systemctl is-enabled mooring
+enabled
+$ systemctl is-enabled mooring-loopback-guard
 enabled
 ```
 
@@ -385,6 +438,7 @@ Before the first start the output looks like this (trimmed):
   ✓ caddy conflict   no conflicting distro caddy.service
   ✓ docker           found at /usr/bin/docker — container read/write plane
   ✓ docker logs      container log rotation is configured
+  ✓ loopback guard   loaded: packets for 127.0.0.0/8 that arrive on an interface other than lo are dropped; no interface has route_localnet=1 now
   ✓ dns              host name resolution works
   ✓ state dirs       state dirs exist, mooring-owned, in ReadWritePaths
   ✓ 2fa (totp)       two-factor auth is enabled in the config
@@ -423,6 +477,7 @@ The lines that tell you whether the server is ready:
 | `dns record` | Whether the dashboard hostname resolves to this server. `!` when it does not resolve, points elsewhere, or is proxied by a CDN. |
 | `edge ports` | Whether something accepts connections on ports 80 and 443 of this server. `✗` when Mooring runs and nothing does. |
 | `dashboard` | With a dashboard hostname: whether the edge answers for it with a valid certificate. `-` with `not checked: mooring.service is not running` while the service is not running. |
+| `loopback guard` | Whether the loopback guard rule is loaded and enabled at boot, and which interfaces have `route_localnet=1`. `✗` when the rule is not loaded, with the reason: the unit or `nft` is not installed, the unit failed or is off, or the table was removed. While no interface has `route_localnet=1` such a line is `!` instead, ending `no interface has route_localnet=1, so nothing is exposed now`. `!` when the unit is masked, and when the rule is loaded but the unit is not enabled or failed. Reading the rule needs root. `✓` needs the drop rule as the first rule of a chain on the `prerouting` hook at priority `raw - 1`; a table changed by hand otherwise counts as not loaded. When systemd runs but the unit's state can't be read (`couldn't be read: systemctl failed`): `-` without root (it needs D-Bus); as root doctor reads the rule, `✓` when it is loaded and `!` otherwise. Without systemd (no `/run/systemd/system`): `-` while no interface has `route_localnet=1`; otherwise `!` with the command that loads the rule by hand (`sudo nft -f /usr/share/mooring/loopback-guard.nft`, after installing the `nftables` package when `nft` is missing), or `✓` as root when the rule is loaded. |
 | `memory` | RAM and swap. `!` under 900 MiB (deploys disabled), and under 2 GiB without swap or serial builds. |
 | `fail2ban` | `!` when Fail2Ban is installed: keep its jails away from ports 80 and 443. |
 | `backups` | Whether app data is backed up and whether a copy leaves the server. |
@@ -837,6 +892,115 @@ What the upgrade does:
   every container on the server.
 - After a package upgrade replaces Caddy or nginx, Mooring restarts its own Caddy or nginx process
   on the new files within a few minutes.
+- The installer turns on `mooring-loopback-guard.service` and loads the new package's rule file
+  (`systemctl enable`, then `systemctl reload-or-restart`) when `nft` is installed. A masked unit
+  stays off. Without `nft`, an enabled unit is disabled (`systemctl disable --now`). It prints the
+  same lines as at install when it can't load the rule
+  ([Install the Mooring package](#install-the-mooring-package)); the upgrade itself succeeds.
+
+Upgrading from a version before v0.38.0:
+
+- The upgrade turns on the [loopback guard](./security.md#loopback-guard) when `nft` is installed.
+  On a server without `nft` the installer prints
+  `mooring: nftables is not installed; run sudo mooring setup --yes to install it and turn on the loopback guard`:
+  run `sudo mooring setup --yes` once. Without `apt-get` (an `.rpm` install) it prints
+  `mooring: nftables is not installed; install the nftables package, then run sudo mooring setup --yes to turn on the loopback guard`.
+  Until then `sudo mooring doctor` shows
+  `✗ loopback guard  /usr/sbin/nft isn't installed, so the unit can't load the rule`, or the same
+  line with `!` while no interface has `route_localnet=1`.
+- A stored repo URL whose host breaks the host rule added in v0.38.0 is no longer fetched. Each
+  fetch fails with
+  `repo URL host must be a DNS name (letters, digits and hyphens, dot-separated) or an IP address`;
+  the app keeps running. Refused hosts:
+  - numeric forms such as `127.1`, `2130706433`, `0x7f000001` or `0177.0.0.1`, and any host whose
+    last label starts with a digit (`git.example.123`, a single label such as `9git`);
+  - an underscore, a label that starts or ends with `-`, an empty label (`a..b`), a trailing dot,
+    a label over 63 characters or a host over 253;
+  - a name that is not ASCII (its `xn--` form is accepted).
+
+  A stored repo URL with an IPv6 zone (`ssh://git@[2001:db8::1%25eth0]/owner/repo.git`) is no longer
+  fetched either: `repo URL host must not name an IPv6 zone (%…)`. Nor is one with a space, a tab or
+  another whitespace or control character inside it (`https://git.example.com/My Project/_git/repo`):
+  `repo URL must not contain spaces or control characters (write a space in the path as %20)`, or,
+  in the scp form (`git@git.example.com:My Project/repo.git`),
+  `repo URL must not contain spaces or control characters (for a path with a space, write it as ssh://user@host/path with the space as %20)`.
+  Nor one with a percent-encoded control character (`%00` to `%1F`, or `%7F`):
+  `repo URL must not contain a percent-encoded control character (%00 to %1F, or %7F)`. Nor an
+  `https://` or `ssh://` URL whose user or host starts with `-` once `%XX` is decoded:
+  `repo URL user or host must not start with "-" (also when percent-encoded as %2D)`.
+  Change the **Repository URL** on the app's **Repository** page, under **Connection**, writing a
+  space in the path as `%20` (an scp-form URL as `ssh://`)
+  ([connect a repository](./gitops.md#connect-a-repository)).
+- Each app's containers are recreated once, at the app's next deploy: the generated compose file now
+  has `cap_drop: [NET_RAW]` for every service without `net_raw: true`
+  ([services](./definition-file.md#services)).
+- The socket proxy container is recreated once, at the first start of the new version.
+- A route or cert binding whose `ca` names a CA that is no longer in `config.yaml` `edge.cas` is not
+  served after the upgrade (it was served by the default CA before). `sudo mooring doctor` of the
+  new version lists each such hostname on an `✗ edge host` line with the fix. The package restarts
+  Mooring during the upgrade; with the raw binary, run doctor before you restart.
+- The address ranges of active API tokens with a `deploy:write` scope can now reach
+  `POST /api/v1/apps/<app>/deploy` through the dashboard hostname, without being in `ip_allowlist`
+  ([deploying from CI](./api.md#deploying-from-ci)). `sudo mooring doctor` lists them on its `api deploy` line.
+- An app with `spec.scaling` above one copy on a service with a writable volume, a published port or
+  a stateful image (a database, broker or store) keeps running. Its next deploy is refused until
+  `mooring.yaml` changes ([which services can be auto-scaled](./scaling-and-self-healing.md#which-services-can-be-auto-scaled)).
+- GitHub's Redeliver button for a pull request event works only within 5 minutes of the pull
+  request's last update, and not for an event from before the last start of Mooring. A `closed`
+  event is accepted at any time ([PR previews](./gitops.md#pr-previews)).
+- An app whose stored `mooring.yaml` declares an edge route twice (the same hostname and
+  `path_prefix`) keeps running. Its next deploy, a rollback to that version, and every dashboard
+  save of its definition are refused until `mooring.yaml` keeps one
+  ([edge routes](./definition-file.md#edge-routes)). The app is listed as
+  [can't be deployed again](#apps-mooring-cant-start-or-deploy-again).
+- The cert bindings of `mooring.yaml` services get new internal names
+  (`<service>_AT_<hostname>`) at the app's next deploy or a dashboard save of the binding. Only
+  legacy config files that name a binding (`cert:<name>.crt`) see the names; the old names keep
+  working there ([the dashboard page](./config-files-and-secrets.md#the-dashboard-page)).
+- On the first start of v0.38.0, Mooring registers every cert binding of each app's stored
+  `mooring.yaml` that has no registration: a binding whose registration an older release gave to
+  another binding of the app under the same name, and a binding added on the dashboard that no
+  deploy has registered yet. It copies no certificate or key and recreates no container. The log
+  has `cert bindings: registered a cert binding an older release left without a record` (level
+  `INFO`, with `app`, `service` and `hostname`) for each one.
+  - A binding a deploy would refuse (a `ca` not in `edge.cas`, the dashboard hostname, or a
+    hostname another app uses), or whose registration Mooring's store refuses (a binding name that
+    is not a simple identifier, an empty hostname, or a certificate folder outside the app
+    directory), is not registered. The log has
+    `cert bindings: a cert binding of the stored mooring.yaml was not registered` (level `WARN`,
+    with the reason), the other bindings are registered, and the hourly copy refuses the binding
+    (next item). Any other error writing a registration stops the registration (below).
+  - An app whose stored `mooring.yaml` fails its integrity check is skipped and listed:
+    `cert bindings: the stored mooring.yaml could not be read, so its cert bindings were not registered (tried again at every start until it reads)`
+    (level `WARN`, with `app` and `err`). At each later start, Mooring looks at the listed apps
+    only. The first start at which an app's stored `mooring.yaml` reads registers its bindings
+    without a registration, as above, and the app leaves the list. An app that still can't be read
+    stays listed and logs the line again. Deleting an app takes it off the list.
+  - When the edge can't be refreshed afterwards, the log has
+    `cert bindings: edge not reconciled after the registration (it picks the records up later)`
+    (level `WARN`).
+  - It runs once per database. A database error stops it with
+    `cert bindings: the one-time registration of the records older releases left out did not finish; it runs again at the next start`
+    (level `ERROR`, with `err`), also at a later start for the listed apps, and it runs again at
+    the next start. `err` names what failed, for example
+    `record the apps still to register: …`, `read the list of apps still to register: …`,
+    `record the apps a deploy registered: …` or `read the list of apps a deploy registered: …`.
+  - Once a deploy on v0.38.0 has registered an app's cert bindings (an app without any included),
+    this ends for the app, also when the deploy fails later: no later start registers its bindings,
+    also when the first start's registration has not finished, and a listed app leaves the list.
+    When the deploy can't record this, it fails before it builds:
+    `could not record that this deploy registered the app's cert bindings: <error> — the deploy stopped before building anything; deploy again once Mooring's database accepts writes`.
+- A cert binding on the dashboard hostname, on a hostname another app routes or has a cert binding
+  for, or on a hostname another app's catch-all route serves and its own app does not route, is
+  refused. The app keeps running. At the next hourly copy Mooring removes the certificate and key
+  it copied into the app and raises the `critical` `cert_binding_not_copied` alert; the app's next
+  deploy fails until the binding is changed
+  ([Hostnames a cert binding may name](./edge-certificates.md#hostnames-a-cert-binding-may-name)).
+- To go back to v0.37.x after deploying on v0.38.0: v0.37.x refuses the generated compose files of
+  apps deployed on v0.38.0 (`cap_drop`). Deploy each app again on v0.37.x.
+- New password hashes are made with 19 MiB instead of 8 MiB. Existing hashes keep working. When the
+  owner's hash was made with 8 MiB, hash a user added to `config.yaml` with
+  `sudo mooring hash-password --memory-mib 8`.
 
 Upgrading from a version before v0.35.0:
 
@@ -971,7 +1135,8 @@ ARCH=amd64     # or arm64
 TAG=$(curl -fsSL https://api.github.com/repos/daboss2003/mooring/releases/latest | grep -oP '"tag_name":\s*"\K[^"]+')
 cd /tmp
 curl -fsSLO "https://github.com/daboss2003/mooring/releases/download/${TAG}/mooring_${TAG#v}_linux_${ARCH}.tar.gz"
-tar -xzf "mooring_${TAG#v}_linux_${ARCH}.tar.gz" mooring deploy/systemd/mooring.service
+tar -xzf "mooring_${TAG#v}_linux_${ARCH}.tar.gz" mooring deploy/systemd/mooring.service \
+  deploy/systemd/mooring-loopback-guard.service deploy/systemd/mooring-loopback-guard.nft
 curl -fsSLO "https://raw.githubusercontent.com/daboss2003/mooring/${TAG}/deploy/nfpm/config.example.yaml"
 sudo install -m 0755 mooring /usr/local/bin/mooring
 
@@ -984,6 +1149,8 @@ sudo install -d -o mooring -g mooring -m 0700 /var/lib/mooring
 sudo install -d -o mooring -g mooring -m 0700 /var/lib/mooring-apps
 sudo install -d -o mooring -g mooring -m 0700 /var/lib/caddy
 sudo install -m 0644 deploy/systemd/mooring.service /etc/systemd/system/mooring.service
+sudo install -D -m 0644 deploy/systemd/mooring-loopback-guard.service /usr/local/lib/systemd/system/mooring-loopback-guard.service
+sudo install -D -m 0644 deploy/systemd/mooring-loopback-guard.nft /usr/share/mooring/loopback-guard.nft
 sudo install -m 0644 config.example.yaml /etc/mooring/config.example.yaml
 sudo systemctl daemon-reload
 ```
@@ -991,11 +1158,30 @@ sudo systemctl daemon-reload
 Then:
 
 1. Install Caddy 2.11 or later from <https://caddyserver.com/docs/install>, and stop its service:
-   `sudo systemctl disable --now caddy`. `mooring setup` works only with `apt-get`.
-2. Continue at [Create the config file](#create-the-config-file).
+   `sudo systemctl disable --now caddy`. Without `apt-get`, `mooring setup` installs no package.
+2. Install your distribution's `nftables` package (it provides `/usr/sbin/nft`), then load the
+   [loopback guard](./security.md#loopback-guard): `sudo mooring setup --yes`. Check:
+   `systemctl is-enabled mooring-loopback-guard` prints `enabled`.
+3. Continue at [Create the config file](#create-the-config-file).
 
-When you upgrade the binary, install the release's `deploy/systemd/mooring.service` to
-`/etc/systemd/system/mooring.service` again and run `sudo systemctl daemon-reload`.
+Install the loopback guard unit in `/usr/local/lib/systemd/system`, not `/etc/systemd/system`:
+`systemctl mask` refuses a unit whose file is in `/etc/systemd/system`.
+
+When you upgrade the binary, install the release's `deploy/systemd/mooring.service`,
+`deploy/systemd/mooring-loopback-guard.service` and `deploy/systemd/mooring-loopback-guard.nft` to
+the same places again, run `sudo systemctl daemon-reload`, then
+`sudo systemctl reload-or-restart mooring-loopback-guard`.
+
+A guard unit at `/etc/systemd/system/mooring-loopback-guard.service` overrides the one in
+`/usr/local/lib/systemd/system`, and `mask` refuses while it is there. Move it:
+
+```bash
+sudo systemctl disable mooring-loopback-guard
+sudo rm /etc/systemd/system/mooring-loopback-guard.service
+sudo install -D -m 0644 deploy/systemd/mooring-loopback-guard.service /usr/local/lib/systemd/system/mooring-loopback-guard.service
+sudo systemctl daemon-reload
+sudo mooring setup --yes
+```
 
 ## Uninstall
 
@@ -1008,11 +1194,14 @@ Run on the server.
    sudo docker compose -f /var/lib/mooring/socket-proxy/docker-compose.yml down
    ```
 
-3. Remove the package. This stops and disables the service:
+3. Remove the package. This stops and disables the service and the loopback guard, and deletes the
+   guard's nftables table (not inside a chroot, where systemd does not run):
 
    ```bash
    sudo apt remove mooring
    ```
+
+   With the raw binary: `sudo systemctl disable --now mooring mooring-loopback-guard`.
 
 4. The package leaves the config and the data in place. To delete them, with the master key, every
    stored secret and the local backups:

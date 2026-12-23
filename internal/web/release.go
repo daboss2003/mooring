@@ -503,6 +503,9 @@ func parseContainerClaims(out string, ids []string) (map[string][]releaseClaim, 
 func (s *Server) startReleaseDeps(ctx context.Context, r releaseRun, deps []string, onLine func(string)) (releaseResult, error) {
 	onLine("release: starting what " + r.rel.Service + " depends on and isn't running: " + strings.Join(deps, ", "))
 	declared := declaredServiceSet(r.def)
+	// The app's containers that may already run before the start (a crash loop Docker keeps restarting is not
+	// "running" in the view that chose deps): after a failed start, none of them is one the start started.
+	before := s.mayRunContainerIDs(ctx, r.slug)
 	if !r.paced {
 		job := r.base
 		// --wait: the job usually connects to these (a database) as soon as it starts.
@@ -515,7 +518,12 @@ func (s *Server) startReleaseDeps(ctx context.Context, r releaseRun, deps []stri
 		s.recordStart(r.slug, "", upStart, false)
 		if err != nil {
 			onLine("release: warning: could not start them: " + err.Error())
-			return releaseResult{started: s.releaseDepsRunning(ctx, r.slug, deps)}, nil
+			if !upMayHaveStarted(err) {
+				// The start guard refused the up (or the write plane is disabled) before docker ran it: it started
+				// nothing, also when the app's containers can't be read now.
+				return releaseResult{}, nil
+			}
+			return releaseResult{started: s.releaseDepsRunning(ctx, r.slug, deps, before)}, nil
 		}
 		for _, d := range deps {
 			s.releaseDeployHold(r.slug, d)
@@ -538,6 +546,18 @@ func (s *Server) startReleaseDeps(ctx context.Context, r releaseRun, deps []stri
 	})
 	res := releaseResult{problems: problems}
 	notStarted := deployRolloutResult{problems: problems}.failedToStart(deps)
+	// Read only the dependencies whose start ran: one the start guard refused ran no docker command and started
+	// nothing (failedStartsThatRan).
+	if ran := (deployRolloutResult{problems: problems}).failedStartsThatRan(notStarted); len(ran) > 0 {
+		// A dependency whose start failed but which runs counts as started, as after a failed all-at-once start:
+		// compose may have started it before the call failed (its timeout cut it off, say). A container that may
+		// already have run before the start doesn't count (before).
+		// Intentional: when the app's containers can't be read, releaseDepsRunning counts every one as started, so
+		// the new release's cert bindings stay: keeping a binding nothing runs costs less than taking the key from a
+		// container that mounts it.
+		running := s.releaseDepsRunning(ctx, r.slug, ran, before)
+		notStarted = slices.DeleteFunc(notStarted, func(d string) bool { return slices.Contains(running, d) })
+	}
 	for _, d := range deps {
 		if !slices.Contains(notStarted, d) {
 			res.started = append(res.started, d)
@@ -546,13 +566,27 @@ func (s *Server) startReleaseDeps(ctx context.Context, r releaseRun, deps []stri
 	return res, err
 }
 
-// releaseDepsRunning returns the deps a failed all-at-once `up` left running: compose may have started some
-// before it failed. Their holds are released, as for a successful start. When the container view can't tell,
-// every dep counts as started (nothing undoes what a running one uses), and no hold is touched.
-func (s *Server) releaseDepsRunning(ctx context.Context, slug string, deps []string) []string {
-	running, _, ok := s.runningServices(ctx, slug)
-	if !ok {
-		return deps
+// releaseDepsRunning returns the deps a failed start left running (an all-at-once `up`, or a paced start):
+// compose may have started some before it failed, or before its timeout cut it off. It reads the app's
+// containers from the read plane now (appServiceContainers), not the monitor's view, which may predate the start.
+// A container whose id is in before (mayRunContainerIDs, read just before the start) may already have run then,
+// so the start didn't start it; with before nil (that read failed) every container counts. Their holds are
+// released, as for a successful start. When the containers can't be read, every dep counts as started (nothing
+// undoes what a running one uses), and no hold is touched.
+func (s *Server) releaseDepsRunning(ctx context.Context, slug string, deps []string, before map[string]bool) []string {
+	// Detached: the start may have ended because the deploy's deadline passed; the read plane's client bounds the
+	// read itself.
+	cs, err := s.appServiceContainers(context.WithoutCancel(ctx), slug)
+	if err != nil {
+		return slices.Clone(deps)
+	}
+	running := map[string]bool{}
+	for _, c := range cs {
+		// Every state in which the container may run, as the mount guard counts them: one Docker keeps
+		// restarting under its restart policy runs the new release's config each time it comes up.
+		if containerMayRun(c.State) && !before[c.ID] {
+			running[c.Service()] = true
+		}
 	}
 	var out []string
 	for _, d := range deps {
@@ -562,6 +596,32 @@ func (s *Server) releaseDepsRunning(ctx context.Context, slug string, deps []str
 		}
 	}
 	return out
+}
+
+// mayRunContainerIDs returns the ids of slug's containers that may run now (containerMayRun), read from the read
+// plane (appServiceContainers): empty, never nil, when none does; nil when they can't be read.
+func (s *Server) mayRunContainerIDs(ctx context.Context, slug string) map[string]bool {
+	cs, err := s.appServiceContainers(ctx, slug)
+	if err != nil {
+		return nil
+	}
+	ids := map[string]bool{}
+	for _, c := range cs {
+		if containerMayRun(c.State) {
+			ids[c.ID] = true
+		}
+	}
+	return ids
+}
+
+// containerMayRun reports whether a container in state may be running its processes, as the mount guard counts
+// it (mountUser.running).
+func containerMayRun(state string) bool {
+	switch state {
+	case "running", "restarting", "paused":
+		return true
+	}
+	return false
 }
 
 // releaseJob is the compose call that runs r: a one-off container of r.Service with r.Command in place of its

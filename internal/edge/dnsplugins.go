@@ -227,6 +227,11 @@ type DNSPluginInstaller struct {
 	Pin    *BinPin
 	OnSwap func() // restart the supervised Caddy on the new binary (nil: no restart)
 	Log    *slog.Logger
+	// ExpectSHA256 is config.yaml edge.caddy_sha256 (64 lower-case hex, "" = no pin): every build this
+	// installer downloads must have it (InstallOptions.ExpectSHA256), or it is refused before it runs.
+	// After the install loop's download is refused, the loop downloads nothing more until Mooring
+	// restarts; Refresh returns the refusal.
+	ExpectSHA256 string
 
 	BuildServer string       // "" = DefaultBuildServer
 	Client      *http.Client // nil = a bounded https client
@@ -266,6 +271,9 @@ type DNSPluginInstaller struct {
 	held     atomic.Pointer[heldBuild]
 	kickOnce sync.Once
 	kick     chan struct{} // ConfigAccepted → a Run waiting after a held attempt tries again
+	// pinRefused: an install loop download had a SHA-256 other than ExpectSHA256. Nothing is pending from
+	// then on, so the loop downloads nothing more until Mooring restarts (a new installer).
+	pinRefused atomic.Bool
 	// Test seams: now is the clock a held build's age is measured on (nil = time.Now); after is Run's
 	// backoff timer (nil = time.After).
 	now   func() time.Time
@@ -707,8 +715,9 @@ func (i *DNSPluginInstaller) Wait() {
 // Run installs the missing plugins and retries a failure with exponential backoff (MinBackoff,
 // doubling, capped at MaxBackoff) until every installable provider is on disk or ctx ends. After an
 // attempt held back by the edge config Caddy refuses (ErrHeldByConfig), ConfigAccepted ends the wait
-// early, unless a ConfigAccepted started that attempt: a wake never ends two waits in a row. Edge
-// settings change only on a restart, which runs Check + Run again.
+// early, unless a ConfigAccepted started that attempt: a wake never ends two waits in a row. A download
+// refused by ExpectSHA256 ends the loop until Mooring restarts (holdForPin). Edge settings change only on
+// a restart, which runs Check + Run again.
 func (i *DNSPluginInstaller) Run(ctx context.Context) {
 	backoff := i.minBackoff()
 	woken := false // the next attempt is the one a ConfigAccepted started
@@ -723,6 +732,12 @@ func (i *DNSPluginInstaller) Run(ctx context.Context) {
 		default:
 		}
 		err := i.attempt(ctx, missing)
+		if errors.Is(err, ErrDigestMismatch) {
+			// Intentional: no retry, not even with backoff. The build server serves the same build until a new
+			// Caddy release, so every retry would download ~50 MB only to refuse it again; the pin changes only
+			// with config.yaml, which takes a restart.
+			return
+		}
 		byWake := woken
 		woken = false
 		if err == nil {
@@ -751,10 +766,14 @@ func (i *DNSPluginInstaller) Run(ctx context.Context) {
 	}
 }
 
-// pending lists the known providers whose module isn't on disk yet and that can be installed.
+// pending lists the known providers whose module isn't on disk yet and that can be installed. None after
+// a download failed ExpectSHA256 (holdForPin).
 func (i *DNSPluginInstaller) pending() []string {
 	if i.DataDir == "" {
 		return nil // no Mooring-owned build to install into
+	}
+	if i.pinRefused.Load() {
+		return nil
 	}
 	var out []string
 	for _, p := range i.Providers {
@@ -816,7 +835,11 @@ func (i *DNSPluginInstaller) attempt(ctx context.Context, missing []string) erro
 	i.log().Info("edge: installing a Caddy build with the DNS plugin(s) for the wildcard certs",
 		"missing", strings.Join(missing, ","), "packages", strings.Join(pkgs, ","), "path", OwnedCaddyPath(i.DataDir))
 	path, err := i.install(ctx, InstallOptions{DataDir: i.DataDir, Packages: pkgs, WantModules: want, BuildServer: i.BuildServer,
-		Client: i.Client, Check: i.downloadCheck(), Pin: i.Pin}, extras)
+		Client: i.Client, Check: i.downloadCheck(), Pin: i.Pin, ExpectSHA256: i.ExpectSHA256}, extras)
+	if errors.Is(err, ErrDigestMismatch) {
+		i.holdForPin(missing, err)
+		return err
+	}
 	if err != nil {
 		i.installFailed(missing, err)
 		return err
@@ -839,6 +862,28 @@ func (i *DNSPluginInstaller) installFailed(missing []string, err error) {
 	}
 	i.log().Warn("edge: Caddy DNS plugin install failed — wildcards using it stay off (subdomains fall back to per-name HTTP-01; a catch-all has no certificate) until it succeeds; retrying with backoff",
 		"missing", strings.Join(missing, ","), "err", err.Error())
+}
+
+// pinHoldSuffix ends a provider's error after a download failed edge.caddy_sha256 (holdForPin).
+const pinHoldSuffix = "; nothing more is downloaded until Mooring restarts: set edge.caddy_sha256 in config.yaml to the build you expect, or remove it, then restart Mooring"
+
+// holdForPin records a download refused by ExpectSHA256 (err wraps ErrDigestMismatch and names both
+// digests) for the missing providers, with no next retry, and stops the install loop until Mooring
+// restarts (pending is empty from now on). Logged once, at Error.
+func (i *DNSPluginInstaller) holdForPin(missing []string, err error) {
+	first := i.pinRefused.CompareAndSwap(false, true)
+	for _, p := range missing {
+		i.State.update(p, func(s *ProviderStatus) {
+			s.Installing = false
+			s.Err = err.Error() + pinHoldSuffix
+			s.Attempts++
+			s.NextAttempt = time.Time{}
+		})
+	}
+	if first {
+		i.log().Error("edge: the downloaded Caddy build is not the one edge.caddy_sha256 names, so it was deleted unrun; no Caddy DNS plugin install is tried again until Mooring restarts — wildcards using it stay off (subdomains fall back to per-name HTTP-01; a catch-all has no certificate)",
+			"missing", strings.Join(missing, ","), "err", err.Error())
+	}
 }
 
 // dnsPackages returns the Go module path (deduplicated) and the module ID of every configured provider
@@ -888,14 +933,16 @@ func (i *DNSPluginInstaller) withSystemPlugins(ctx context.Context, dns []string
 // install runs one install of opt (i.Install, else InstallPluginBuild). A build with carried plugins
 // that fails is retried at once with only the DNS providers: a carried plugin may not build against the
 // latest Caddy, and Mooring doesn't use it. A build that failed the check (CheckBuild) is not: the edge
-// config doesn't use the carried plugins, so a second download would fail the same way.
+// config doesn't use the carried plugins, so a second download would fail the same way. Nor is a build
+// refused by ExpectSHA256: the pin names one build, and a build without the carried plugins is another.
 func (i *DNSPluginInstaller) install(ctx context.Context, opt InstallOptions, extras []string) (string, error) {
 	install := i.Install
 	if install == nil {
 		install = InstallPluginBuild
 	}
 	path, err := install(ctx, opt)
-	if err != nil && len(extras) > 0 && !errors.Is(err, ErrBuildUnchanged) && !errors.Is(err, ErrBuildCheckFailed) {
+	if err != nil && len(extras) > 0 && !errors.Is(err, ErrBuildUnchanged) && !errors.Is(err, ErrBuildCheckFailed) &&
+		!errors.Is(err, ErrDigestMismatch) {
 		i.log().Warn("edge: the Caddy build with the carried plugins failed; retrying with only the DNS providers", "err", err.Error())
 		opt.Packages = dnsOnly(opt.Packages, extras)
 		path, err = install(ctx, opt)
@@ -1044,9 +1091,11 @@ func writeRefreshAttempt(dataDir string, at time.Time) error {
 // the limit holds across a Mooring restart; a missing, unreadable or corrupt record, or one later than
 // the current time, sets no limit (the in-memory limit of this process still applies), and a failure
 // to write it is logged, never returned. A failed download keeps the current build and returns the
-// error. While Caddy refuses the render that held the last downloaded build back (CheckBuild failed
-// with ErrHeldByConfig, see RefusedRender), it returns (false, error matching ErrHeldByConfig) without
-// downloading or recording an attempt. Works with no Providers.
+// error; a download refused by ExpectSHA256 returns an error wrapping ErrDigestMismatch (the provider
+// state is not changed; the next Refresh downloads again after RefreshEvery). While Caddy refuses the
+// render that held the last downloaded build back (CheckBuild failed with ErrHeldByConfig, see
+// RefusedRender), it returns (false, error matching ErrHeldByConfig) without downloading or recording
+// an attempt. Works with no Providers.
 func (i *DNSPluginInstaller) Refresh(ctx context.Context) (bool, error) {
 	if i.DataDir == "" {
 		return false, nil
@@ -1091,7 +1140,8 @@ func (i *DNSPluginInstaller) Refresh(ctx context.Context) (bool, error) {
 	pkgs, extras := i.withSystemPlugins(ctx, dns)
 	i.log().Info("edge: refreshing the Mooring-owned Caddy build", "packages", strings.Join(pkgs, ","), "path", owned)
 	path, err := i.install(ctx, InstallOptions{DataDir: i.DataDir, Packages: pkgs, WantModules: want,
-		BuildServer: i.BuildServer, Client: i.Client, SkipIfSame: true, Check: i.downloadCheck(), Pin: i.Pin}, extras)
+		BuildServer: i.BuildServer, Client: i.Client, SkipIfSame: true, Check: i.downloadCheck(), Pin: i.Pin,
+		ExpectSHA256: i.ExpectSHA256}, extras)
 	switch {
 	case errors.Is(err, ErrBuildUnchanged):
 		i.log().Info("edge: the downloaded Caddy build is the same as the installed one; kept", "path", owned)

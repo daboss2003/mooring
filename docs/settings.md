@@ -576,7 +576,7 @@ show them, and `mooring settings` refuses them with `<key> can only be set in co
 | `auth`, `users`, `cookie` | Sign-in, accounts and the session cookie. |
 | `admin` | The dashboard hostname and its listeners. |
 | `github`, `setup` | The GitHub OAuth App and setup scripts. |
-| `edge.mode`, `edge.cas`, `edge.l4_nginx_digest`, `edge.client_ip_header`, `edge.dns01_credentials` | Edge settings and credentials. |
+| `edge.mode`, `edge.cas`, `edge.l4_nginx_digest`, `edge.caddy_sha256`, `edge.client_ip_header`, `edge.dns01_credentials` | Edge settings and credentials. |
 | `docker.proxy_addr`, `docker.external_proxy` | The Docker socket proxy. |
 | `caddy_editor`, `compose_validation`, `protected_projects` | Validation modes and protected projects. |
 | `server.file_roots`, `server.deb_cache_dir` | The Server tab's folders. |

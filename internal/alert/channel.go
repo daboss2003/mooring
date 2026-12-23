@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"net/smtp"
 	"net/url"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -41,7 +42,14 @@ func BuildChannel(kind string, configJSON []byte) (Channel, error) {
 	case "webhook":
 		return parseChannel[webhookChannel](configJSON)
 	case "smtp":
-		return parseChannel[smtpChannel](configJSON)
+		ch, err := parseChannel[smtpChannel](configJSON)
+		if err != nil {
+			return nil, err
+		}
+		if verr := ch.(smtpChannel).validate(); verr != nil {
+			return nil, verr
+		}
+		return ch, nil
 	case "gmail":
 		ch, err := parseChannel[gmailChannel](configJSON)
 		if err != nil {
@@ -92,29 +100,38 @@ func parseChannel[T Channel](b []byte) (Channel, error) {
 // (ntfy/gotify) still works; the metadata + loopback SSRF targets are killed.
 var errBlockedTarget = errors.New("alert: refusing to deliver to a loopback/link-local address")
 
-func guardedClient(timeout time.Duration) *http.Client {
-	d := &net.Dialer{Timeout: 10 * time.Second}
+// dialBlocked is the guard's address rule. A var only so a test can reach a loopback
+// listener.
+var dialBlocked = func(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
+// guardedDialer checks the address it actually connects to (after DNS, per attempt), so
+// a name that resolves to loopback or the metadata IP is refused too.
+func guardedDialer(timeout time.Duration) *net.Dialer {
+	d := &net.Dialer{Timeout: timeout}
 	d.Control = func(network, address string, _ syscall.RawConn) error {
 		host, _, err := net.SplitHostPort(address)
 		if err != nil {
 			return err
 		}
 		ip, err := netip.ParseAddr(host)
-		if err != nil {
-			return errBlockedTarget
-		}
-		ip = ip.Unmap()
-		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		if err != nil || dialBlocked(ip) {
 			return errBlockedTarget
 		}
 		return nil
 	}
+	return d
+}
+
+func guardedClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
 		// Never follow redirects (a 30x could bounce to a blocked target post-check).
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Transport: &http.Transport{
-			DialContext:           d.DialContext,
+			DialContext:           guardedDialer(10 * time.Second).DialContext,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: 15 * time.Second,
 			DisableKeepAlives:     true,
@@ -353,7 +370,6 @@ func (c smtpChannel) Send(ctx context.Context, n Notification) error {
 	msg.WriteString("\r\n")
 	msg.WriteString(strings.ReplaceAll(n.Body, "\r\n", "\n"))
 
-	addr := fmt.Sprintf("%s:%d", c.Host, c.Port)
 	var auth smtp.Auth
 	if c.Username != "" {
 		auth = smtp.PlainAuth("", c.Username, c.Password, c.Host)
@@ -361,10 +377,20 @@ func (c smtpChannel) Send(ctx context.Context, n Notification) error {
 	tlsCfg := &tls.Config{ServerName: c.Host, MinVersion: tls.VersionTLS12}
 
 	if c.Port == 465 { // implicit TLS
-		return sendImplicitTLS(addr, c.Host, tlsCfg, auth, from.Address, []string{to.Address}, msg.Bytes())
+		return sendImplicitTLS(ctx, c.Host, c.Port, tlsCfg, auth, from.Address, []string{to.Address}, msg.Bytes())
 	}
 	// STARTTLS path (587/25) — REQUIRE TLS (never send credentials in the clear).
-	return sendStartTLS(addr, tlsCfg, auth, from.Address, []string{to.Address}, msg.Bytes())
+	return sendStartTLS(ctx, c.Host, c.Port, tlsCfg, auth, from.Address, []string{to.Address}, msg.Bytes())
+}
+
+func (c smtpChannel) validate() error {
+	if strings.TrimSpace(c.Host) == "" {
+		return errors.New("alert: the SMTP host is required")
+	}
+	if c.Port < 1 || c.Port > 65535 {
+		return errors.New("alert: the SMTP port must be between 1 and 65535 (587 for STARTTLS, 465 for TLS)")
+	}
+	return nil
 }
 
 // --- Gmail (a zero-config preset over SMTP) ---
@@ -410,58 +436,116 @@ func (c gmailChannel) Send(ctx context.Context, n Notification) error {
 	}.Send(ctx, n)
 }
 
-func sendStartTLS(addr string, tlsCfg *tls.Config, auth smtp.Auth, from string, to []string, msg []byte) error {
-	cl, err := smtp.Dial(addr)
+// SMTP time limits: connecting may take smtpDialTimeout, and the whole conversation must
+// end within smtpIOTimeout or the caller's context, whichever comes first, so one stuck
+// server can't hold up the channels after it. Vars so a test can lower them.
+var (
+	smtpDialTimeout = 10 * time.Second
+	smtpIOTimeout   = 30 * time.Second
+)
+
+// dialSMTP connects to host:port through the guarded dialer and returns an SMTP client
+// over the connection, wrapped in TLS first when implicitTLS (port 465). The client is
+// bound to host, the NAME (TLS verification and PLAIN auth check it), never the dialed
+// IP. done closes the client and ends the cancel watch; call it when finished.
+func dialSMTP(ctx context.Context, host string, port int, implicitTLS bool, tlsCfg *tls.Config) (cl *smtp.Client, done func(), err error) {
+	conn, err := guardedDialer(smtpDialTimeout).DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
-		return fmt.Errorf("alert: smtp dial failed")
+		if errors.Is(err, errBlockedTarget) {
+			return nil, nil, fmt.Errorf("%w (smtp host %s)", errBlockedTarget, headerSafe(host))
+		}
+		return nil, nil, smtpFail("alert: smtp dial failed", err)
 	}
-	defer cl.Close()
+	deadline := time.Now().Add(smtpIOTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+	// A deadline in the past fails every pending and later read/write at once, so a
+	// cancelled context ends the conversation even when it carries no deadline.
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
+	var c net.Conn = conn
+	if implicitTLS {
+		tc := tls.Client(conn, tlsCfg)
+		if err := tc.HandshakeContext(ctx); err != nil {
+			stop()
+			_ = conn.Close()
+			return nil, nil, smtpFail("alert: smtp tls handshake failed", err)
+		}
+		c = tc
+	}
+	cl, err = smtp.NewClient(c, host)
+	if err != nil {
+		stop()
+		_ = conn.Close()
+		return nil, nil, smtpFail("alert: smtp server did not greet", err)
+	}
+	return cl, func() { stop(); _ = cl.Close() }, nil
+}
+
+// smtpFail returns msg, noting a timeout or cancel so a stuck server reads as one. The
+// underlying error is dropped: it is shown in the dashboard's test-send response.
+func smtpFail(msg string, err error) error {
+	var ne net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || (errors.As(err, &ne) && ne.Timeout()) {
+		return errors.New(msg + " (timed out)")
+	}
+	return errors.New(msg)
+}
+
+func sendStartTLS(ctx context.Context, host string, port int, tlsCfg *tls.Config, auth smtp.Auth, from string, to []string, msg []byte) error {
+	cl, done, err := dialSMTP(ctx, host, port, false, tlsCfg)
+	if err != nil {
+		return err
+	}
+	defer done()
+	// Explicit EHLO (Extension would run it too, but swallow its error and report a
+	// timeout as "no STARTTLS").
+	if err := cl.Hello("localhost"); err != nil {
+		return smtpFail("alert: smtp EHLO failed", err)
+	}
 	if ok, _ := cl.Extension("STARTTLS"); !ok {
 		return errors.New("alert: SMTP server does not support STARTTLS (refusing to send in the clear)")
 	}
 	if err := cl.StartTLS(tlsCfg); err != nil {
-		return fmt.Errorf("alert: smtp starttls failed")
+		return smtpFail("alert: smtp starttls failed", err)
 	}
 	return finishSMTP(cl, auth, from, to, msg)
 }
 
-func sendImplicitTLS(addr, host string, tlsCfg *tls.Config, auth smtp.Auth, from string, to []string, msg []byte) error {
-	conn, err := tls.Dial("tcp", addr, tlsCfg)
+func sendImplicitTLS(ctx context.Context, host string, port int, tlsCfg *tls.Config, auth smtp.Auth, from string, to []string, msg []byte) error {
+	cl, done, err := dialSMTP(ctx, host, port, true, tlsCfg)
 	if err != nil {
-		return fmt.Errorf("alert: smtp tls dial failed")
+		return err
 	}
-	cl, err := smtp.NewClient(conn, host)
-	if err != nil {
-		return fmt.Errorf("alert: smtp client failed")
-	}
-	defer cl.Close()
+	defer done()
 	return finishSMTP(cl, auth, from, to, msg)
 }
 
 func finishSMTP(cl *smtp.Client, auth smtp.Auth, from string, to []string, msg []byte) error {
 	if auth != nil {
 		if err := cl.Auth(auth); err != nil {
-			return fmt.Errorf("alert: smtp auth failed")
+			return smtpFail("alert: smtp auth failed", err)
 		}
 	}
 	if err := cl.Mail(from); err != nil {
-		return fmt.Errorf("alert: smtp MAIL failed")
+		return smtpFail("alert: smtp MAIL failed", err)
 	}
 	for _, t := range to {
 		if err := cl.Rcpt(t); err != nil {
-			return fmt.Errorf("alert: smtp RCPT failed")
+			return smtpFail("alert: smtp RCPT failed", err)
 		}
 	}
 	wc, err := cl.Data()
 	if err != nil {
-		return fmt.Errorf("alert: smtp DATA failed")
+		return smtpFail("alert: smtp DATA failed", err)
 	}
 	if _, err := wc.Write(msg); err != nil {
 		_ = wc.Close() // best effort: the write already failed and that is what's reported
-		return fmt.Errorf("alert: smtp write failed")
+		return smtpFail("alert: smtp write failed", err)
 	}
 	if err := wc.Close(); err != nil {
-		return fmt.Errorf("alert: smtp close failed")
+		return smtpFail("alert: smtp close failed", err)
 	}
 	return cl.Quit()
 }

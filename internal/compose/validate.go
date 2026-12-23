@@ -106,7 +106,7 @@ var allowedServiceKeys = map[string]bool{
 	"image": true, "build": true, "restart": true, "ports": true, "volumes": true,
 	"environment": true, "command": true, "healthcheck": true, "depends_on": true,
 	"mem_limit": true, "mem_reservation": true, "stop_grace_period": true, "ulimits": true,
-	"cpus": true, "scale": true, "shm_size": true, "profiles": true,
+	"cpus": true, "scale": true, "shm_size": true, "profiles": true, "cap_drop": true,
 }
 
 // dangerousKeys map a known-dangerous key to a specific reason (better UX than
@@ -312,6 +312,10 @@ func ValidateBytes(raw []byte, env Env, runDir string, opts Options) Result {
 				for _, v := range checkUlimits(name, field.val) {
 					add(v)
 				}
+			case "cap_drop":
+				if v, bad := checkCapDrop(name, field.val, conf); bad {
+					add(v)
+				}
 			}
 		}
 	}
@@ -415,6 +419,20 @@ func checkLabels(svc string, node *yaml.Node) []Violation {
 		}
 	}
 	return vs
+}
+
+// checkCapDrop allows cap_drop in exactly the form Mooring writes: the single entry NET_RAW, written
+// out (not a variable). Dropping more would be harmless, but the validator accepts only what the
+// generator can produce.
+func checkCapDrop(svc string, node *yaml.Node, c confiner) (Violation, bool) {
+	if node.Kind == yaml.SequenceNode && len(node.Content) == 1 {
+		e := node.Content[0]
+		if e.Kind == yaml.ScalarNode && e.Value == "NET_RAW" && c.vars[e] == "" {
+			return Violation{}, false
+		}
+	}
+	return Violation{Service: svc, Key: "cap_drop", Line: node.Line,
+		Message: "cap_drop must be [NET_RAW], the form Mooring writes (net_raw: true in mooring.yaml keeps NET_RAW)"}, true
 }
 
 // checkUlimits allows nofile only, the one limit Mooring writes.

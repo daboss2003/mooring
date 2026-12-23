@@ -368,7 +368,7 @@ downloads.
 | `enabled` | `false` | Turn scheduled volume backups on. |
 | `schedule` | `24h` | Time between two runs. `1h`–`31d`. |
 | `retention` | `7` | Backups kept per volume. Older ones are deleted, in the bucket first, then on the server. While Mooring runs after a start that found the stored [dashboard settings](./settings.md#integrity-check) failing their integrity check, no backup is deleted. |
-| `helper_image` | `busybox:1.36` | Image (with `tar`) of the container that reads or writes a volume. |
+| `helper_image` | `busybox:1.36@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662` | Image (with `tar`) of the container that reads or writes a volume. |
 | `s3` | none | See [Set up the S3 bucket](#set-up-the-s3-bucket). |
 
 - A run backs up every Docker volume of every app: a `tar` of the volume, read from a container

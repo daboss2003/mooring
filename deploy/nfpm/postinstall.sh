@@ -118,6 +118,51 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 # upgrade-restart: end
 
+# The loopback guard: an nftables rule that drops packets for 127.0.0.0/8 arriving on an interface
+# other than lo. Turned on at install and at every upgrade (deb `configure`, rpm 1 or 2), after the
+# daemon-reload above, when systemd runs, the unit is installed and nft is there; reload-or-restart
+# loads the new package's rules file into a running guard in one step. A unit the operator masked
+# is their opt-out and is left alone. A guard that can't load its rule (an LXC or OpenVZ container,
+# a kernel without nf_tables), or one left enabled after nftables was removed, is disabled so it
+# doesn't fail at every boot, as setup does; `mooring doctor` says why. Like the rest of this
+# script, it never fails the package.
+# loopback-guard: begin
+MOORING_GUARD_UNIT=mooring-loopback-guard.service
+MOORING_GUARD_UNIT_FILE=/usr/lib/systemd/system/mooring-loopback-guard.service
+MOORING_SYSTEMD_RUN=/run/systemd/system
+mooring_loopback_guard_on() {
+    [ -d "$MOORING_SYSTEMD_RUN" ] || return 0
+    [ -f "$MOORING_GUARD_UNIT_FILE" ] || return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+    mooring_guard_state=$(systemctl is-enabled "$MOORING_GUARD_UNIT" 2>/dev/null || true)
+    case "$mooring_guard_state" in
+        masked | masked-runtime) return 0 ;;
+    esac
+    if ! command -v nft >/dev/null 2>&1; then
+        if [ "$mooring_guard_state" = enabled ]; then
+            systemctl disable --now "$MOORING_GUARD_UNIT" >/dev/null 2>&1 || true
+        fi
+        # setup installs nftables only with apt-get (Debian, Ubuntu).
+        if command -v apt-get >/dev/null 2>&1; then
+            echo "mooring: nftables is not installed; run sudo mooring setup --yes to install it and turn on the loopback guard" || true
+        else
+            echo "mooring: nftables is not installed; install the nftables package, then run sudo mooring setup --yes to turn on the loopback guard" || true
+        fi
+        return 0
+    fi
+    if systemctl enable "$MOORING_GUARD_UNIT" >/dev/null 2>&1 &&
+        systemctl reload-or-restart "$MOORING_GUARD_UNIT" >/dev/null 2>&1; then
+        return 0
+    fi
+    systemctl disable --now "$MOORING_GUARD_UNIT" >/dev/null 2>&1 || true
+    echo "mooring: the loopback guard could not load its rule; see sudo mooring doctor" || true
+    return 0
+}
+case "${1:-}" in
+    configure | 1 | 2) mooring_loopback_guard_on || true ;;
+esac
+# loopback-guard: end
+
 # Only print the first-run setup steps on a FRESH install (no config yet) — not on every upgrade.
 if [ ! -f /etc/mooring/config.yaml ]; then
 cat <<'EOF'

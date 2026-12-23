@@ -1,5 +1,6 @@
 # Build artifacts
 /mooring
+/cmd/mooring/mooring
 /dist/
 *.exe
 

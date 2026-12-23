@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/daboss2003/mooring/internal/audit"
 	"github.com/daboss2003/mooring/internal/definition"
@@ -54,27 +56,105 @@ type prEvent struct {
 	Action string // "opened" | "reopened" | "synchronize" | "closed" | …
 	Number int    // the PR number
 	Ref    string // head branch name (informational)
+	// UpdatedAt is pull_request.updated_at: when the pull request last changed, the freshness the
+	// signature covers. Zero when missing or not a time.
+	UpdatedAt time.Time
+	Repo      string // repository.full_name: the repository the webhook belongs to
+	BaseRepo  string // pull_request.base.repo.full_name: the repository the PR merges into
 }
 
 // parsePREvent extracts the fields we need from a pull_request webhook body. ok=false if it's
-// not a well-formed pull_request event with a positive number.
+// not a well-formed pull_request event with a positive number; the other fields are filled in
+// either way, as far as the body has them (none when it isn't JSON).
 func parsePREvent(body []byte) (prEvent, bool) {
 	var p struct {
 		Action      string `json:"action"`
 		Number      int    `json:"number"`
 		PullRequest struct {
-			Head struct {
+			UpdatedAt string `json:"updated_at"`
+			Head      struct {
 				Ref string `json:"ref"`
 			} `json:"head"`
+			Base struct {
+				Repo struct {
+					FullName string `json:"full_name"`
+				} `json:"repo"`
+			} `json:"base"`
 		} `json:"pull_request"`
+		Repository struct {
+			FullName string `json:"full_name"`
+		} `json:"repository"`
 	}
 	if err := json.Unmarshal(body, &p); err != nil {
 		return prEvent{}, false
 	}
-	if p.Action == "" || p.Number <= 0 {
-		return prEvent{}, false
+	ev := prEvent{
+		Action: p.Action, Number: p.Number, Ref: p.PullRequest.Head.Ref,
+		Repo: p.Repository.FullName, BaseRepo: p.PullRequest.Base.Repo.FullName,
 	}
-	return prEvent{Action: p.Action, Number: p.Number, Ref: p.PullRequest.Head.Ref}, true
+	if t, err := time.Parse(time.RFC3339, p.PullRequest.UpdatedAt); err == nil {
+		ev.UpdatedAt = t
+	}
+	if p.Action == "" || p.Number <= 0 {
+		return ev, false
+	}
+	return ev, true
+}
+
+// prEventStale says why a pull_request event is refused as stale, "" when it is fresh. The
+// window is the push webhook's (verifyWebhookSig, webhookSignedBefore), applied to
+// pull_request.updated_at: at most webhookReplayWindow old, at most webhookForwardSkew ahead, and
+// not before this process started (the replay cache is in memory, so a delivery the previous
+// process accepted could otherwise be accepted again).
+func prEventStale(updated, now time.Time) string {
+	if updated.IsZero() {
+		return "stale: the event has no readable pull_request.updated_at"
+	}
+	u, n := updated.Unix(), now.Unix()
+	switch {
+	case u < n-int64(webhookReplayWindow/time.Second):
+		return "stale: the pull request was last updated more than 5 minutes ago (a redelivery of an old event)"
+	case u > n+int64(webhookForwardSkew/time.Second):
+		return "stale: the pull request's updated_at is more than 60 seconds ahead of this server's clock"
+	case webhookSignedBefore(strconv.FormatInt(u, 10), processStart):
+		return "stale: the pull request was last updated before this Mooring process started"
+	}
+	return ""
+}
+
+// prRepoRefusal says why a pull_request event is refused for its repository, "" when it is the
+// app's: repository.full_name and pull_request.base.repo.full_name must both be the owner/name of
+// the app's stored repo URL (case-insensitive; repoFullName drops a trailing .git in any case). The
+// head repository is not compared, so a pull request from a fork is accepted. A repo URL with no
+// owner/name in it refuses every event. mismatch: the event names another repository (the text ends
+// with prRepoMovedHint).
+func prRepoRefusal(repoURL string, ev prEvent) (why string, mismatch bool) {
+	owner, name, ok := repoFullName(repoURL)
+	if !ok {
+		return "the app's repo URL has no owner/name to compare the event's repository with", false
+	}
+	want := owner + "/" + name
+	if !strings.EqualFold(ev.Repo, want) || !strings.EqualFold(ev.BaseRepo, want) {
+		return fmt.Sprintf("event for repository %s (base %s), not the app's repository %s", auditName(ev.Repo), auditName(ev.BaseRepo), want) + prRepoMovedHint, true
+	}
+	return "", false
+}
+
+// prRepoMovedHint ends the refusal of a pull_request event for another repository: a renamed or
+// transferred repository sends its new owner/name, which the stored repo URL doesn't match until it is
+// edited.
+const prRepoMovedHint = " — if the repository was renamed or transferred, update the app's repo URL in Mooring"
+
+// auditName is a repository name from a payload as an audit detail shows it: quoted, cut to 100 bytes.
+func auditName(s string) string {
+	if len(s) > 100 {
+		n := 100
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		return strconv.Quote(s[:n]) + "…"
+	}
+	return strconv.Quote(s)
 }
 
 // prIsOpen reports whether an action means the PR is open/updated (deploy) vs closed (teardown).
@@ -252,9 +332,10 @@ func (s *Server) handlePreviewToggle(w http.ResponseWriter, r *http.Request) {
 // tears that preview down. The teardown is SCOPED — it only ever touches an app that is a
 // preview of THIS base — so a webhook can never destroy a real app.
 func (s *Server) handlePRWebhook(w http.ResponseWriter, r *http.Request) {
-	// The order is: token form → lookup → previews enabled → body read → signature → per-token
-	// budget. The body (capped at prWebhookBodyLimit by capBody and again below) is read only
-	// for a token that exists on an app with previews on.
+	// The order is: token form → lookup → previews enabled → body read → signature → (a
+	// pull_request event: freshness, except for "closed" → repository → replay) → per-token budget. The body (capped at
+	// prWebhookBodyLimit by capBody and again below) is read only for a token that exists on an
+	// app with previews on.
 	// Intentional: the signature is verified BEFORE the per-token budget is charged (see
 	// handleWebhook). A caller who knows the URL but not the secret can therefore make this
 	// handler read and hash up to prWebhookBodyLimit per call, at its per-address rate
@@ -280,15 +361,57 @@ func (s *Server) handlePRWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	// Only act on pull_request events (ignore ping/others with a 204 so GitHub shows success).
+	if r.Header.Get("X-GitHub-Event") != "pull_request" {
+		if s.webhookBudget(w, r, "pr:") {
+			w.WriteHeader(http.StatusNoContent)
+		}
+		return
+	}
+	// GitHub signs the body but sends no timestamp or nonce of its own, so the body is all there is
+	// to tell a new delivery from an old one sent again (a captured "closed" tears the preview down;
+	// a captured "opened" brings a closed pull request's preview back).
+	ev, ok := parsePREvent(body)
+	// Intentional: a "closed" event is accepted whatever its age, a delivery across a restart too (owner's
+	// decision, 2026-12-22): removing a preview is the safe direction, and a reopened pull request builds it
+	// again. Refused, a late one would leave the preview up until previewTTL. The repository, replay and budget
+	// checks below still apply to it; with no window, the replay cache refuses the same body only for
+	// webhookNonceTTL after it was accepted, and a later copy tears that pull request's preview down again.
+	if ev.Action != "closed" {
+		if why := prEventStale(ev.UpdatedAt, time.Now()); why != "" {
+			s.auditWebhookDeny(r, base, why)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+	}
+	if why, mismatch := prRepoRefusal(cfg.RepoURL, ev); why != "" {
+		s.auditWebhookDeny(r, base, why)
+		msg := "the app's repo URL has no GitHub owner/name — update it in Mooring"
+		if mismatch {
+			msg = "the pull request is not for this app's repository" + prRepoMovedHint
+		}
+		http.Error(w, msg, http.StatusUnprocessableEntity)
+		return
+	}
+	// Replay: each signed body is accepted once while its updated_at is inside the window (the
+	// cache keeps it for webhookNonceTTL, the window plus the forward skew).
+	// Intentional: refused before the budget is charged and recorded only after it, as in
+	// handleWebhook; the second check catches two concurrent deliveries of one body.
+	sum := sha256.Sum256(body)
+	replayKey := "pr:" + r.PathValue("token") + ":" + hex.EncodeToString(sum[:])
+	if s.webhookSeen.has(replayKey) {
+		s.auditWebhookDeny(r, base, "replayed delivery (the same signed body again)")
+		http.Error(w, "replay rejected", http.StatusConflict)
+		return
+	}
 	if !s.webhookBudget(w, r, "pr:") {
 		return
 	}
-	// Only act on pull_request events (ignore ping/others with a 204 so GitHub shows success).
-	if r.Header.Get("X-GitHub-Event") != "pull_request" {
-		w.WriteHeader(http.StatusNoContent)
+	if s.webhookSeen.seenOrAdd(replayKey) {
+		s.auditWebhookDeny(r, base, "replayed delivery (the same signed body again)")
+		http.Error(w, "replay rejected", http.StatusConflict)
 		return
 	}
-	ev, ok := parsePREvent(body)
 	if !ok || (!prIsOpen(ev.Action) && ev.Action != "closed") {
 		w.WriteHeader(http.StatusAccepted) // well-formed but nothing to do for this action
 		return

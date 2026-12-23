@@ -65,7 +65,18 @@ func (s *Server) allowlistMiddleware(next http.Handler) http.Handler {
 		// supervised Caddy (a loopback peer): require the XFF and gate the real client,
 		// regardless of the global trust_proxy config (the tunnel listener keeps its own
 		// peer-allowlisting). This is what lets the two access paths coexist safely.
-		trusted := (sec.trustProxy && prefixesContain(sec.trustedProxies, peer)) || fromEdge(r.Context())
+		//
+		// Only a loopback peer is that Caddy (admin.edge_listen is always a loopback address and
+		// Caddy dials it from loopback). Any other peer on this listener reached host loopback some
+		// other way — an app container can, with crafted packets, on a host with Docker's userland
+		// proxy off — and its X-Forwarded-For is its own claim: refused before it is read.
+		edge := fromEdge(r.Context())
+		if edge && !peer.IsLoopback() {
+			s.auditDeny(r, peer, peer, "; request on the edge listener not from loopback")
+			notFound(w)
+			return
+		}
+		trusted := (sec.trustProxy && prefixesContain(sec.trustedProxies, peer)) || edge
 		if trusted {
 			// The peer IS a trusted edge: REQUIRE exactly one valid overwritten
 			// XFF value. Missing, malformed, or an appended chain fails closed

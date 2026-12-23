@@ -142,7 +142,7 @@ Additional accounts. Each entry of the `users` list has these keys.
 | Key | Type | Default | Allowed values | Meaning | Applies on |
 |---|---|---|---|---|---|
 | `users[].username` | string | required | Unique, and not `auth.username`. | The account's username. | reload |
-| `users[].password_hash` | string | required | An argon2id hash with the same memory, time and parallelism as `auth.password_hash`. | The account's password hash. | reload |
+| `users[].password_hash` | string | required | An argon2id hash with the same memory, time and parallelism as `auth.password_hash`. When the owner's hash has `m=8192` (8 MiB, the default before v0.38.0), make it with `mooring hash-password --memory-mib 8`. | The account's password hash. | reload |
 | `users[].totp_secret` | string | none | A base32 secret. | Two-factor sign-in for the account. | reload |
 | `users[].role` | string | required | `owner`, `deployer` or `viewer`. | What the account may do ([Roles](./security.md#roles)). | reload |
 
@@ -168,6 +168,7 @@ The edge is the Caddy that Mooring runs for HTTPS. Tasks and background:
 | `edge.apply_probe_window` | duration | `20s` | `0s`–`30m` | How long a deploy waits for the edge to serve every route of the app. | reload |
 | `edge.l4_enabled` | bool | `false` | — | Starts the [L4 load balancer](./edge-proxies-and-load-balancing.md#the-l4-load-balancer). | restart |
 | `edge.l4_nginx_digest` | string | none | A SHA-256 digest. | Expected digest of the `nginx` binary ([The nginx digest pin](./edge-proxies-and-load-balancing.md#the-nginx-digest-pin)). | restart |
+| `edge.caddy_sha256` | string | none | 64 lowercase hexadecimal characters, as `sha256sum` prints them. | The SHA-256 a downloaded Caddy build must have before Mooring installs it ([Pin the download](./edge-certificates.md#pin-the-download)). `config.yaml` only. | restart |
 | `edge.trusted_proxies` | list of strings | none | CIDRs, IP addresses and the preset `cloudflare`. No entry that covers every address. `managed` only. | Proxies in front of the edge. See [Proxy keys](#proxy-keys). | restart |
 | `edge.client_ip_header` | string | `CF-Connecting-IP` with the `cloudflare` preset, else `X-Forwarded-For` | A header name: letters, digits and `-`, at most 64 characters. Needs `edge.trusted_proxies`. | Header a trusted proxy's client address is read from. | restart |
 
@@ -392,7 +393,7 @@ Scheduled backups of app data ([Backups and recovery](./backup-and-recovery.md))
 | `backups.enabled` | bool | `false` | — | Turns scheduled backups of app volumes on. | restart |
 | `backups.schedule` | duration | `24h` | At most `31d`. Below `1h` is raised to `1h`. | Time between two backup runs. | restart |
 | `backups.retention` | int | `7` | `0` or less means `7`. | Backups kept per volume. | restart |
-| `backups.helper_image` | string | `busybox:1.36` | An image reference (`name:tag`, or `name@sha256:…` to pin it) of an image with `tar`. | Image of the container that reads and writes volumes. | restart |
+| `backups.helper_image` | string | `busybox:1.36@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662` | An image reference (`name:tag`, or `name@sha256:…` to pin it) of an image with `tar`. | Image of the container that reads and writes volumes. | restart |
 | `backups.s3.bucket` | string | required with `backups.s3` | — | Bucket name. The bucket must exist. | restart |
 | `backups.s3.endpoint` | string | required with `backups.s3` | `host` or `host:port`, such as `s3.eu-west-1.amazonaws.com`. | The S3 endpoint. | restart |
 | `backups.s3.region` | string | required with `backups.s3` | — | The bucket's region. | restart |

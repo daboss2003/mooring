@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Ref names. The object store is per-app, so a single staged/deployed ref each.
@@ -126,17 +127,30 @@ func (r *Repo) baseEnv(extra ...string) []string {
 func (r *Repo) run(ctx context.Context, env []string, args ...string) (stdout, stderr []byte, err error) {
 	// #nosec G204 -- r.binary is "git" (Open) and no shell runs. args are static flags, shas and refs
 	// Mooring resolved itself (a rollback's commit is checked to be a full sha), repo paths after "--" or
-	// behind "<sha>:", and a repo URL that ValidateRepoURL accepted.
+	// behind "<sha>:", and a repo URL that ValidateRepoURL accepted, after "--".
 	cmd := exec.CommandContext(ctx, r.binary, append(r.hardenedFlags(), args...)...)
 	cmd.Env = r.baseEnv(env...)
+	inOwnGroup(cmd)
+	cmd.WaitDelay = gitWaitDelay
 	var out, errb cappedBuffer
 	out.cap = maxOutputBytes
 	errb.cap = 64 << 10
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
 	err = cmd.Run()
+	if err != nil && ctx.Err() != nil {
+		err = fmt.Errorf("%w (git: %v)", ctx.Err(), err) // the cancel, not git, ended it
+	}
 	return out.b.Bytes(), errb.b.Bytes(), err
 }
+
+// gitWaitDelay bounds how long a git command's output pipes are waited for once git has exited
+// or its context is done (exec.Cmd.WaitDelay).
+// Intentional: 5 s, then the pipes are closed — a backstop to the process-group kill on cancel
+// (inOwnGroup): a child of git's that left the group, or that git left running when it exited on
+// its own, would otherwise hold git's stdout/stderr open to the end of its own timeouts (an 8 s
+// fetch deadline returned after 75 s).
+const gitWaitDelay = 5 * time.Second
 
 // ResolveRef returns the commit sha a ref or sha points at (verified to exist).
 func (r *Repo) ResolveRef(ctx context.Context, ref string) (string, error) {
@@ -316,11 +330,14 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 // — and boundRawStderr redacts any userinfo as belt-and-suspenders. The raw snippet is NEVER surfaced
 // in the UI or audit; only a deliberate operator-log call (git.RawStderr) can read it.
 type gitError struct {
-	msg string
-	raw string
+	msg   string
+	raw   string
+	cause error // the context's error, for a fetch that timed out or was cancelled
+	stale bool  // classified as a stale lock, from the whole of git's stderr (raw is cut)
 }
 
 func (e *gitError) Error() string { return e.msg }
+func (e *gitError) Unwrap() error { return e.cause }
 
 // RawStderr returns the bounded, redacted raw git stderr behind a classified git error (for OPERATOR
 // journald logs only — it makes an opaque "repository or ref not found" show the actual git message),
@@ -348,15 +365,24 @@ func boundRawStderr(stderr []byte) string {
 // last_fetch_error/audit (plan §7.6: classified, not echoed). The returned error ALSO carries the
 // raw (bounded, redacted) stderr for operator journald diagnostics via git.RawStderr.
 func classifyErr(stderr []byte, err error) error {
-	s := strings.ToLower(string(stderr))
+	return classify(stderr, isStaleLockStderr(strings.ToLower(string(stderr))))
+}
+
+// classify is classifyErr on text, except that stale (git's own stderr is the stale-lock error)
+// is decided by the caller: fetchError adds ssh's log to text but decides stale without it.
+func classify(text []byte, stale bool) error {
+	s := strings.ToLower(string(text))
 	var msg string
 	switch {
-	case isStaleLockStderr(s):
+	case stale:
 		// An interrupted/killed git op (reboot, OOM, cancellation) left a *.lock behind, wedging the
 		// repo. The fetch path self-heals this (clears the lock + retries); if it still surfaces, the
 		// operator knows it's a local lock, NOT a repo/credential problem.
 		msg = "git: a previous git operation was interrupted and left a stale lock in the local clone (Mooring clears it and retries automatically)"
-	case strings.Contains(s, "authentication") || strings.Contains(s, "403") || strings.Contains(s, "permission denied") || strings.Contains(s, "could not read") && strings.Contains(s, "credential"):
+	case sshConnectFailed(s):
+		// Before the checks below: some of ssh's reasons ("no route to host") match none of them.
+		msg = "git: network error reaching the remote"
+	case strings.Contains(s, "authentication") || isHTTP403(s) || strings.Contains(s, "permission denied") || strings.Contains(s, "could not read") && strings.Contains(s, "credential"):
 		msg = "git: authentication failed"
 	case strings.Contains(s, "host key") || strings.Contains(s, "known_hosts") || strings.Contains(s, "host key verification"):
 		msg = "git: host key verification failed"
@@ -371,7 +397,42 @@ func classifyErr(stderr []byte, err error) error {
 	default:
 		msg = "git: command failed"
 	}
-	return &gitError{msg: msg, raw: boundRawStderr(stderr)}
+	return &gitError{msg: msg, raw: boundRawStderr(text), stale: stale}
+}
+
+// isHTTP403 reports whether git's (lower-case) stderr holds an HTTP 403 in curl's or git's own
+// wording: "the requested url returned error: 403" (older curl adds " forbidden") on any request,
+// "rpc failed; http 403" on the pack request. A bare "403" is no answer from an HTTP server:
+// ssh's lines name addresses and ports ("connection closed by 2001:db8:403::7 port 22").
+func isHTTP403(s string) bool {
+	return strings.Contains(s, "returned error: 403") || strings.Contains(s, "rpc failed; http 403")
+}
+
+// fetchError classifies a failed fetch from git's stderr and ssh's own messages (sshLog, what ssh
+// wrote to its -E file; nil over https), in that order: the operator log is cut at 600 characters
+// and git's lines come first. Whether it is a stale lock (the message, and StaleLock's answer) is
+// decided from git's stderr alone: ssh logs a server's disconnect message verbatim, line breaks
+// included, so its log can hold any line the server chose.
+// Intentional: git's stderr still carries what the server prints (its "remote: " lines, and over
+// ssh its own stderr, unprefixed), so a server can still make a fetch read as a stale lock. That
+// costs one clear-and-retry of the local locks under the caller's single-flight gate, as a real
+// stale lock does.
+// A fetch whose context ended says so, wrapping the context's error, whatever git printed as it
+// was killed.
+func fetchError(ctx context.Context, sshLog, stderr []byte, err error) error {
+	stale := isStaleLockStderr(strings.ToLower(string(stderr)))
+	text := stderr
+	if len(sshLog) > 0 {
+		own := bytes.ReplaceAll(sshLog, []byte("\r"), nil)
+		text = append(append(append([]byte{}, stderr...), '\n'), own...)
+	}
+	switch cerr := ctx.Err(); {
+	case errors.Is(cerr, context.DeadlineExceeded):
+		return &gitError{msg: "git: fetch timed out", raw: boundRawStderr(text), cause: cerr}
+	case cerr != nil:
+		return &gitError{msg: "git: fetch cancelled", raw: boundRawStderr(text), cause: cerr}
+	}
+	return classify(text, stale)
 }
 
 // isStaleLockStderr reports whether git's (already-lowercased) stderr is the "another git process /
@@ -383,13 +444,12 @@ func isStaleLockStderr(s string) bool {
 }
 
 // StaleLock reports whether a classified git error is the stale-lock error (used by the fetch
-// self-heal to decide whether to clear the lock and retry).
+// self-heal to decide whether to clear the lock and retry). It is the classification's own
+// answer, from the whole of git's stderr (never ssh's log), so it agrees with the message however
+// long the output was; a fetch whose context ended is never one.
 func StaleLock(err error) bool {
 	var ge *gitError
-	if errors.As(err, &ge) {
-		return isStaleLockStderr(strings.ToLower(ge.raw))
-	}
-	return false
+	return errors.As(err, &ge) && ge.stale
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }

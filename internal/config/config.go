@@ -29,6 +29,9 @@ import (
 // edgeCANameRe constrains a named edge CA so it's a safe, referenceable identifier.
 var edgeCANameRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
 
+// sha256HexRe is a SHA-256 as sha256sum prints it (edge.caddy_sha256).
+var sha256HexRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
 // edgeHostnameRe validates a full DNS name (FQDN, ≥2 labels, no wildcards) — same grammar
 // as the definition/edge layers use, so edge.base_domain is validated identically.
 var edgeHostnameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,62})(\.[a-z0-9]([a-z0-9-]{0,62}))+$`)
@@ -463,7 +466,9 @@ type BackupS3 struct {
 	Insecure        bool   `yaml:"insecure"`   // allow http:// (private MinIO); default https
 }
 
-const defaultBackupHelperImage = "busybox:1.36"
+// defaultBackupHelperImage is busybox 1.36 pinned by its multi-arch index digest (linux/amd64,
+// linux/arm64/v8): the same image as dockerexec.ReconcileHelperImage.
+const defaultBackupHelperImage = "busybox:1.36@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
 
 // imageRefRe is an image reference: an optional registry host (with an optional port), lowercase path
 // components, an optional tag and an optional sha256 digest. It can't start with '-'.
@@ -673,6 +678,10 @@ type EdgeConfig struct {
 	ApplyProbeWindow Duration         `yaml:"apply_probe_window"`
 	L4Enabled        bool             `yaml:"l4_enabled"`      // own a managed L4 (TCP/UDP) load balancer (nginx-stream)
 	L4NginxDigest    string           `yaml:"l4_nginx_digest"` // pinned SHA-256 of the nginx binary (optional)
+	// CaddySHA256 pins the Mooring-owned Caddy download (64 lower-case hex, sha256sum of the build):
+	// setup, the plugin install at start and the build refresh refuse a download with another
+	// SHA-256 before running it. Empty = no pin. File-only.
+	CaddySHA256 string `yaml:"caddy_sha256,omitempty"`
 	// TrustedProxies are the proxies in front of the managed edge (a CDN or load balancer): CIDRs,
 	// IP addresses and preset names (cloudflare). A request whose TCP peer is in one of them gets
 	// its client address from ClientIPHeader, and apps receive that address as X-Forwarded-For.
@@ -1574,7 +1583,7 @@ func (c *Config) problems(fileSets func(path string) bool) []yamldiag.Problem {
 		} else if p, _, _, err := crypto.ParseArgon2(u.PasswordHash); err != nil {
 			add(at+".password_hash", "users[%d].password_hash: %s", i, argon2Problem(err))
 		} else if ownerParamErr == nil && (p.Memory != ownerParams.Memory || p.Time != ownerParams.Time || p.Parallelism != ownerParams.Parallelism) {
-			add(at+".password_hash", "users[%d].password_hash: argon2 cost (memory/time/parallelism) must match the auth owner's — hash all users with the same `mooring hash-password` settings", i)
+			add(at+".password_hash", "%s", userCostProblem(i, ownerParams))
 		}
 		if u.TOTPSecret != "" && !validBase32(u.TOTPSecret) {
 			add(at+".totp_secret", "users[%d].totp_secret: not valid base32", i)
@@ -1628,6 +1637,9 @@ func (c *Config) problems(fileSets func(path string) bool) []yamldiag.Problem {
 		}
 	default:
 		add("edge.mode", "edge.mode: must be %q or %q", EdgeManaged, EdgeExternal)
+	}
+	if c.Edge.CaddySHA256 != "" && !sha256HexRe.MatchString(c.Edge.CaddySHA256) {
+		add("edge.caddy_sha256", "edge.caddy_sha256: must be the SHA-256 of a Caddy build: 64 lower-case hexadecimal characters (sha256sum <file>)")
 	}
 
 	// --- extra edge CAs (private issuers) ---
@@ -2086,6 +2098,20 @@ func printableASCII(s string) bool {
 		}
 	}
 	return true
+}
+
+// userCostProblem is the refusal of users[i]'s hash made at another argon2 cost than the owner's. It
+// names the hash-password flag that makes a matching hash when the owner's cost is one hash-password
+// can make (a whole number of MiB with its time and parallelism, which are crypto.DefaultArgon2Params');
+// otherwise every account has to be hashed again. The cost is not a secret: it is the hash's
+// parameters, which say nothing about the password.
+func userCostProblem(i int, owner crypto.Argon2Params) string {
+	const prefix = "users[%d].password_hash: argon2 cost must match the auth owner's"
+	if owner.Memory%1024 != 0 || owner.Time != crypto.DefaultArgon2Params.Time || owner.Parallelism != crypto.DefaultArgon2Params.Parallelism {
+		return fmt.Sprintf(prefix+": hash every account again with the same settings", i)
+	}
+	mib := owner.Memory / 1024
+	return fmt.Sprintf(prefix+" (m=%d MiB): hash it with `sudo mooring hash-password --memory-mib %d`, or hash every account again with the same settings", i, mib, mib)
 }
 
 // argon2Problem is why a password hash is refused, without the hash: crypto's two fixed sentences,
