@@ -287,7 +287,9 @@ Known limit: starting `nftables.service` while the guard is loaded removes the g
 
 ### Docker commands
 
-All container changes go through `internal/dockerexec`.
+Every change to an app's containers goes through `internal/dockerexec`. The vulnerability scanner
+runs and removes its own scan containers (`mooring-scan-…`) directly, outside the one-command slot
+([vulnerability scans](./server-tab.md#scanning-your-apps-for-known-vulnerabilities)).
 
 | Protection | Mechanism |
 |---|---|

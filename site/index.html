@@ -4,246 +4,663 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="google-site-verification" content="PkuSMId0UAbJlQ-wI8AB1HFFVsSbJrXy2oOtxfDBClk">
-<title>Mooring — self-hosted PaaS for Docker | CapRover, Coolify &amp; Dokploy alternative</title>
-<meta name="description" content="Mooring is a lightweight, security-first self-hosted PaaS and control plane for Docker. Deploy multi-service apps from one typed YAML with automatic HTTPS, monitoring, alerts, backups, Git deploys and self-healing — no Docker Swarm or Kubernetes. A self-hosted Heroku/Railway and CapRover/Coolify/Dokploy alternative.">
-<meta name="keywords" content="self-hosted PaaS, Docker PaaS, control plane for Docker, CapRover alternative, Coolify alternative, Dokploy alternative, Dokku alternative, Heroku alternative self-hosted, Railway alternative, Docker deployment platform, docker compose dashboard, deploy docker apps, Mooring">
+<title>Mooring: self-hosted PaaS for Docker on one server</title>
+<meta name="description" content="Mooring builds and runs Docker apps from Git on one Linux server, with HTTPS, auto-scaling, alerts, backups and security logs. No Swarm or Kubernetes.">
+<meta name="theme-color" content="#0b0f17">
 <link rel="canonical" href="https://daboss2003.github.io/mooring/">
 <link rel="icon" type="image/svg+xml" href="assets/logo.svg">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Mooring">
-<meta property="og:title" content="Mooring — self-hosted PaaS for Docker (CapRover / Coolify / Dokploy alternative)">
-<meta property="og:description" content="Deploy multi-service Docker apps from one typed YAML: automatic HTTPS, monitoring, alerts, backups, Git deploys, self-healing — no Swarm or Kubernetes.">
+<meta property="og:title" content="Mooring: self-hosted PaaS for Docker on one server">
+<meta property="og:description" content="Connect a Git repository and Mooring builds the app, runs it and serves it over HTTPS on your own server. One binary, no Swarm or Kubernetes.">
 <meta property="og:url" content="https://daboss2003.github.io/mooring/">
-<meta property="og:image" content="https://daboss2003.github.io/mooring/assets/og.svg">
+<meta property="og:image" content="https://daboss2003.github.io/mooring/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Mooring logo and the line: Connect a repo. Get HTTPS. On your own server.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Mooring — self-hosted PaaS for Docker">
-<meta name="twitter:description" content="A lightweight, security-first self-hosted PaaS / control plane for Docker. A CapRover / Coolify / Dokploy alternative — no Swarm or Kubernetes.">
-<meta name="twitter:image" content="https://daboss2003.github.io/mooring/assets/og.svg">
+<meta name="twitter:title" content="Mooring: self-hosted PaaS for Docker on one server">
+<meta name="twitter:description" content="Connect a Git repository and Mooring builds the app, runs it and serves it over HTTPS on your own server. One binary, no Swarm or Kubernetes.">
+<meta name="twitter:image" content="https://daboss2003.github.io/mooring/assets/og.png">
+<meta name="twitter:image:alt" content="Mooring logo and the line: Connect a repo. Get HTTPS. On your own server.">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Mooring","applicationCategory":"DeveloperApplication","operatingSystem":"Linux","description":"A lightweight, security-first self-hosted PaaS and control plane for Docker. Deploy multi-service apps from one typed YAML with automatic HTTPS, monitoring, alerts, backups, Git deploys and self-healing — no Docker Swarm or Kubernetes.","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"url":"https://github.com/daboss2003/mooring","codeRepository":"https://github.com/daboss2003/mooring","license":"https://www.apache.org/licenses/LICENSE-2.0","programmingLanguage":"Go","keywords":"self-hosted PaaS, Docker, CapRover alternative, Coolify alternative, Dokploy alternative, Heroku alternative"}
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Mooring","applicationCategory":"DeveloperApplication","operatingSystem":"Linux","description":"A self-hosted platform for running Docker apps on one Linux server. Deploys from Git, serves every route over HTTPS, scales and restarts services, sends alerts and makes encrypted backups. No Docker Swarm or Kubernetes.","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"url":"https://daboss2003.github.io/mooring/","downloadUrl":"https://github.com/daboss2003/mooring/releases/latest","codeRepository":"https://github.com/daboss2003/mooring","license":"https://www.apache.org/licenses/LICENSE-2.0","programmingLanguage":"Go","keywords":"self-hosted PaaS, Docker, Docker Compose, CapRover alternative, Coolify alternative, Dokploy alternative"}
 </script>
 <style>
+/* Tokens are copied from the dashboard (internal/web/static/app.css) so the two read as one product. */
 :root{
-  --ink:#12172b; --body:#4a5169; --muted:#6b7391; --line:#e7e9f2; --bg:#ffffff; --bg2:#f6f7fc;
-  --brand:#6366f1; --brand2:#4f46e5; --brand-soft:#eef0fe;
-  --navy:#0b1024; --navy2:#141b3a; --code:#0d1330; --ok:#2ec27e;
-  --radius:14px; --wrap:1120px; --font:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
-  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  color-scheme:dark;
+  --bg:#0b0f17;--bg-2:#0f1420;--surface:#131a27;--surface-2:#18212f;--surface-3:#1f2937;
+  --border:rgba(255,255,255,0.07);--border-2:rgba(255,255,255,0.12);
+  --fg:#e8edf5;--muted:#94a3b8;--faint:#64748b;
+  --primary:#6366f1;--primary-strong:#4f46e5;--primary-soft:rgba(99,102,241,0.14);--primary-fg:#fff;
+  --ok:#34d399;--warn:#fbbf24;--error:#f87171;
+  --radius:14px;--radius-md:10px;--radius-sm:8px;
+  --shadow:0 1px 2px rgba(0,0,0,.3),0 1px 3px rgba(0,0,0,.2);--shadow-lg:0 10px 30px rgba(0,0,0,.35);
+  --link:#a5b4fc;--link-hover:#c7d2fe;
+  --stream-bg:#070b12;--stream-fg:#cdd9e5;
+  --font:"Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --s1:4px;--s2:8px;--s3:12px;--s4:16px;--s5:24px;--s6:32px;--s7:48px;--s8:64px;--s9:96px;
+  --t1:13px;--t2:15px;--t3:17px;--t4:20px;--t5:24px;--t6:32px;--t7:48px;
+  --wrap:1200px;
 }
-*{box-sizing:border-box} html{scroll-behavior:smooth}
-body{margin:0;font-family:var(--font);color:var(--body);background:var(--bg);line-height:1.65;-webkit-font-smoothing:antialiased}
-a{color:var(--brand2);text-decoration:none} a:hover{text-decoration:underline}
-.wrap{max-width:var(--wrap);margin:0 auto;padding:0 22px}
-h1,h2,h3{color:var(--ink);line-height:1.2;letter-spacing:-.01em}
-.btn{display:inline-flex;align-items:center;gap:.5rem;font-weight:600;font-size:15px;padding:.7rem 1.15rem;border-radius:10px;border:1px solid transparent;cursor:pointer;transition:.15s}
-.btn-primary{background:var(--brand);color:#fff} .btn-primary:hover{background:var(--brand2);text-decoration:none}
-.btn-ghost{background:transparent;border-color:rgba(255,255,255,.22);color:#fff} .btn-ghost:hover{border-color:rgba(255,255,255,.5);text-decoration:none}
-.btn-dark{background:#fff;color:var(--navy);border-color:var(--line)} .btn-dark:hover{border-color:#c9cde3;text-decoration:none}
+*{box-sizing:border-box}
+html{scroll-padding-top:var(--s8)}
+body{margin:0;font-family:var(--font);font-size:var(--t3);line-height:1.6;color:var(--fg);background:var(--bg);-webkit-font-smoothing:antialiased}
+a{color:var(--link);text-decoration:none}
+a:hover{color:var(--link-hover)}
+p a{text-decoration:underline;text-decoration-color:rgba(165,180,252,.45);text-underline-offset:3px}
+p a:hover{text-decoration-color:currentColor}
+:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+h1,h2,h3{margin:0;color:var(--fg);letter-spacing:-0.01em}
+h1{font-size:var(--t7);line-height:1.1;font-weight:700;letter-spacing:-0.02em}
+h2{font-size:var(--t6);line-height:1.2;font-weight:650}
+h3{font-size:var(--t4);line-height:1.3;font-weight:600}
+p{margin:0}
+code{font-family:var(--mono)}
+p code,dd code{font-size:var(--t1);color:var(--fg);background:var(--surface-2);border:1px solid var(--border);border-radius:6px;padding:0 var(--s1);white-space:nowrap}
+.lead code{font-size:var(--t2)}
+.vh{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.wrap{max-width:var(--wrap);margin:0 auto;padding:0 var(--s6)}
+.muted{color:var(--muted)}
+.i{width:var(--s5);height:var(--s5);fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
 
-/* top nav */
-.nav{position:sticky;top:0;z-index:20;background:rgba(11,16,36,.85);backdrop-filter:blur(8px);border-bottom:1px solid rgba(255,255,255,.08)}
-.nav .wrap{display:flex;align-items:center;gap:20px;height:62px}
-.brand{display:flex;align-items:center;gap:10px;font-weight:700;color:#fff;font-size:18px}
-.brand svg{width:26px;height:26px}
-.nav a.link{color:#c7ccea;font-size:15px;font-weight:500} .nav a.link:hover{color:#fff;text-decoration:none}
-.nav .spacer{flex:1}
-.nav .links{display:flex;gap:22px;align-items:center}
+/* buttons: the dashboard's .btn / .btn-primary */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:var(--s2);padding:var(--s2) var(--s4);border-radius:var(--radius-md);border:1px solid var(--border-2);background:var(--surface-2);color:var(--fg);font:inherit;font-size:var(--t2);font-weight:600;line-height:1.5;white-space:nowrap;cursor:pointer;transition:background .12s ease,border-color .12s ease,box-shadow .12s ease}
+.btn:hover{background:var(--surface-3);border-color:rgba(255,255,255,.2);color:var(--fg)}
+.btn:active{background:var(--surface)}
+.btn-primary{background:var(--primary-strong);color:var(--primary-fg);border-color:transparent;box-shadow:0 1px 2px rgba(0,0,0,.25)}
+/* Intentional: hover keeps --primary-strong and adds the dashboard's focus ring. The dashboard's
+   hover colour (--primary) gives white text 4.47:1, under AA for 15px text. */
+.btn-primary:hover{background:var(--primary-strong);color:var(--primary-fg);border-color:transparent;box-shadow:0 0 0 3px rgba(99,102,241,.35)}
+.btn-primary:active{background:var(--primary-strong);box-shadow:0 0 0 3px var(--primary-soft)}
+.btn-lg{padding:var(--s3) var(--s5)}
+.btn-sm{padding:var(--s1) var(--s3);font-size:var(--t1)}
+.btn[hidden]{display:none}
+.pill{display:inline-flex;align-items:center;gap:var(--s2);white-space:nowrap;padding:0 var(--s3);border-radius:999px;font-size:var(--t1);font-weight:600;line-height:1.7;border:1px solid var(--border-2);color:var(--muted);background:var(--surface-2)}
+.pill::before{content:"";width:var(--s2);height:var(--s2);border-radius:50%;background:currentColor}
+.pill-ok{color:var(--ok);border-color:rgba(52,211,153,.3);background:rgba(52,211,153,.12)}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow)}
+
+/* header */
+.skip{position:absolute;left:var(--s4);top:var(--s3);z-index:30;padding:var(--s2) var(--s4);border-radius:var(--radius-md);background:var(--primary-strong);color:var(--primary-fg);font-size:var(--t2);font-weight:600;transform:translateY(-200%)}
+.skip:focus{transform:none;color:var(--primary-fg)}
+.site-head{position:sticky;top:0;z-index:20;background:rgba(11,15,23,.8);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);border-bottom:1px solid var(--border)}
+.site-head .wrap{display:flex;align-items:center;gap:var(--s5);height:var(--s8)}
+.brand{display:inline-flex;align-items:center;gap:var(--s3);color:var(--fg);font-size:var(--t4);font-weight:700;letter-spacing:-0.01em}
+.brand:hover{color:var(--fg)}
+.brand img{width:var(--s6);height:var(--s6);display:block}
+.site-nav{margin-left:auto}
+.site-nav ul{display:flex;align-items:center;gap:var(--s5);margin:0;padding:0;list-style:none}
+.site-nav a:not(.btn){color:var(--muted);font-size:var(--t2);font-weight:500}
+.site-nav a:not(.btn):hover{color:var(--fg)}
 
 /* hero */
-.hero{background:radial-gradient(1100px 480px at 78% -8%,rgba(99,102,241,.28),transparent 60%),linear-gradient(180deg,var(--navy),var(--navy2));color:#dfe3f5;padding:76px 0 92px}
-.hero .wrap{display:grid;grid-template-columns:1.05fr .95fr;gap:52px;align-items:center}
-.eyebrow{display:inline-block;font-size:13px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:#a9b0e0;background:rgba(99,102,241,.14);border:1px solid rgba(99,102,241,.3);padding:.3rem .7rem;border-radius:999px;margin-bottom:18px}
-.hero h1{color:#fff;font-size:44px;margin:0 0 16px}
-.hero h1 .grad{background:linear-gradient(90deg,#a5b4fc,#818cf8);-webkit-background-clip:text;background-clip:text;color:transparent}
-.hero p.lead{font-size:19px;color:#c3c9ea;margin:0 0 26px;max-width:34rem}
-.hero .cta{display:flex;gap:12px;flex-wrap:wrap}
-.hero .mini{margin-top:20px;font-size:13.5px;color:#9aa2cf}
-.hero .mini code{background:rgba(255,255,255,.08);padding:.15em .45em;border-radius:6px;color:#dfe3f5;font-family:var(--mono)}
-
-/* terminal card */
-.card{background:var(--code);border:1px solid rgba(255,255,255,.1);border-radius:var(--radius);box-shadow:0 30px 60px -25px rgba(0,0,0,.6);overflow:hidden}
-.card .bar{display:flex;gap:7px;padding:12px 14px;border-bottom:1px solid rgba(255,255,255,.07)}
-.card .bar i{width:11px;height:11px;border-radius:50%;background:#3a4166;display:block}
-.card .bar i:nth-child(1){background:#ff5f57}.card .bar i:nth-child(2){background:#febc2e}.card .bar i:nth-child(3){background:#28c840}
-.card pre{margin:0;padding:18px 18px 20px;font-family:var(--mono);font-size:13px;line-height:1.7;color:#cdd3f5;overflow:auto}
-.card .k{color:#c4b5fd}.card .s{color:#86efac}.card .c{color:#6b74a8}.card .p{color:#7dd3fc}
+.hero{padding:var(--s7) 0 var(--s9);background:radial-gradient(1100px 560px at 50% -15%,rgba(99,102,241,.12),transparent 60%),var(--bg)}
+.hero-grid{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:var(--s8);align-items:start}
+.hero h1 span{display:block}
+.lead{margin-top:var(--s5);font-size:var(--t4);line-height:1.5;color:var(--muted);max-width:36em}
+.lead-sub{margin-top:var(--s4);color:var(--muted);max-width:36em}
+.cta{display:flex;flex-wrap:wrap;gap:var(--s3);margin-top:var(--s6)}
+.facts{display:flex;flex-wrap:wrap;gap:var(--s2) var(--s5);margin:var(--s6) 0 0;padding:0;list-style:none;font-size:var(--t2);color:var(--muted)}
+.facts li{display:inline-flex;align-items:center;gap:var(--s2)}
+.facts li::before{content:"";width:var(--s2);height:var(--s2);border-radius:50%;background:var(--faint)}
+.facts a,dd a{text-decoration:underline;text-decoration-color:rgba(165,180,252,.45);text-underline-offset:3px}
+.facts a:hover,dd a:hover{text-decoration-color:currentColor}
+.demo{margin:0;overflow:hidden;box-shadow:var(--shadow-lg)}
+.demo-head{display:flex;align-items:center;justify-content:space-between;gap:var(--s3);padding:var(--s3) var(--s5);font-size:var(--t1);color:var(--muted);border-bottom:1px solid var(--border)}
+.demo-head + .code{border-top:0}
+.demo .code + .demo-head{border-top:1px solid var(--border)}
+.file{font-family:var(--mono);color:var(--fg);font-weight:600}
+.code{margin:0;padding:var(--s4) var(--s5);font-family:var(--mono);font-size:var(--t1);line-height:1.7;color:var(--fg);overflow-x:auto;tab-size:2}
+.code .k{color:var(--link)}
+.code .m{color:var(--muted)}
+.code .ok{color:var(--ok)}
+.code.log{background:var(--stream-bg);color:var(--stream-fg)}
 
 /* sections */
-section{padding:78px 0}
-.section-head{text-align:center;max-width:44rem;margin:0 auto 46px}
-.section-head h2{font-size:32px;margin:0 0 12px}
-.section-head p{font-size:17px;color:var(--muted);margin:0}
-.alt{background:var(--bg2);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.section{padding:var(--s9) 0;border-top:1px solid var(--border)}
+.section.alt{background:var(--bg-2)}
+.section-head{max-width:720px;margin-bottom:var(--s7)}
+.section-head p{margin-top:var(--s4);color:var(--muted)}
+.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:var(--s7)}
+.split > *{min-width:0}
+.side p{margin-top:var(--s4);color:var(--muted)}
+.links{display:flex;flex-direction:column;gap:var(--s2);margin:var(--s5) 0 0;padding:0;list-style:none;font-size:var(--t2)}
+.links a{display:inline-flex;align-items:center;gap:var(--s2);font-weight:500}
+.links .i{width:var(--s4);height:var(--s4)}
+
+/* how it works */
+.steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--s6);margin:0;padding:0;list-style:none;counter-reset:step}
+.steps li{counter-increment:step;padding-top:var(--s5);border-top:1px solid var(--border-2);min-width:0}
+.steps li::before,.cmds li::before{content:counter(step);content:counter(step) / "";display:grid;place-items:center;width:var(--s6);height:var(--s6);border-radius:50%;background:var(--primary-soft);color:var(--link-hover);font-family:var(--mono);font-size:var(--t1);font-weight:600}
+.steps li::before{margin-bottom:var(--s4)}
+.steps p{margin-top:var(--s2);font-size:var(--t2);color:var(--muted)}
+.step-link{display:inline-block;margin-top:var(--s4);font-size:var(--t2);font-weight:500}
 
 /* features */
-.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
-.feat{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:24px}
-.feat .ico{width:40px;height:40px;border-radius:10px;background:var(--brand-soft);color:var(--brand2);display:flex;align-items:center;justify-content:center;margin-bottom:14px}
-.feat h3{font-size:17px;margin:0 0 7px}
-.feat p{margin:0;font-size:14.5px;color:var(--body)}
+.group{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:var(--s7);padding:var(--s7) 0;border-top:1px solid var(--border)}
+.group:last-child{padding-bottom:0}
+.group-icon{display:inline-grid;place-items:center;width:var(--s7);height:var(--s7);margin-bottom:var(--s4);border-radius:var(--radius-md);background:var(--primary-soft);color:var(--link)}
+.group .side p{margin-top:var(--s2);font-size:var(--t2)}
+.items{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s5) var(--s6);margin:0}
+.items > div{min-width:0}
+.items dt{font-weight:600}
+.items dd{margin:var(--s1) 0 0;font-size:var(--t2);color:var(--muted)}
 
-/* control plane strip */
-.flow{display:flex;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap;margin-top:8px}
-.flow .node{background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 20px;font-weight:600;color:var(--ink)}
-.flow .node.mid{background:var(--brand);color:#fff;border-color:var(--brand)}
-.flow .arrow{color:var(--muted);font-size:22px}
+/* security */
+.side-sticky{align-self:start;position:sticky;top:calc(var(--s8) + var(--s6))}
+.spec{margin:0}
+.spec > div{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:var(--s2) var(--s5);padding:var(--s5);border-top:1px solid var(--border)}
+.spec > div:first-child{border-top:0}
+.spec dt{font-weight:600}
+.spec dd p + p{margin-top:var(--s2)}
+.spec dd{margin:0;font-size:var(--t2);color:var(--muted)}
+.side .cta{margin-top:var(--s5)}
 
-/* comparison */
-.cmp{max-width:820px;margin:0 auto;border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;background:#fff}
-table{border-collapse:collapse;width:100%;font-size:15px}
-th,td{padding:13px 16px;text-align:left;border-bottom:1px solid var(--line)}
-thead th{background:var(--bg2);font-size:13px;letter-spacing:.02em;color:var(--muted);text-transform:uppercase}
-td.c{text-align:center;width:96px} .yes{color:var(--ok);font-weight:700} .no{color:#c2c7da}
-tbody tr:last-child td{border-bottom:0} td:first-child{font-weight:500;color:var(--ink)}
-.cmp th.me,.cmp td.me{background:var(--brand-soft)}
+/* comparison: the dashboard's table.grid inside .table-scroll */
+.table-panel{overflow:hidden}
+/* position:relative keeps the absolutely positioned screen-reader text of the cells inside the
+   scroller; without it they sit at the table's far edge and widen the whole page on phones. */
+.table-scroll{position:relative;width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
+table.grid{width:100%;border-collapse:collapse;font-size:var(--t2)}
+.grid th,.grid td{padding:var(--s4) var(--s5);border-bottom:1px solid var(--border);white-space:nowrap;text-align:center}
+.grid thead th{color:var(--muted);font-size:var(--t1);font-weight:600}
+.grid tbody th{text-align:left;font-weight:500;color:var(--fg);white-space:normal;width:40%}
+.grid th:first-child{text-align:left;position:sticky;left:0;z-index:1;background:var(--surface);box-shadow:inset -1px 0 0 var(--border)}
+.grid tbody tr:last-child > *{border-bottom:0}
+.grid .me{background:var(--primary-soft)}
+.grid thead .me{color:var(--link-hover)}
+.mk{width:var(--s5);height:var(--s5);fill:none;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle}
+.mk-yes{stroke:var(--ok)}
+.mk-no{stroke:var(--muted)}
+.mk-part{stroke:var(--warn)}
+.table-note{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s5);margin-top:var(--s4);font-size:var(--t2);color:var(--muted)}
+.table-note span{display:inline-flex;align-items:center;gap:var(--s2)}
+.table-note .mk{width:var(--s4);height:var(--s4)}
+.table-note p{flex-basis:100%}
 
 /* install */
-.install{max-width:760px;margin:0 auto}
-.install pre{background:var(--code);color:#dfe3f5;border-radius:12px;padding:18px 20px;overflow:auto;font-family:var(--mono);font-size:13.5px;line-height:1.75}
-.install .tabnote{color:var(--muted);font-size:14px;margin:10px 2px 0}
+.req{display:grid;gap:var(--s4);margin:var(--s5) 0 0}
+.req dt{font-size:var(--t1);font-weight:600;color:var(--muted)}
+.req dd{margin:var(--s1) 0 0;font-size:var(--t2)}
+.cmds{display:grid;gap:var(--s5);margin:0;padding:0;list-style:none;counter-reset:step}
+.cmds li{counter-increment:step;display:grid;grid-template-columns:var(--s6) minmax(0,1fr);gap:var(--s3) var(--s4);align-items:center}
+.cmd-head{display:flex;align-items:center;justify-content:space-between;gap:var(--s3);min-width:0}
+.cmd-head h3{font-size:var(--t3)}
+.cmd-note{grid-column:2;font-size:var(--t2);color:var(--muted)}
+.cmds pre{grid-column:2;margin:0;padding:var(--s4);border:1px solid var(--border-2);border-radius:var(--radius-md);background:var(--stream-bg);color:var(--stream-fg);font-family:var(--mono);font-size:var(--t1);line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere}
+/* each command on its own line, wrapped lines indented under it */
+.ln{display:block;padding-left:2ch;text-indent:-2ch}
+.after{margin-top:var(--s6);padding:var(--s4) var(--s5);border:1px solid var(--border-2);border-left:3px solid var(--primary);border-radius:var(--radius-md);background:var(--surface-2);font-size:var(--t2);color:var(--muted)}
+
+/* closing band */
+.band{display:flex;align-items:center;justify-content:space-between;gap:var(--s6);padding:var(--s7)}
+.band p{margin-top:var(--s3);color:var(--muted);max-width:40em}
+.band .cta{margin-top:0;flex:none}
 
 /* footer */
-footer{background:var(--navy);color:#aeb4dc;padding:40px 0}
-footer .wrap{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap;align-items:center}
-footer a{color:#c7ccea} footer .links{display:flex;gap:20px;flex-wrap:wrap}
+.site-foot{padding:var(--s7) 0;border-top:1px solid var(--border);background:var(--bg-2)}
+.site-foot .wrap{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--s5)}
+.site-foot .brand{font-size:var(--t3)}
+.site-foot .brand img{width:var(--s5);height:var(--s5)}
+.site-foot p{font-size:var(--t2);color:var(--muted);margin-top:var(--s2)}
+.site-foot ul{display:flex;flex-wrap:wrap;gap:var(--s2) var(--s5);margin:0;padding:0;list-style:none;font-size:var(--t2)}
+.site-foot ul a{color:var(--muted)}
+.site-foot ul a:hover{color:var(--fg)}
 
-@media(max-width:900px){
-  .hero .wrap{grid-template-columns:1fr;gap:34px} .hero h1{font-size:34px}
-  .grid{grid-template-columns:1fr} .nav .links{display:none}
-  .section-head h2{font-size:26px}
+@media (max-width:1100px){
+  .hero-grid{grid-template-columns:minmax(0,1fr)}
+  .demo{max-width:720px}
+}
+@media (max-width:900px){
+  .split,.group{grid-template-columns:minmax(0,1fr);gap:var(--s5)}
+  .side-sticky{position:static}
+  .steps{grid-template-columns:minmax(0,1fr)}
+  .band{flex-direction:column;align-items:flex-start}
+}
+@media (max-width:720px){
+  .wrap{padding:0 var(--s4)}
+  .nav-wide{display:none}
+  .site-head .wrap{gap:var(--s4)}
+  .site-nav ul{gap:var(--s4)}
+  .hero{padding:var(--s7) 0 var(--s8)}
+  h1{font-size:var(--t6)}
+  h2{font-size:var(--t5)}
+  .lead{font-size:var(--t3)}
+  .section{padding:var(--s8) 0}
+  .section-head{margin-bottom:var(--s6)}
+  .items{grid-template-columns:minmax(0,1fr)}
+  .spec > div{grid-template-columns:minmax(0,1fr);padding:var(--s4)}
+  .band{padding:var(--s5)}
+  .cmds pre,.cmd-note{grid-column:1 / -1}
+  /* the deploy log wraps on phones so its route line is readable; the YAML keeps scrolling */
+  .code.log{white-space:pre-wrap;overflow-wrap:anywhere}
+  .code{padding:var(--s4)}
+  .demo-head{padding:var(--s3) var(--s4)}
+  /* a narrow label column leaves room for more mark columns beside it */
+  .grid th,.grid td{padding:var(--s3) var(--s2)}
+  .grid th:first-child{padding-left:var(--s3)}
+  .grid tbody th{min-width:120px;width:120px;font-size:var(--t1)}
+}
+@media (prefers-reduced-motion:reduce){
+  *{transition:none}
 }
 </style>
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <symbol id="i-branch" viewBox="0 0 24 24"><line x1="6" y1="4" x2="6" y2="14"/><circle cx="6" cy="18" r="2.4"/><circle cx="18" cy="6" r="2.4"/><path d="M18 8.4a8 8 0 0 1-8 8"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.7 2.6 4 5.9 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.9-4-9s1.3-6.4 4-9z"/></symbol>
+  <symbol id="i-box" viewBox="0 0 24 24"><path d="M21 8 12 3 3 8l9 5 9-5z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></symbol>
+  <symbol id="i-doc" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h6"/></symbol>
+  <symbol id="i-yes" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-no" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7 7 17"/></symbol>
+  <symbol id="i-part" viewBox="0 0 24 24"><path d="M5 13.5c2-3 4.5-3 7-1s5 2 7-1"/></symbol>
+</svg>
+<a class="skip" href="#main">Skip to main content</a>
 
-<header class="nav">
+<header class="site-head">
   <div class="wrap">
-    <a class="brand" href="/"><img src="assets/logo.svg" alt="" width="26" height="26" style="width:26px;height:26px"> Mooring</a>
-    <div class="spacer"></div>
-    <nav class="links">
-      <a class="link" href="docs/">Docs</a>
-      <a class="link" href="#features">Features</a>
-      <a class="link" href="#install">Install</a>
-      <a class="link" href="https://github.com/daboss2003/mooring">GitHub</a>
-      <a class="btn btn-primary" href="#install" style="padding:.5rem .95rem">Get started</a>
+    <a class="brand" href="./"><img src="assets/logo.svg" alt="" width="32" height="32">Mooring</a>
+    <nav class="site-nav" aria-label="Main">
+      <ul>
+        <li class="nav-wide"><a href="#features">Features</a></li>
+        <li class="nav-wide"><a href="#security">Security</a></li>
+        <li class="nav-wide"><a href="#install">Install</a></li>
+        <li><a href="docs/">Docs</a></li>
+        <li><a href="https://github.com/daboss2003/mooring">GitHub</a></li>
+        <li class="nav-wide"><a class="btn btn-primary" href="#install">Install Mooring</a></li>
+      </ul>
     </nav>
   </div>
 </header>
 
-<section class="hero">
+<main id="main" tabindex="-1">
+
+<section class="hero" aria-labelledby="hero-title">
+  <div class="wrap hero-grid">
+    <div>
+      <h1 id="hero-title"><span>Connect a repo.</span> <span>Get HTTPS.</span> <span>On your own server.</span></h1>
+      <p class="lead">Mooring is a self-hosted platform for running Docker apps on one Linux server, for a developer or a small team with no infrastructure specialist. Connect a Git repository, and each deploy builds the app from its <code>mooring.yaml</code> and serves it over HTTPS with certificates Mooring obtains and renews.</p>
+      <p class="lead-sub">You don't write a Compose file, a Dockerfile or a proxy config. A <code>Dockerfile</code> or <code>docker-compose.yml</code> in the repository is not used; services are built from <code>build:</code> or pulled from a tagged image.</p>
+      <div class="cta">
+        <a class="btn btn-primary btn-lg" href="#install">Install Mooring</a>
+        <a class="btn btn-lg" href="docs/">Read the docs</a>
+      </div>
+      <ul class="facts">
+        <li>Open source, Apache-2.0</li>
+        <li><a href="docs/#/security">Documented threat model</a></li>
+        <li>One binary, no Swarm or Kubernetes</li>
+      </ul>
+    </div>
+
+    <figure class="panel demo" aria-label="An example mooring.yaml and the end of its deploy log">
+      <div class="demo-head"><span class="file">mooring.yaml</span><span>at the root of the repository</span></div>
+<pre class="code" tabindex="0" aria-label="mooring.yaml"><code><span class="k">apiVersion</span>: mooring/v1
+<span class="k">kind</span>: App
+<span class="k">metadata</span>:
+  <span class="k">slug</span>: shop-api
+<span class="k">spec</span>:
+  <span class="k">compose</span>:
+    <span class="k">services</span>:
+      <span class="k">api</span>:
+        <span class="k">build</span>:
+          <span class="k">language</span>: node
+          <span class="k">version</span>: "22"
+          <span class="k">build</span>: npm run build
+          <span class="k">start</span>: [node, dist/main.js]
+        <span class="k">ports</span>:
+          - <span class="k">internal</span>: 3000
+  <span class="k">edge</span>:
+    <span class="k">routes</span>:
+      - <span class="k">hostname</span>: api.example.com
+        <span class="k">service</span>: api
+        <span class="k">port</span>: 3000</code></pre>
+      <div class="demo-head"><span>Deploy log</span><span class="pill pill-ok">Deployed</span></div>
+<pre class="code log" tabindex="0" aria-label="Deploy log"><code><span class="m">$ deploy shop-api @ 4c1e9a7b2d10</span>
+extracting 4c1e9a7b2d10 → run dir
+generated Dockerfile for api
+<span class="m">$ docker compose build api</span>
+<span class="m">…</span>
+starting 1 service(s) one at a time: api
+<span class="ok">✓</span> api.example.com → 172.18.0.2:3000 (container 3f2a9c1d4b7e)
+deployed 4c1e9a7b2d10</code></pre>
+    </figure>
+  </div>
+</section>
+
+<section class="section" id="how-it-works" aria-labelledby="how-title">
+  <div class="wrap">
+    <div class="section-head">
+      <h2 id="how-title">How it works</h2>
+      <p>One server, one file per app, and a deploy that does the rest.</p>
+    </div>
+    <ol class="steps" role="list">
+      <li>
+        <h3>Install Mooring on a server</h3>
+        <p>A Linux server with systemd and Docker. The package comes from a signed APT repository, and setup installs Caddy, the web server that serves your apps.</p>
+        <a class="step-link" href="#install">See the install steps</a>
+      </li>
+      <li>
+        <h3>Add mooring.yaml and connect the repository</h3>
+        <p>The file names the app's services, their ports and environment, and its routes. Check it with <code>mooring validate</code>, then connect the repository in the dashboard.</p>
+      </li>
+      <li>
+        <h3>Deploy</h3>
+        <p>Press Deploy in the dashboard; with auto-deploy and the webhook on, a push deploys too. Mooring generates the Compose file and the Dockerfiles, builds the images, starts the services one at a time and updates the edge.</p>
+      </li>
+    </ol>
+  </div>
+</section>
+
+<section class="section" id="features" aria-labelledby="features-title">
+  <div class="wrap">
+    <div class="section-head">
+      <h2 id="features-title">What Mooring does</h2>
+      <p>What Mooring takes care of once an app's repository is connected.</p>
+    </div>
+
+    <div class="group">
+      <div class="side">
+        <span class="group-icon"><svg class="i" aria-hidden="true"><use href="#i-branch"/></svg></span>
+        <h3>Deploy</h3>
+        <p class="muted">From a commit in Git to running containers.</p>
+        <ul class="links">
+          <li><a href="docs/#/gitops"><svg class="i" aria-hidden="true"><use href="#i-doc"/></svg>Deploy from Git</a></li>
+          <li><a href="docs/#/app-guide"><svg class="i" aria-hidden="true"><use href="#i-doc"/></svg>App guide</a></li>
+        </ul>
+      </div>
+      <dl class="items">
+        <div><dt>Review, then deploy</dt><dd>Fetch new commits, read them, then deploy. Auto-deploy through a webhook is optional.</dd></div>
+        <div><dt>Roll back, read the logs</dt><dd>Roll back to an earlier deploy from the history. The last 5 deploy logs of each app are kept, with secrets masked.</dd></div>
+        <div><dt>Preview pull requests</dt><dd>With previews on, each pull request gets a temporary deploy at its own hostname.</dd></div>
+        <div><dt>Build or pull each service</dt><dd>An app can have several services. Mooring generates the Dockerfile for node, python, go, ruby, php, static or generic code. An image you pull needs an explicit tag.</dd></div>
+      </dl>
+    </div>
+
+    <div class="group">
+      <div class="side">
+        <span class="group-icon"><svg class="i" aria-hidden="true"><use href="#i-globe"/></svg></span>
+        <h3>Serve</h3>
+        <p class="muted">The edge serves every route. There is no proxy config to write.</p>
+        <ul class="links">
+          <li><a href="docs/#/edge-and-tls"><svg class="i" aria-hidden="true"><use href="#i-doc"/></svg>Domains and HTTPS</a></li>
+          <li><a href="docs/#/edge-proxies-and-load-balancing"><svg class="i" aria-hidden="true"><use href="#i-doc"/></svg>Proxies and load balancing</a></li>
+        </ul>
+      </div>
+      <dl class="items">
+        <div><dt>HTTPS on every route</dt><dd>The edge obtains and renews each certificate, wildcards included through DNS-01, and redirects <code>http://</code> to <code>https://</code>.</dd></div>
+        <div><dt>Load balancing</dt><dd>Path routes on one hostname, and requests spread over the copies of a service.</dd></div>
+        <div><dt>TCP and UDP ports</dt><dd>A database or MQTT port through the optional L4 load balancer.</dd></div>
+        <div><dt>Behind a CDN</dt><dd>Works behind a CDN through trusted proxies.</dd></div>
+      </dl>
+    </div>
+
+    <div class="group">
+      <div class="side">
+        <span class="group-icon"><svg class="i" aria-hidden="true"><use href="#i-box"/></svg></span>
+        <h3>Run</h3>
+        <p class="muted">What happens after the deploy: scaling, restarts, schedules and secrets.</p>
+        <ul class="links">
+          <li><a href="docs/#/scaling-and-self-healing"><svg class="i" aria-hidden="true"><use href="#i-doc"/></svg>Scaling and self-healing</a></li>
+          <li><a href="docs/#/scheduled-tasks"><svg class="i" aria-hidden="true"><use href="#i-doc"/></svg>Scheduled tasks</a></li>
+          <li><a href="docs/#/config-files-and-secrets"><svg class="i" aria-hidden="true"><use href="#i-doc"/></svg>Config files and secrets</a></li>
+        </ul>
+      </div>
+      <dl class="items">
+        <div><dt>Auto-scaling</dt><dd>Stateless services scale between a min and a max on CPU, memory, requests per second, latency or the app's own queue metrics.</dd></div>
+        <div><dt>Self-healing</dt><dd>Failed services are restarted, then recreated. When that doesn't help, Mooring stops trying and alerts you.</dd></div>
+        <div><dt>Scheduled tasks</dt><dd>A service's command runs on a schedule, in a new container each time.</dd></div>
+        <div><dt>Secrets and config files</dt><dd>Secrets are stored encrypted and referenced by name. Config files are rendered at deploy, and a <code>.env</code> file can be imported.</dd></div>
+      </dl>
+    </div>
+
+    <div class="group">
+      <div class="side">
+        <span class="group-icon"><svg class="i" aria-hidden="true"><use href="#i-grid"/></svg></span>
+        <h3>Watch</h3>
+        <p class="muted">How the server and each service are doing, and an alert when they aren't.</p>
+        <ul class="links">
+          <li><a href="docs/#/service-trends-and-logs"><svg class="i" aria-hidden="true"><use href="#i-doc"/></svg>Service trends and logs</a></li>
+          <li><a href="docs/#/alerting"><svg class="i" aria-hidden="true"><use href="#i-doc"/></svg>Alerts</a></li>
+          <li><a href="docs/#/backup-and-recovery"><svg class="i" aria-hidden="true"><use href="#i-doc"/></svg>Backup and recovery</a></li>
+        </ul>
+      </div>
+      <dl class="items">
+        <div><dt>Metrics</dt><dd>CPU, memory and disk of the server and each service, plus requests per second, p95 latency and errors per minute.</dd></div>
+        <div><dt>Logs and errors</dt><dd>App logs, failed requests and recent events, in the dashboard.</dd></div>
+        <div><dt>Alerts</dt><dd>By email, webhook, Slack, Discord, Telegram or ntfy, with quiet hours. Off by default.</dd></div>
+        <div><dt>Backups</dt><dd>Encrypted backups of app data and of Mooring's state, on the server and in S3. Restore onto a fresh server.</dd></div>
+      </dl>
+    </div>
+  </div>
+</section>
+
+<section class="section alt" id="security" aria-labelledby="security-title">
+  <div class="wrap split">
+    <div class="side side-sticky">
+      <h2 id="security-title">Security</h2>
+      <p>What Mooring does to protect the server, the dashboard and your secrets.</p>
+      <p>The threat model lists each protection, the mechanism behind it, and what Mooring does not protect against.</p>
+      <div class="cta">
+        <a class="btn" href="docs/#/security">Read the threat model</a>
+      </div>
+      <ul class="links">
+        <li><a href="docs/#/security-overview"><svg class="i" aria-hidden="true"><use href="#i-doc"/></svg>Security monitoring</a></li>
+      </ul>
+    </div>
+    <div class="panel">
+      <dl class="spec">
+        <div><dt>Docker access</dt><dd><p>Monitoring and logs read Docker through a read-only proxy. Every change to an app's containers goes through one wrapper that runs the docker CLI with fixed argument lists, one docker command at a time.</p><p>The <code>mooring</code> service is in the <code>docker</code> group, which is equivalent to root on the server. The <a href="docs/#/security">threat model</a> lists this and the other limits.</p></dd></div>
+        <div><dt>Dashboard sign-in</dt><dd>IP allowlist, password and two-factor sign-in (TOTP). After 5 wrong passwords, sign-in is locked for 15 minutes.</dd></div>
+        <div><dt>Roles</dt><dd>Owner, deployer and viewer. Deleting an app asks for the password again, and the 2FA code when one is set.</dd></div>
+        <div><dt>Containers</dt><dd>Generated services run without the NET_RAW capability unless a service opts in. Images built for node, python, go, ruby and generic run as a non-root user by default.</dd></div>
+        <div><dt>Encryption</dt><dd>Secrets, env history and backups are encrypted with AES-256-GCM under your master key.</dd></div>
+        <div><dt>Security logs</dt><dd>Logs from the edge, the apps, Mooring and the server, with secrets and personal data redacted. 49 built-in detection rules plus your own, incidents, and optional responses such as blocking an address at the edge.</dd></div>
+        <div><dt>Vulnerability scans</dt><dd>Trivy scans app images, build checkouts and the server's packages, and alerts on High and Critical findings. Mooring also checks its own version against security advisories.</dd></div>
+        <div><dt>Signed releases</dt><dd>A signed APT repository and signed checksums for every release.</dd></div>
+      </dl>
+    </div>
+  </div>
+</section>
+
+<section class="section" id="compare" aria-labelledby="compare-title">
+  <div class="wrap">
+    <div class="section-head">
+      <h2 id="compare-title">Compared with CapRover, Coolify and Dokploy</h2>
+    </div>
+    <div class="panel table-panel">
+      <div class="table-scroll" role="region" aria-labelledby="compare-title" tabindex="0">
+        <table class="grid">
+          <thead>
+            <tr><th scope="col"><span class="vh">Feature</span></th><th scope="col" class="me">Mooring</th><th scope="col">CapRover</th><th scope="col">Coolify</th><th scope="col">Dokploy</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">No Docker Swarm required</th>
+              <td class="me"><svg class="mk mk-yes" aria-hidden="true"><use href="#i-yes"/></svg><span class="vh">Yes</span></td>
+              <td><svg class="mk mk-no" aria-hidden="true"><use href="#i-no"/></svg><span class="vh">No</span></td>
+              <td><svg class="mk mk-yes" aria-hidden="true"><use href="#i-yes"/></svg><span class="vh">Yes</span></td>
+              <td><svg class="mk mk-no" aria-hidden="true"><use href="#i-no"/></svg><span class="vh">No</span></td></tr>
+            <tr><th scope="row">Runs only Compose files and Dockerfiles it generates</th>
+              <td class="me"><svg class="mk mk-yes" aria-hidden="true"><use href="#i-yes"/></svg><span class="vh">Yes</span></td>
+              <td><svg class="mk mk-no" aria-hidden="true"><use href="#i-no"/></svg><span class="vh">No</span></td>
+              <td><svg class="mk mk-no" aria-hidden="true"><use href="#i-no"/></svg><span class="vh">No</span></td>
+              <td><svg class="mk mk-no" aria-hidden="true"><use href="#i-no"/></svg><span class="vh">No</span></td></tr>
+            <tr><th scope="row">One static binary</th>
+              <td class="me"><svg class="mk mk-yes" aria-hidden="true"><use href="#i-yes"/></svg><span class="vh">Yes</span></td>
+              <td><svg class="mk mk-no" aria-hidden="true"><use href="#i-no"/></svg><span class="vh">No</span></td>
+              <td><svg class="mk mk-no" aria-hidden="true"><use href="#i-no"/></svg><span class="vh">No</span></td>
+              <td><svg class="mk mk-no" aria-hidden="true"><use href="#i-no"/></svg><span class="vh">No</span></td></tr>
+            <tr><th scope="row">No separate database server</th>
+              <td class="me"><svg class="mk mk-yes" aria-hidden="true"><use href="#i-yes"/></svg><span class="vh">Yes</span></td>
+              <td><svg class="mk mk-yes" aria-hidden="true"><use href="#i-yes"/></svg><span class="vh">Yes</span></td>
+              <td><svg class="mk mk-no" aria-hidden="true"><use href="#i-no"/></svg><span class="vh">No</span></td>
+              <td><svg class="mk mk-no" aria-hidden="true"><use href="#i-no"/></svg><span class="vh">No</span></td></tr>
+            <tr><th scope="row">Documented threat model</th>
+              <td class="me"><svg class="mk mk-yes" aria-hidden="true"><use href="#i-yes"/></svg><span class="vh">Yes</span></td>
+              <td><svg class="mk mk-part" aria-hidden="true"><use href="#i-part"/></svg><span class="vh">Partly</span></td>
+              <td><svg class="mk mk-part" aria-hidden="true"><use href="#i-part"/></svg><span class="vh">Partly</span></td>
+              <td><svg class="mk mk-part" aria-hidden="true"><use href="#i-part"/></svg><span class="vh">Partly</span></td></tr>
+            <tr><th scope="row">Runs apps across several servers</th>
+              <td class="me"><svg class="mk mk-no" aria-hidden="true"><use href="#i-no"/></svg><span class="vh">No</span></td>
+              <td><svg class="mk mk-yes" aria-hidden="true"><use href="#i-yes"/></svg><span class="vh">Yes</span></td>
+              <td><svg class="mk mk-yes" aria-hidden="true"><use href="#i-yes"/></svg><span class="vh">Yes</span></td>
+              <td><svg class="mk mk-yes" aria-hidden="true"><use href="#i-yes"/></svg><span class="vh">Yes</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <div class="table-note">
+      <span><svg class="mk mk-yes" aria-hidden="true"><use href="#i-yes"/></svg>Yes</span>
+      <span><svg class="mk mk-no" aria-hidden="true"><use href="#i-no"/></svg>No</span>
+      <span><svg class="mk mk-part" aria-hidden="true"><use href="#i-part"/></svg>Partly</span>
+      <p>Comparisons are best-effort based on each project's public docs. <a href="https://github.com/daboss2003/mooring/issues">Corrections welcome</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="section alt" id="install" aria-labelledby="install-title">
+  <div class="wrap split">
+    <div class="side">
+      <h2 id="install-title">Install</h2>
+      <p>On a Linux server, over SSH. The commands are for Ubuntu and Debian. Install Docker first.</p>
+      <dl class="req">
+        <div><dt>System</dt><dd>Linux with systemd</dd></div>
+        <div><dt>Architecture</dt><dd>amd64 or arm64</dd></div>
+        <div><dt>Container engine</dt><dd>Docker Engine with the Compose and Buildx plugins</dd></div>
+        <div><dt>Memory</dt><dd>900 MiB of RAM and swap together, or deploys are disabled</dd></div>
+        <div><dt>Domain</dt><dd>A domain whose DNS records you can edit</dd></div>
+      </dl>
+      <ul class="links">
+        <li><a href="docs/#/installation"><svg class="i" aria-hidden="true"><use href="#i-doc"/></svg>Installation guide</a></li>
+        <li><a href="https://github.com/daboss2003/mooring/releases/latest"><svg class="i" aria-hidden="true"><use href="#i-box"/></svg>.deb, .rpm and .tar.gz on the releases page</a></li>
+      </ul>
+    </div>
+    <div>
+      <ol class="cmds" role="list">
+        <li>
+          <div class="cmd-head"><h3 id="step-apt">Add the signed APT repository and install the package</h3><button type="button" class="btn btn-sm" data-copy="cmd-apt" aria-describedby="step-apt" hidden>Copy commands</button></div>
+<pre tabindex="0" aria-labelledby="step-apt"><code id="cmd-apt"><span class="ln">curl -fsSL https://daboss2003.github.io/mooring/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/mooring.gpg</span><span class="ln">echo "deb [signed-by=/usr/share/keyrings/mooring.gpg] https://daboss2003.github.io/mooring stable main" | sudo tee /etc/apt/sources.list.d/mooring.list</span><span class="ln">sudo apt update &amp;&amp; sudo apt install -y mooring</span></code></pre>
+        </li>
+        <li>
+          <div class="cmd-head"><h3 id="step-setup">Install Caddy, the edge</h3><button type="button" class="btn btn-sm" data-copy="cmd-setup" aria-describedby="step-setup" hidden>Copy command</button></div>
+          <p class="cmd-note">It also caps Docker's log size and restarts Docker, which restarts running containers.</p>
+<pre tabindex="0" aria-labelledby="step-setup"><code id="cmd-setup"><span class="ln">sudo mooring setup --yes</span></code></pre>
+        </li>
+        <li>
+          <div class="cmd-head"><h3 id="step-config">Write the config file</h3><button type="button" class="btn btn-sm" data-copy="cmd-config" aria-describedby="step-config" hidden>Copy command</button></div>
+<pre tabindex="0" aria-labelledby="step-config"><code id="cmd-config"><span class="ln">sudo mooring config init</span></code></pre>
+        </li>
+        <li>
+          <div class="cmd-head"><h3 id="step-doctor">Check the host</h3><button type="button" class="btn btn-sm" data-copy="cmd-doctor" aria-describedby="step-doctor" hidden>Copy command</button></div>
+<pre tabindex="0" aria-labelledby="step-doctor"><code id="cmd-doctor"><span class="ln">sudo mooring doctor</span></code></pre>
+        </li>
+        <li>
+          <div class="cmd-head"><h3 id="step-start">Start Mooring</h3><button type="button" class="btn btn-sm" data-copy="cmd-start" aria-describedby="step-start" hidden>Copy command</button></div>
+<pre tabindex="0" aria-labelledby="step-start"><code id="cmd-start"><span class="ln">sudo systemctl enable --now mooring</span></code></pre>
+        </li>
+      </ol>
+      <p class="after">Then open the dashboard through an SSH tunnel or at its own hostname. The <a href="docs/#/installation">installation guide</a> covers both, with the DNS records and firewall ports to set first.</p>
+      <p class="vh" id="copy-status" aria-live="polite"></p>
+    </div>
+  </div>
+</section>
+
+<section class="section" aria-labelledby="first-app-title">
+  <div class="wrap">
+    <div class="panel band">
+      <div>
+        <h2 id="first-app-title">Put your first app online</h2>
+        <p>The first-steps guide goes from a running Mooring to an app served over HTTPS: write <code>mooring.yaml</code>, point a DNS record at the server, connect the repository and deploy.</p>
+      </div>
+      <div class="cta">
+        <a class="btn btn-primary btn-lg" href="docs/#/first-steps">Read the first-steps guide</a>
+        <a class="btn btn-lg" href="https://github.com/daboss2003/mooring">View on GitHub</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-foot">
   <div class="wrap">
     <div>
-      <span class="eyebrow">Self-hosted · Docker · No Kubernetes</span>
-      <h1>Push to Git. Get HTTPS. <span class="grad">On your own server.</span></h1>
-      <p class="lead">Mooring is a <strong>self-hosted PaaS for Docker</strong>. You describe your app in one <code>mooring.yaml</code>; it writes the Dockerfile and the Compose, issues and renews the certs, deploys when you <code>git push</code>, and keeps an eye on the whole thing — health, alerts, backups, self-healing. No Kubernetes. No Swarm. No reverse proxy or certbot to babysit.</p>
-      <div class="cta">
-        <a class="btn btn-primary" href="#install">Get started →</a>
-        <a class="btn btn-ghost" href="https://github.com/daboss2003/mooring">★ Star on GitHub</a>
-        <a class="btn btn-ghost" href="docs/">Read the docs</a>
-      </div>
-      <p class="mini">A self-hosted alternative to Heroku &amp; Railway — and to <code>CapRover</code>, <code>Coolify</code> &amp; <code>Dokploy</code>.</p>
+      <a class="brand" href="./"><img src="assets/logo.svg" alt="" width="24" height="24">Mooring</a>
+      <p>Open source under the Apache-2.0 license.</p>
     </div>
-    <div class="card" aria-hidden="true">
-      <div class="bar"><i></i><i></i><i></i></div>
-<pre><span class="c"># mooring.yaml — one file describes your whole app</span>
-<span class="k">services</span>:
-  <span class="k">api</span>:
-    <span class="k">build</span>: { <span class="k">language</span>: <span class="s">node</span> }
-    <span class="k">domains</span>: [<span class="s">api.example.com</span>]   <span class="c"># auto HTTPS</span>
-  <span class="k">worker</span>:
-    <span class="k">build</span>: { <span class="k">language</span>: <span class="s">node</span> }
-  <span class="k">db</span>:
-    <span class="k">image</span>: <span class="s">postgres:16</span>
-
-<span class="c">$</span> <span class="p">git push</span>  <span class="c"># connect the repo, click Deploy</span>
-<span class="s">✓</span> built · <span class="s">✓</span> HTTPS issued · <span class="s">✓</span> healthy</pre>
-    </div>
-  </div>
-</section>
-
-<section id="features">
-  <div class="wrap">
-    <div class="section-head">
-      <h2>The stuff you'd otherwise wire up by hand</h2>
-      <p>Certs, routing, deploys, monitoring, backups — set up for you, locked down by default, and out of your way.</p>
-    </div>
-    <div class="grid">
-      <div class="feat"><div class="ico">🔒</div><h3>Automatic HTTPS</h3><p>Give an app a domain; Mooring issues and renews the certificate and routes traffic. No proxy to run, no certbot.</p></div>
-      <div class="feat"><div class="ico">🚀</div><h3>Deploy from Git</h3><p>Connect a repo, hit Deploy. Mooring writes and owns the Compose file and the Dockerfile — you never touch either.</p></div>
-      <div class="feat"><div class="ico">📊</div><h3>Monitoring &amp; alerts</h3><p>Live health for every app and the host, with email, webhook, Slack, Discord or Telegram alerts and quiet hours.</p></div>
-      <div class="feat"><div class="ico">💾</div><h3>Backups &amp; recovery</h3><p>Encrypted snapshots of your whole setup, with a safe restore onto a fresh server.</p></div>
-      <div class="feat"><div class="ico">⚖️</div><h3>Scaling &amp; self-healing</h3><p>Opt-in and conservative by default: it keeps stateless services responsive, restarts crashed ones, and pages you when it can't cope on its own.</p></div>
-      <div class="feat"><div class="ico">🛡️</div><h3>Least privilege by default</h3><p>Mooring reaches Docker through a read-only proxy — never the raw socket. It ships with a written threat model, and checks its own version against security advisories.</p></div>
-    </div>
-  </div>
-</section>
-
-<section class="alt">
-  <div class="wrap">
-    <div class="section-head">
-      <h2>A control plane, not another Docker dashboard</h2>
-      <p>Most tools put a UI on top of Docker, or layer a PaaS on Swarm/Kubernetes. Mooring sits in between as a typed control plane.</p>
-    </div>
-    <div class="flow">
-      <div class="node">Typed YAML</div><span class="arrow">→</span>
-      <div class="node mid">Mooring</div><span class="arrow">→</span>
-      <div class="node">Docker Engine</div>
-    </div>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <div class="section-head">
-      <h2>Why Mooring</h2>
-      <p>vs. the tools people usually compare it to.</p>
-    </div>
-    <div class="cmp">
-      <table>
-        <thead><tr><th>&nbsp;</th><th class="c me">Mooring</th><th class="c">CapRover</th><th class="c">Coolify</th><th class="c">Dokploy</th></tr></thead>
-        <tbody>
-          <tr><td>No Docker Swarm required</td><td class="c me yes">✓</td><td class="c no">✕</td><td class="c yes">✓</td><td class="c yes">✓</td></tr>
-          <tr><td>No Kubernetes</td><td class="c me yes">✓</td><td class="c yes">✓</td><td class="c yes">✓</td><td class="c yes">✓</td></tr>
-          <tr><td>Generates &amp; owns Compose + Dockerfile</td><td class="c me yes">✓</td><td class="c no">✕</td><td class="c no">✕</td><td class="c no">✕</td></tr>
-          <tr><td>Single static binary (no extra DB)</td><td class="c me yes">✓</td><td class="c no">✕</td><td class="c no">✕</td><td class="c no">✕</td></tr>
-          <tr><td>Documented security / threat model</td><td class="c me yes">✓</td><td class="c no">~</td><td class="c no">~</td><td class="c no">~</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p style="text-align:center;color:var(--muted);font-size:13.5px;margin-top:14px">Comparisons are best-effort based on each project's public docs — corrections welcome.</p>
-  </div>
-</section>
-
-<section id="install" class="alt">
-  <div class="wrap">
-    <div class="section-head">
-      <h2>Install in a couple of minutes</h2>
-      <p>On any Linux server with Docker. Debian / Ubuntu:</p>
-    </div>
-    <div class="install">
-<pre>curl -fsSL https://daboss2003.github.io/mooring/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/mooring.gpg
-echo "deb [signed-by=/usr/share/keyrings/mooring.gpg] https://daboss2003.github.io/mooring stable main" | sudo tee /etc/apt/sources.list.d/mooring.list
-sudo apt update &amp;&amp; sudo apt install mooring</pre>
-      <p class="tabnote">Prefer a one-off? Grab a <code>.deb</code> / <code>.rpm</code> / static binary from the <a href="https://github.com/daboss2003/mooring/releases/latest">latest release</a>. Then follow the <a href="docs/#/installation">installation guide</a>.</p>
-      <div style="text-align:center;margin-top:26px">
-        <a class="btn btn-primary" href="docs/">Open the docs →</a>
-        <a class="btn btn-dark" href="https://github.com/daboss2003/mooring">View on GitHub</a>
-      </div>
-    </div>
-  </div>
-</section>
-
-<footer>
-  <div class="wrap">
-    <div class="brand"><img src="assets/logo.svg" alt="" width="24" height="24" style="width:24px;height:24px"> Mooring</div>
-    <div class="links">
-      <a href="docs/">Docs</a>
-      <a href="https://github.com/daboss2003/mooring">GitHub</a>
-      <a href="https://github.com/daboss2003/mooring/releases">Releases</a>
-      <a href="https://github.com/daboss2003/mooring/blob/main/LICENSE">Apache-2.0</a>
-    </div>
+    <nav aria-label="Footer">
+      <ul>
+        <li><a href="docs/">Docs</a></li>
+        <li><a href="https://github.com/daboss2003/mooring/releases">Releases</a></li>
+        <li><a href="docs/#/security">Security</a></li>
+        <li><a href="https://github.com/daboss2003/mooring/blob/main/LICENSE">License</a></li>
+        <li><a href="https://github.com/daboss2003/mooring">GitHub</a></li>
+      </ul>
+    </nav>
   </div>
 </footer>
 
+<script>
+/* Copy buttons. Intentional: the buttons ship with the hidden attribute and are shown here, so a
+   page without JavaScript never shows a button that does nothing. */
+(function () {
+  var live = document.getElementById("copy-status");
+  function textOf(code) {
+    var lines = code.querySelectorAll(".ln");
+    return Array.prototype.map.call(lines, function (l) { return l.textContent; }).join("\n");
+  }
+  function selectText(el) {
+    var range = document.createRange();
+    range.selectNodeContents(el);
+    var sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+  function legacyCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "0";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  }
+  Array.prototype.forEach.call(document.querySelectorAll("button[data-copy]"), function (btn) {
+    var label = btn.textContent;
+    var timer;
+    btn.hidden = false;
+    btn.addEventListener("click", function () {
+      var code = document.getElementById(btn.getAttribute("data-copy"));
+      var text = textOf(code);
+      function report(ok) {
+        if (ok) {
+          btn.textContent = "Copied";
+          live.textContent = "Copied to the clipboard.";
+        } else {
+          selectText(code);
+          btn.textContent = "Text selected";
+          live.textContent = "Could not copy. The text is selected; copy it with the keyboard.";
+        }
+        clearTimeout(timer);
+        timer = setTimeout(function () { btn.textContent = label; live.textContent = ""; }, 2500);
+      }
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(function () { report(true); }, function () { report(legacyCopy(text)); });
+      } else {
+        report(legacyCopy(text));
+      }
+    });
+  });
+})();
+</script>
 </body>
 </html>
