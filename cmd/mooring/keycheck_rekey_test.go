@@ -358,7 +358,9 @@ func TestVerifyKeyStates(t *testing.T) {
 		// record but not the key check (or a hand-edited row) must not say the old key can go.
 		{"done record, key check still under the old key", rotOldKey, &rec{rotOldKey, rotNewKey, keyChangeDone}, rotNewKey, rotOldKey, notRecorded, ""},
 		{"moving, finishing", rotOldKey, &rec{rotOldKey, rotNewKey, keyChangeMoving}, rotNewKey, rotOldKey, moving, ""},
-		{"moving, going back", rotOldKey, &rec{rotOldKey, rotNewKey, keyChangeMoving}, rotOldKey, rotNewKey, moving, ""},
+		// Going back turns the change round: the start goes back to the old key (fix round 4, item 5).
+		{"moving, going back", rotOldKey, &rec{rotOldKey, rotNewKey, keyChangeMoving}, rotOldKey, rotNewKey,
+			"verify-key: " + verifyKeyBackOut + " (the configured keys are the change's two keys).\n", ""},
 		{"moving, previous removed", rotOldKey, &rec{rotOldKey, rotNewKey, keyChangeMoving}, rotOldKey, nil, "",
 			"a change of encryption_key has not finished: start the service with encryption_key set to the new key and encryption_key_previous to the old key; the configured keys are not the change's two keys: encryption_key is the old key of the unfinished change, and encryption_key_previous is not set"},
 		{"moving, another pair", rotOldKey, &rec{rotOldKey, rotNewKey, keyChangeMoving}, rotOtherKey, rotOldKey, "",

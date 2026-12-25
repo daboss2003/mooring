@@ -567,7 +567,7 @@ func TestSettingsReadersLeaveTheDatabaseAsItWas(t *testing.T) {
 	if s := sides(); len(s) != 0 {
 		t.Fatalf("fixture: %v beside the database", s)
 	}
-	for _, args := range [][]string{{"list"}, {"get", "monitor.poll_interval"}, {"export"}, {"history"}, {"verify"}, {"adopt"}} {
+	for _, args := range [][]string{{"list"}, {"get", "monitor.poll_interval"}, {"export"}, {"history"}, {"verify"}, {"adopt"}, {"show", "1"}} {
 		if out, errOut, code := cliSettingsRun(t, append(args, "--config", cfgPath)...); code != 0 {
 			t.Errorf("%v: exit %d\n%s%s", args, code, out, errOut)
 		}
@@ -592,7 +592,7 @@ func TestSettingsReadersWhileTheServiceHasTheDatabaseOpen(t *testing.T) {
 	if _, err := db.Exec(`UPDATE settings SET value = value WHERE key = 'none'`); err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"history"}, {"verify"}, {"get", "monitor.poll_interval"}} {
+	for _, args := range [][]string{{"history"}, {"verify"}, {"get", "monitor.poll_interval"}, {"show", "1"}} {
 		if out, errOut, code := cliSettingsRun(t, append(args, "--config", cfgPath)...); code != 0 || (args[0] == "get" && !strings.Contains(out, "45s")) {
 			t.Errorf("%v: exit %d\n%s%s", args, code, out, errOut)
 		}

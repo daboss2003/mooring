@@ -56,6 +56,11 @@ var (
 	ErrNotFound = errors.New("settings: no such version")
 	// ErrNoTable: ReadLatest found a database from before migration 0046.
 	ErrNoTable = errors.New("settings: this database has no settings table yet")
+	// ErrNoSettings: ReadSetting or ReadLatest found a database that was never migrated (store.Migrated: no
+	// schema version in schema_meta and none of Mooring's tables; 0 bytes, say). It has no settings and
+	// records nothing; serve's store.Open migrates it from the start before it reads a setting. It is also
+	// ErrNoTable. To ReadSetting, a database with Mooring's tables but no settings table is a read failure.
+	ErrNoSettings = fmt.Errorf("%w (the database was never migrated)", ErrNoTable)
 )
 
 // Version is one stored settings document.
@@ -467,29 +472,90 @@ func ReadLatest(ctx context.Context, dbPath string, masterKey, prevKey []byte) (
 	if err != nil {
 		return nil, err
 	}
+	var v *Version
+	done, err := readOnly(ctx, dbPath, func(mode string) error {
+		var rerr error
+		v, rerr = readLatestFile(ctx, dbPath, mode, key, prev)
+		return rerr
+	})
+	if !done {
+		return nil, err
+	}
+	// Intentional: v is returned with the error. Latest returns the newest version with ErrTampered,
+	// and callers show it.
+	return v, err
+}
+
+// ReadSetting reads the value of the row key of the settings table of the database at dbPath, read-only
+// the way ReadLatest reads (never creates, migrates or writes, and leaves no -wal or -shm file behind).
+// ok is false when the row doesn't exist. A database file that doesn't exist is an error wrapping
+// fs.ErrNotExist; one that was never migrated is ErrNoSettings.
+func ReadSetting(ctx context.Context, dbPath, key string) (value string, ok bool, err error) {
+	done, err := readOnly(ctx, dbPath, func(mode string) error {
+		sqldb, err := sql.Open("sqlite", "file:"+dbPath+"?"+mode+"&_pragma=busy_timeout(2000)&_pragma=query_only(ON)")
+		if err != nil {
+			return fmt.Errorf("settings: open %s: %w", dbPath, err)
+		}
+		defer sqldb.Close()
+		sqldb.SetMaxOpenConns(1)
+		value, ok = "", false
+		var one int
+		switch err := sqldb.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'`).Scan(&one); {
+		case errors.Is(err, sql.ErrNoRows):
+			if err := notMigrated(ctx, dbPath, sqldb); err != nil {
+				return err
+			}
+			// Intentional: a migrated database without the table (dropped by a database writer) goes on to
+			// the read below, which fails on it: it is not one that records nothing.
+		case err != nil:
+			return fmt.Errorf("settings: read %s: %w", dbPath, err)
+		}
+		switch err := sqldb.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&value); {
+		case errors.Is(err, sql.ErrNoRows):
+			return nil
+		case err != nil:
+			return fmt.Errorf("settings: read %s: %w", dbPath, err)
+		}
+		ok = true
+		return nil
+	})
+	if !done || err != nil {
+		return "", false, err
+	}
+	return value, ok, nil
+}
+
+// readOnly runs read on dbPath opened read-only. read gets the URI parameters to open it with. A read
+// of a file that changed meanwhile is made again, at most readLatestTries times. done is true when err
+// is the error of the read readOnly kept (nil included); false when err is readOnly's own (the file
+// can't be stat'ed, ctx is done, the file kept changing) and what the reads produced must be dropped.
+func readOnly(ctx context.Context, dbPath string, read func(mode string) error) (done bool, err error) {
 	for range readLatestTries {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		before, err := os.Stat(dbPath)
 		if err != nil {
-			return nil, fmt.Errorf("settings: %w", err)
+			return false, fmt.Errorf("settings: %w", err)
 		}
 		if inUse(dbPath) {
 			// A process has the database open, or stopped without closing it: read through its log.
-			return readLatestFile(ctx, dbPath, "mode=ro", key, prev)
+			return true, read("mode=ro")
 		}
 		// Intentional: immutable=1, not mode=ro alone. A read-only open of a database in WAL mode
 		// creates the -wal and -shm files when they are missing, and cannot remove them. With no -wal
 		// file every committed change is in the database file, and an immutable open reads it without
 		// creating a file or taking a lock. A writer that opened the file meanwhile shows as a -wal
 		// file or a changed file afterwards, and the read is made again.
-		v, err := readLatestFile(ctx, dbPath, "mode=ro&immutable=1", key, prev)
+		err = read("mode=ro&immutable=1")
 		if readLatestHook != nil {
 			readLatestHook()
 		}
 		if after, serr := os.Stat(dbPath); serr == nil && !inUse(dbPath) && unchanged(before, after) {
-			return v, err
+			return true, err
 		}
 	}
-	return nil, errors.New("settings: the database kept changing while it was read")
+	return false, errors.New("settings: the database kept changing while it was read")
 }
 
 // readLatestTries bounds the reads ReadLatest makes of a database file that writers keep changing.
@@ -514,6 +580,19 @@ func unchanged(a, b os.FileInfo) bool {
 	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
+// notMigrated is ErrNoSettings when the database dbPath, open read-only as sqldb, was never migrated
+// (store.Migrated), a read error when that can't be read, and nil for a migrated database.
+func notMigrated(ctx context.Context, dbPath string, sqldb *sql.DB) error {
+	migrated, err := store.Migrated(ctx, sqldb)
+	switch {
+	case err != nil:
+		return fmt.Errorf("settings: read %s: %w", dbPath, err)
+	case !migrated:
+		return ErrNoSettings
+	}
+	return nil
+}
+
 // readLatestFile is Latest on a read-only connection to dbPath opened with the URI parameters mode.
 func readLatestFile(ctx context.Context, dbPath, mode string, key, prev []byte) (*Version, error) {
 	sqldb, err := sql.Open("sqlite", "file:"+dbPath+"?"+mode+"&_pragma=busy_timeout(2000)&_pragma=query_only(ON)")
@@ -525,6 +604,9 @@ func readLatestFile(ctx context.Context, dbPath, mode string, key, prev []byte) 
 	var one int
 	err = sqldb.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings_versions'`).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
+		if err := notMigrated(ctx, dbPath, sqldb); err != nil {
+			return nil, err
+		}
 		return nil, ErrNoTable
 	}
 	if err != nil {

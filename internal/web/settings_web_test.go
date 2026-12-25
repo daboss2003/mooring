@@ -37,17 +37,20 @@ type webSetOpts struct {
 	noStore   bool
 	noRestart bool
 	tampered  bool // Deps.Settings.Tampered
+	// signedByLeaked is Deps.Settings.SignedByLeaked (nil: not set).
+	signedByLeaked func(ctx context.Context, id int64) (leaked, unfinished bool, err error)
 }
 
 type webSetEnv struct {
 	*testEnv
-	path       string
-	raw        []byte
-	store      *settingsstore.Store
-	secret     string
-	restarts   []string
-	restartErr error
-	applied    []*config.Config
+	path         string
+	raw          []byte
+	store        *settingsstore.Store
+	secret       string
+	restarts     []string
+	restartErr   error
+	restartNotes []string // Restart's notes
+	applied      []*config.Config
 }
 
 func webSetup(t *testing.T, o webSetOpts) *webSetEnv {
@@ -105,14 +108,14 @@ func webSetup(t *testing.T, o webSetOpts) *webSetEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deps := SettingsDeps{Store: w.store, Sources: src, Tampered: o.tampered,
+	deps := SettingsDeps{Store: w.store, Sources: src, Tampered: o.tampered, SignedByLeaked: o.signedByLeaked,
 		ApplyLive: func(c *config.Config) { w.applied = append(w.applied, c) },
-		Restart: func(_ context.Context, actor string) error {
+		Restart: func(_ context.Context, actor string) ([]string, error) {
 			if w.restartErr != nil {
-				return w.restartErr
+				return nil, w.restartErr
 			}
 			w.restarts = append(w.restarts, actor)
-			return nil
+			return w.restartNotes, nil
 		},
 	}
 	if o.noStore {

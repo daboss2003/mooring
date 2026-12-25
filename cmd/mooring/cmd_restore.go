@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
@@ -90,6 +91,12 @@ func restoreRun(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// What the live database records about the keys (read-only, before anything is downloaded, written
+	// or replaced): the keys declared leaked are copied into the restored database.
+	live := readLiveKeyStateFile(ctx, filepath.Join(cfg.DataDir, "mooring.db"))
+	if err := leakedKeyRefusal(cfg, live.ks, keys.cur, keys.prev); err != nil {
+		return fmt.Errorf("%w (nothing was restored); %s", err, restoreLeakedHintFor(cfg, live.ks, keys))
+	}
 
 	archive, source := *from, *from
 	if *fromS3 != "" {
@@ -100,7 +107,87 @@ func restoreRun(ctx context.Context, args []string, stdout io.Writer) error {
 		defer os.Remove(path)
 		archive, source = path, src
 	}
-	return restoreDB(cfg, keys, archive, source, *force, stdout)
+	return restoreDB(ctx, cfg, keys, live, archive, source, *force, stdout)
+}
+
+// The hints of restore's and restore-volume's refusal of an encryption_key declared leaked: serve's hints
+// (leakedKeyRefusalFor) in their words. restoreLeakedKeyHint is leakedKeyHint's; restoreLeakedKeyBackHint is
+// leakedKeyBackHint's, for going back after the live database's last change, completed, went to
+// encryption_key_previous; restoreKeyChangeLeakHint is keyChangeLeakHint's, for going back from the live
+// database's unfinished change from the leaked key. restoreLeakedKeyFromHint is restore's own, for the
+// leaked key the live database's last change, completed, went from, with another encryption_key_previous
+// or none: the live database is under that change's new key.
+const (
+	restoreLeakedKeyHint     = "put a new key in encryption_key (sudo mooring gen-key) and the leaked key in encryption_key_previous, then run this command again"
+	restoreLeakedKeyBackHint = "encryption_key_previous is the key the live database uses now: set encryption_key to it and remove encryption_key_previous " +
+		"(to restore a backup made with the leaked key, put the leaked key in encryption_key_previous instead), then run this command again"
+	restoreKeyChangeLeakHint = "encryption_key is the leaked old key of the live database's unfinished key change: set encryption_key to the change's new key and encryption_key_previous to the leaked key, then run this command again"
+	restoreLeakedKeyFromHint = "encryption_key is the leaked key the live database's last key change moved away from: set encryption_key to the key the live database uses now (the new key of that change); " +
+		"to restore a backup made with the leaked key, also put the leaked key in encryption_key_previous, otherwise remove encryption_key_previous; then run this command again"
+)
+
+// restoreLeakedHintFor is the hint of restore's and restore-volume's refusal of keys, cfg's keys, on a live
+// database that records ks: the one of serve's hints that applies (leakedKeyRefusalFor), in their words,
+// or restoreLeakedKeyFromHint when the live database's last change, completed, went from encryption_key
+// (serve's key check refuses such keys before its leaked-key hint: the database is under another key).
+func restoreLeakedHintFor(cfg *config.Config, ks keyState, keys archiveKeys) string {
+	switch hint, _ := leakedKeyRefusalFor(cfg, ks, keys.cur, keys.prev); {
+	case hint == leakedKeyBackHint:
+		return restoreLeakedKeyBackHint
+	case hint == keyChangeLeakHint:
+		return restoreKeyChangeLeakHint
+	case ks.rec.done() && ks.rec.From == keyFingerprint(keys.cur):
+		return restoreLeakedKeyFromHint
+	}
+	return restoreLeakedKeyHint
+}
+
+// liveKeyState is what the live database records about the keys declared leaked, as restore reads it:
+// the key-change record and the list are read separately, so one that can't be read leaves the other.
+type liveKeyState struct {
+	ks      keyState // what could be read: no record, or an empty list, in place of the part that can't be
+	recErr  error    // the key-change record can't be read
+	listErr error    // the list of keys declared leaked can't be read
+}
+
+// Names of the parts of what the live database records about keys declared leaked, in restore's lines.
+const (
+	leakedRecordPart = "key-change record"
+	leakedListPart   = "list of keys declared leaked"
+)
+
+// readLiveKeyStateFile reads the record and the list of the live database at dbPath separately,
+// read-only. A database that doesn't exist records nothing.
+func readLiveKeyStateFile(ctx context.Context, dbPath string) liveKeyState {
+	var l liveKeyState
+	l.ks.rec, l.recErr = readKeyChangeFile(ctx, dbPath)
+	if l.ks.leaked, l.listErr = readLeakedKeysFile(ctx, dbPath); l.listErr != nil {
+		l.ks.leaked = leakedKeys{}
+	}
+	return l
+}
+
+// readLiveKeyState is readLiveKeyStateFile on the live database db has open.
+func readLiveKeyState(db *store.DB) liveKeyState {
+	var l liveKeyState
+	l.ks.rec, l.recErr = readKeyChange(db)
+	if l.ks.leaked, l.listErr = readLeakedKeys(db); l.listErr != nil {
+		l.ks.leaked = leakedKeys{}
+	}
+	return l
+}
+
+// unreadable names the parts that can't be read ("" when both were read), and why.
+func (l liveKeyState) unreadable() (parts string, why error) {
+	switch {
+	case l.recErr != nil && l.listErr != nil:
+		return leakedRecordPart + " and its " + leakedListPart, errors.Join(l.recErr, l.listErr)
+	case l.recErr != nil:
+		return leakedRecordPart, l.recErr
+	case l.listErr != nil:
+		return leakedListPart, l.listErr
+	}
+	return "", nil
 }
 
 // archiveKeys are the keys a backup is tried with: encryption_key, then encryption_key_previous
@@ -164,6 +251,79 @@ func (k archiveKeys) decryptFailure(err error) error {
 
 // madeWithPreviousNote is printed when a backup was made with encryption_key_previous.
 const madeWithPreviousNote = "the backup was made with encryption_key_previous; decrypted with it"
+
+// Printed after madeWithPreviousNote when encryption_key_previous is declared leaked (leakedBackupWarning),
+// and when it is not and part of what the live database records about keys declared leaked can't be read
+// (leakedCheckFailedNote starts the line). leakedNotCopiedWarning starts `restore`'s line naming the parts
+// of the live database it could not read, so the database it installs does not get them;
+// leakedFlagAdvice follows it when neither config.yaml nor what was read declares encryption_key_previous
+// leaked.
+const (
+	leakedBackupWarning    = "warning: encryption_key_previous is declared leaked, and this backup was made with it: whoever had the key could have made or changed the backup, so what it holds may be forged"
+	leakedCheckFailedNote  = "note: could not check whether encryption_key_previous is declared leaked"
+	leakedNotCopiedWarning = "warning: the restored database may not get every key declared leaked on the live database"
+	leakedFlagAdvice       = "if encryption_key_previous is a key that has leaked, set encryption_key_previous_leaked: true in config.yaml before you start the service"
+)
+
+// leakedKeptLine starts the line `restore` prints when the restored database got keys declared leaked
+// that its own list did not have.
+const leakedKeptLine = "the restored database keeps the keys declared leaked on the live database"
+
+// warnLeakedBackup runs for a backup that opened only with encryption_key_previous (prev). When that key
+// is declared leaked, by config.yaml or by what can be read of the live database (live), it prints
+// leakedBackupWarning on w; the restore goes on. When it is not, a part of the live database that can't be
+// read is said on w.
+//
+// Intentional: a warning, not a refusal (owner decision): the backup may be the only copy there is, and
+// the operator is the one who can tell whether it was made before the leak.
+func warnLeakedBackup(w io.Writer, cfg *config.Config, prev []byte, live liveKeyState) {
+	if previousLeaked(cfg, live.ks, prev) {
+		fmt.Fprintln(w, leakedBackupWarning)
+		return
+	}
+	if parts, why := live.unreadable(); parts != "" {
+		fmt.Fprintf(w, "%s (the live database's %s can't be read: %s); if it is, what the backup holds may be forged\n",
+			leakedCheckFailedNote, parts, errorLine(why))
+	}
+}
+
+// copyLeakedKeys stores in db, the restored database, the keys declared leaked on the live database (its
+// list, and the old key of its key-change record when that change was after a leak) together with db's
+// own list, in one statement. added: how many of them db did not list. An error wrapping
+// errLeakedKeyCurrent when db's own list declares encryption_key (cur) leaked: its start would be refused.
+func copyLeakedKeys(db *store.DB, live keyState, cur []byte) (added int, err error) {
+	own := leakedKeys{}
+	var v string
+	switch err := db.QueryRow(`SELECT value FROM settings WHERE key = ?`, leakedKeysSetting).Scan(&v); {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return 0, fmt.Errorf("reading the backup's list of keys declared leaked: %w", err)
+	default:
+		if own, err = parseLeakedKeys(v); err != nil {
+			return 0, fmt.Errorf("in the backup: %w", err)
+		}
+	}
+	if own[keyFingerprint(cur)] {
+		return 0, fmt.Errorf("in the backup: %w", errLeakedKeyCurrent)
+	}
+	all := leakedKeys{}
+	for fp := range own {
+		all[fp] = true
+	}
+	for fp := range live.leaked {
+		all[fp] = true
+	}
+	if live.rec != nil && live.rec.Leaked {
+		all[live.rec.From] = true
+	}
+	if len(all) == len(own) {
+		return 0, nil
+	}
+	if _, err := db.Exec(upsertSetting, leakedKeysSetting, all.encode()); err != nil {
+		return 0, fmt.Errorf("the list of keys declared leaked can't be written into the restored database: %w", err)
+	}
+	return len(all) - len(own), nil
+}
 
 // fetchStateBackup downloads the state backup which names ("latest", or a name from the list or
 // the start of one) from backups.s3 into a 0600 temp file in the data dir, and returns its path and
@@ -265,9 +425,10 @@ func pickStateBackup(objs []s3.Object, prefix, which string) (s3.Object, error) 
 	}
 }
 
-// restoreDB decrypts archive, checks it is a compatible Mooring database, and (with force) swaps
-// it in for the live one. source is how the archive is named in the output.
-func restoreDB(cfg *config.Config, keys archiveKeys, archive, source string, force bool, stdout io.Writer) error {
+// restoreDB decrypts archive, checks it is a compatible Mooring database, gives it the keys declared
+// leaked on the live database (live, what could be read of it before), and (with force) swaps it in for
+// the live one. source is how the archive is named in the output.
+func restoreDB(ctx context.Context, cfg *config.Config, keys archiveKeys, live liveKeyState, archive, source string, force bool, stdout io.Writer) error {
 	dbPath := filepath.Join(cfg.DataDir, "mooring.db")
 	tmp := dbPath + ".restore-tmp"
 
@@ -281,6 +442,17 @@ func restoreDB(cfg *config.Config, keys archiveKeys, archive, source string, for
 	}
 	if usedPrev {
 		fmt.Fprintln(stdout, madeWithPreviousNote)
+		warnLeakedBackup(stdout, cfg, keys.prev, live)
+	}
+	if parts, _ := live.unreadable(); parts != "" {
+		// Intentional: the restore goes on, with what could be read. It is how a database that can't be
+		// read is replaced; the live one is kept aside (mooring.db.pre-restore-*) as it is.
+		line := leakedNotCopiedWarning + ": its " + parts + " can't be read"
+		// Without encryption_key_previous there is no key for the flag to declare.
+		if keys.prev != nil && !previousLeaked(cfg, live.ks, keys.prev) {
+			line += "; " + leakedFlagAdvice
+		}
+		fmt.Fprintln(stdout, line)
 	}
 	enc, err := os.Open(archive) // #nosec G304 -- the archive the operator names with --from, or the one this command downloaded; it is only read and decrypted
 	if err != nil {
@@ -318,9 +490,22 @@ func restoreDB(cfg *config.Config, keys archiveKeys, archive, source string, for
 		_ = os.Remove(tmp + "-shm")
 		return fmt.Errorf("the archive is not a valid/compatible mooring database: %w", err)
 	}
-	_ = vdb.Close() // best effort: opened only for the checks above; Mooring opens and migrates the file again at start
+	// 2c. The keys declared leaked on the live database stay declared leaked in the restored one.
+	added, err := copyLeakedKeys(vdb, live.ks, keys.cur)
+	// Intentional: the close is checked only after a write. Opened for the checks above, the file is
+	// opened and migrated again at start; a failed close of a database it wrote to may have lost that write.
+	if cerr := vdb.Close(); err == nil && added > 0 && cerr != nil {
+		err = fmt.Errorf("the list of keys declared leaked can't be written into the restored database: %w", cerr)
+	}
 	_ = os.Remove(tmp + "-wal")
 	_ = os.Remove(tmp + "-shm")
+	if err != nil {
+		_ = os.Remove(tmp)
+		if errors.Is(err, errLeakedKeyCurrent) {
+			return fmt.Errorf("%w (nothing was replaced); %s", err, restoreLeakedKeyHint)
+		}
+		return fmt.Errorf("%w; nothing was replaced", err)
+	}
 
 	if !force {
 		_ = os.Remove(tmp)
@@ -345,6 +530,9 @@ func restoreDB(cfg *config.Config, keys archiveKeys, archive, source string, for
 		return fmt.Errorf("install restored db: %w", err)
 	}
 
+	if added > 0 {
+		fmt.Fprintf(stdout, "%s (%d not in the backup's list)\n", leakedKeptLine, added)
+	}
 	fmt.Fprintf(stdout, "restored %s from %s\nstart Mooring again: systemctl start mooring\n", dbPath, source)
 	return nil
 }

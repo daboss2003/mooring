@@ -71,6 +71,10 @@ type Config struct {
 
 	EncryptionKey         string `yaml:"encryption_key"`
 	EncryptionKeyPrevious string `yaml:"encryption_key_previous"`
+	// EncryptionKeyPreviousLeaked declares encryption_key_previous leaked: a key change from it moves the
+	// encrypted values but never signs again, or accepts, what was signed with it. No effect without
+	// encryption_key_previous.
+	EncryptionKeyPreviousLeaked bool `yaml:"encryption_key_previous_leaked"`
 
 	IPAllowlist    []string `yaml:"ip_allowlist"`
 	TrustProxy     bool     `yaml:"trust_proxy"`
@@ -1337,8 +1341,18 @@ func applyDefaultsFrom(c *Config, fromDoc func(path string) bool) {
 	}
 	c.LoadWarnings = append(c.LoadWarnings, securityLogsWarnings(c.SecurityLogs)...)
 	c.LoadWarnings = append(c.LoadWarnings, securityResponseWarnings(c)...)
+	// Intentional: a warning, not a refusal. The flag is left behind once a change after a leak is done
+	// and encryption_key_previous is removed; a leftover must never stop the service.
+	if c.EncryptionKeyPreviousLeaked && c.EncryptionKeyPrevious == "" {
+		c.LoadWarnings = append(c.LoadWarnings, LeakedWithoutPreviousWarning)
+	}
 	c.relaxNewRules(fromDoc)
 }
+
+// LeakedWithoutPreviousWarning is the load warning of encryption_key_previous_leaked set without
+// encryption_key_previous.
+const LeakedWithoutPreviousWarning = "encryption_key_previous_leaked is set without encryption_key_previous: it has no effect now, " +
+	"but at the next change of encryption_key it declares that change's old key leaked. Remove it from config.yaml"
 
 // quietHourOutOfRange reports an alerting.quiet_*_hour that is neither an hour (0..23) nor -1.
 func quietHourOutOfRange(h int) bool { return h < -1 || h > 23 }

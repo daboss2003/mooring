@@ -57,8 +57,8 @@ sudo mooring config check
 | Exit status | Meaning |
 |---|---|
 | `0` | The file is valid. |
-| `78` | The file is refused: an empty file, a YAML mistake, an unknown key, a value of the wrong type, a value the validation refuses, a wrong owner, group or mode of the file, or the file together with the stored dashboard settings. |
-| `2` | The file is missing or cannot be read, the file cannot be judged as this user, the stored dashboard settings cannot be read for a reason other than a permission, or the command was called with wrong arguments (`--quiet` with `--errors-only` or `--json` included). |
+| `78` | The file is refused: an empty file, a YAML mistake, an unknown key, a value of the wrong type, a value the validation refuses, a wrong owner, group or mode of the file, keys the start refuses ([Keys and the database](#keys-and-the-database)), or the file together with the stored dashboard settings. |
+| `2` | The file is missing or cannot be read, the file cannot be judged as this user, the stored dashboard settings, what the database records about the keys, or the stored encrypted values of keys that look swapped cannot be read for a reason other than a permission, or the command was called with wrong arguments (`--quiet` with `--errors-only` or `--json` included). |
 
 The command changes nothing. No value from the file is printed ([masked values](#masked-values)). The file's owner and mode are
 checked as at start (see [the files in `/etc/mooring`](#files-in-the-config-directory)).
@@ -68,10 +68,10 @@ from `<data_dir>/mooring.db` read-only:
 
 | Stored dashboard settings | Judged with | Printed |
 |---|---|---|
-| None, or no database yet | The defaults. | `Dashboard settings: none`, `none (there is no database yet)` or `none (the database is from before v0.37.0)`. |
+| None, or no database yet | The defaults. | `Dashboard settings: none`, `none (there is no database yet)` or `none (the database is from before v0.37.0)`. For a database that was never set up (no schema version and none of the tables, indexes or views Mooring creates): `none (the database has not been set up yet; the service sets it up at its next start)`. |
 | A valid newest version | The settings, then the defaults. A key the file sets wins. | `Dashboard settings: N keys set (version V): <keys>`, and `; config.yaml overrides <keys>`. |
 | The newest version fails its integrity check | The defaults, as the service runs. | `warning: the stored settings fail their integrity check (version V); the service would run on config.yaml and the defaults (to fix: sudo mooring settings verify, then sudo mooring settings restore ID (a version that verifies) or sudo mooring settings reset)`, also with `--errors-only`. When the file alone is refused too, the fix is `sudo mooring settings verify, then sudo mooring settings restore ID (a version that verifies), or set the missing keys in config.yaml (<keys>)`. |
-| `encryption_key` does not open the database's key check | The defaults. | `warning: the configured encryption_key does not open this database's key check, so the stored settings (version V) can't be checked with it; the service will not start with this key (to fix: put back the encryption_key this database was created with (if you changed it, set encryption_key_previous to the old key); check with: sudo mooring verify-key)`. The exit status is `0` when the file is valid. |
+| The newest version is signed with `encryption_key_previous`, which the file declares leaked ([Versions signed with a leaked key](./settings.md#versions-signed-with-a-leaked-key)) | The defaults, as the service runs. | `warning: the stored dashboard settings (version V) are signed with encryption_key_previous, which is declared leaked, so the service would run on config.yaml and the defaults (to fix: review them with sudo mooring settings show V, then accept them with sudo mooring settings restore V --unverified --yes)`, also with `--errors-only`. While the key change is unfinished, the fix is `sudo mooring settings restore is refused until the key change is complete, after that review them with sudo mooring settings show V, then accept them with sudo mooring settings restore V --unverified --yes`. When the file alone is refused too, the fix starts with `set the missing keys in config.yaml (<keys>); then `. |
 | Can't be read as this user (a permission error) | The file alone. | `note: the dashboard settings were not checked (<reason>), so this is config.yaml alone; to check it with them: sudo mooring config check`. When the file is refused without them: `note: without the dashboard settings it is refused:` and the problems; the exit status stays `0`. |
 | Can't be read for another reason | Not judged. | `mooring config: the dashboard settings can't be read (<reason>): <file> was not checked with them, and mooring will not start or reload until they can be`, exit status `2`. `systemctl reload mooring` then fails and sends no signal. |
 
@@ -132,6 +132,52 @@ With `--json` this is one problem without a position. Its `hint` is `run: ` and 
 file refused for its owner, group or mode, and otherwise the second line and its command on one line
 (`the service must be able to enter /etc/mooring: sudo chown root:mooring /etc/mooring && sudo chmod 0750 /etc/mooring`).
 
+### Keys and the database
+
+Before it reads the stored dashboard settings, the command checks `encryption_key` and
+`encryption_key_previous` against `<data_dir>/mooring.db` (read-only) as the start does, in the
+start's order:
+
+1. The database's list of keys declared leaked is corrupt.
+2. Neither key opens the database's key check.
+3. A key change is unfinished and the keys are not its two keys.
+4. `encryption_key` is a key declared leaked.
+5. `encryption_key_previous_leaked: true` while the keys go back from an unfinished key change
+   (`encryption_key` its old key, `encryption_key_previous` its new key), and the database does
+   not declare `encryption_key_previous` leaked yet. It applies whatever values the change has
+   moved.
+6. `encryption_key_previous_leaked: true` while `encryption_key` is the old key of the last,
+   completed key change and `encryption_key_previous` its new key (the key the database uses now),
+   and the database does not declare `encryption_key_previous` leaked yet. It applies whatever the
+   key check and the stored values are under.
+7. `encryption_key_previous_leaked: true` with the keys the wrong way round: `encryption_key`
+   already opens the database, the database does not declare `encryption_key_previous` leaked yet,
+   no change from `encryption_key_previous` to `encryption_key` is recorded, and no stored
+   encrypted value opens only with `encryption_key_previous`.
+
+The first that applies refuses the file (status `78`) with the reason and `hint` of the start's
+`ERROR` line:
+
+```console
+$ sudo mooring config check
+encryption_key_previous_leaked is set, but encryption_key already opens this database, so it is not the new key, so the service would not start. To fix: if encryption_key is the key that leaked, move it to encryption_key_previous, put a new key in encryption_key (sudo mooring gen-key) and keep encryption_key_previous_leaked: true; if encryption_key_previous is an older key that nothing in this database is stored under any more, remove encryption_key_previous and encryption_key_previous_leaked from config.yaml; then: sudo systemctl restart mooring
+
+/etc/mooring/config.yaml is refused: mooring will not start or reload with it.
+```
+
+`--errors-only` prints the same. With `--json` it is one problem without a position: `msg` is the
+part before `. To fix: `, `hint` the part after. A key mismatch reads
+`KEY MISMATCH: …, so the service would not start. To fix: <hint>`. Every reason and hint:
+[Keys in the copy](#keys-in-the-copy) and [Start](#start).
+
+| Database | Result |
+|---|---|
+| None yet | Only `encryption_key_previous_leaked: true` with the same key in both is refused. |
+| Never set up (no schema version and none of the tables, indexes or views Mooring creates: 0 bytes, or a SQLite file with only other tables) | As with none: only `encryption_key_previous_leaked: true` with the same key in both is refused. The settings line is `Dashboard settings: none (the database has not been set up yet; the service sets it up at its next start)` (`no_table`), and the file is judged with the defaults. |
+| Can't be read as this user (a permission error) | The keys are not checked; the rest is judged as usual. A valid file's report adds `note: encryption_key and encryption_key_previous were not checked against the database (<reason>); to check them: sudo mooring config check`. `--json`: the same text as `keys_note`. |
+| What it records about the keys can't be read for another reason: the key-change record (a corrupt one included) or the list of keys declared leaked, or the key check. A database without a `settings` table is one of these when it has a schema version or any of the tables, indexes or views Mooring creates (its `schema_meta` emptied or removed, for example), or when its `schema_meta` can't be read. | Not judged, status `2`: `mooring config: what the database records about the keys can't be read (<reason>): <file> was not checked with them, and mooring will not start until it can be`. Also with `encryption_key_previous` set. When the database can't be opened at all, `the dashboard settings can't be read (<reason>): …` comes instead. |
+| For keys that look swapped (step 7), the stored encrypted values can't be read | Not judged, status `2`: `mooring config: the stored encrypted values can't be read to check which key they are under (<reason>): <file> was not checked with these keys, and mooring will not start with them until the values can be read`. `<reason>` starts `checking whether stored values open with encryption_key_previous: `. |
+
 ### A valid file
 
 ```console
@@ -152,6 +198,7 @@ Changed since /etc/mooring/config.yaml.last-good:
 | `OK: <file> is valid` | Always. With `--errors-only` a valid file prints nothing, except the warning about stored settings that fail their integrity check. |
 | `Dashboard settings: …` | The stored dashboard settings were read. |
 | `note: the dashboard settings were not checked …` | They could not be read as this user. |
+| `note: encryption_key and encryption_key_previous were not checked against the database …` | The database could not be read as this user ([Keys and the database](#keys-and-the-database)). |
 | `warning: …` | The file is valid and a setting deserves attention. The service logs the same warnings at start. |
 | `warning: the dashboard hostname is <a>.<a>.<domain> …` | `admin.subdomain` is the same as the first label of `edge.base_domain`. |
 | `Certificates are requested for …` | `edge.mode` is `managed` and the file names the dashboard hostname or a base domain with `dns01` (listed as `*.<domain>`). App routes with their own hostname are not listed. |
@@ -165,16 +212,18 @@ With `--json`, a valid file prints:
 {"ok":true,"file":"/etc/mooring/config.yaml","warnings":["…"],"cert_hostnames":[{"host":"admin.example.com","why":"the dashboard (admin.subdomain)"}],"changed":{"since":"/etc/mooring/config.yaml.last-good","reload":["ip_allowlist","retention"],"restart":["admin","edge.acme_email","edge.base_domain"]},"settings":{"state":"applied","version":4,"keys":["session.idle_timeout","server.start_gate.deploy_wait"]}}
 ```
 
-`repeated_label` (the doubled dashboard hostname), `changed` and `rejected_edit` (the path of a
-kept `config.yaml.rejected-edit`) are present only when they apply. `settings` is always present:
+`repeated_label` (the doubled dashboard hostname), `changed`, `rejected_edit` (the path of a
+kept `config.yaml.rejected-edit`) and `keys_note` (the keys were not checked against the database:
+[Keys and the database](#keys-and-the-database)) are present only when they apply. `settings` is
+always present:
 
 | Field | Meaning |
 |---|---|
-| `settings.state` | `applied`, `none` (no version stored), `no_database`, `no_table` (a database from before v0.37.0), `tampered` (the newest version fails its integrity check; not applied), `key_mismatch` (`encryption_key` does not open the database's key check, so the newest version can't be checked; not applied), `unread` (could not be read; the file was judged alone) or `refused` (the newest version is not settings this version of Mooring takes). |
+| `settings.state` | `applied`, `none` (no version stored), `no_database`, `no_table` (a database from before v0.37.0, or one that was never set up), `tampered` (the newest version fails its integrity check, or is signed with a key declared leaked; not applied), `unread` (could not be read; the file was judged alone) or `refused` (the newest version is not settings this version of Mooring takes). |
 | `settings.version` | The newest version. Absent when there is none. |
 | `settings.keys` | The keys that version sets. `[]` when it applies none. |
 | `settings.overridden` | Of `keys`, the ones the file also sets. Absent when there are none. |
-| `settings.note` | Why they could not be read, or why they are refused. Absent otherwise. |
+| `settings.note` | Why they could not be read, or why they are refused. With `tampered`, `signed with encryption_key_previous, which is declared leaked` for a version signed with a key declared leaked. With `no_table`, `the database has not been set up yet; the service sets it up at its next start` for a database that was never set up. Absent otherwise. |
 
 ### A refused file
 
@@ -288,7 +337,18 @@ What it does:
    `The edited file is refused together with the dashboard settings (version V); <file> was not changed.`)
    and asks `(e)dit again / (x) discard:`. `e` reopens the editor on the same copy; `x`
    removes the copy and leaves the file as it was. There is no way to install a refused file. A
-   copy that deletes a key the dashboard settings set is accepted: their value applies.
+   copy that deletes a key the dashboard settings set is accepted: their value applies. When the
+   copy declares `encryption_key_previous` leaked and the newest stored version is signed with it,
+   the copy is checked without the dashboard settings, and a refusal has before its last line
+   `note: the stored dashboard settings (version V) are signed with encryption_key_previous, which is declared leaked, so the service would not start with the edited file: it would run on config.yaml and the defaults alone, which are refused. Set the keys named above in config.yaml; after the restart, review them with sudo mooring settings show V, then accept them with sudo mooring settings restore V --unverified --yes`
+   ([After a leak of the master key](./backup-and-recovery.md#after-a-leak-of-the-master-key)).
+   While the key change is unfinished, the end after `after the restart, ` is
+   `sudo mooring settings restore is refused until the key change is complete, after that review them with sudo mooring settings show V, then accept them with sudo mooring settings restore V --unverified --yes`.
+   A copy whose keys the service would refuse after its key check is refused with the start's
+   reason and `hint`, in the start's order, then `The edited file is refused; <file> was not changed.`
+   A key mismatch, a corrupt list of keys declared leaked, and what the database records about
+   the keys when it can't be read do not refuse the copy, though `config check` refuses or does not
+   judge them ([Keys in the copy](#keys-in-the-copy)).
 7. Checks that the file is still the one read in step 3: the same content, owner, group and mode.
 8. Writes the previous content to `/etc/mooring/config.yaml.last-good` (mode `0600`, owned by
    root), replacing an older one.
@@ -316,8 +376,17 @@ settings.
 | Stored dashboard settings | Note before the install |
 |---|---|
 | The newest version fails its integrity check | `note: the stored settings fail their integrity check (version V), so the edit was checked with config.yaml and the defaults alone, as the service runs (to fix: …)` |
+| The newest version is signed with `encryption_key_previous`, which the copy declares leaked | `note: the stored dashboard settings (version V) are signed with encryption_key_previous, which is declared leaked, so the edit was checked with config.yaml and the defaults alone, as the service runs after the restart until they are reviewed and accepted (review them with sudo mooring settings show V, then accept them with sudo mooring settings restore V --unverified --yes)`. While the key change is unfinished, the part in brackets is `(sudo mooring settings restore is refused until the key change is complete, after that review them with sudo mooring settings show V, then accept them with sudo mooring settings restore V --unverified --yes)`. |
 | `encryption_key` does not open the database's key check | `note: the configured encryption_key does not open this database's key check, so the stored settings (version V) can't be checked with it, and the edit was checked with config.yaml and the defaults alone; the service will not start with this key (to fix: …)` |
 | Can't be read | `note: the dashboard settings could not be read (<reason>), so the edit was checked without them; check the result: sudo mooring config check` |
+| Read with `encryption_key`, while what the database records about the keys (the key-change record, a corrupt one included, or the list of keys declared leaked) can't be read and `encryption_key_previous` is not set | `note: what the database records about the keys can't be read (<reason>), so the service will not start until it can be`, for example `note: what the database records about the keys can't be read (the key-change record in the database is corrupt), so the service will not start until it can be`. It comes after the other notes of this table. |
+
+When the record of installed Caddy builds (`<data_dir>/bin/caddy.sums`) would be refused after a
+restart with the new file, the install is preceded by
+`note: after the restart Mooring refuses to run its Caddy build (<data_dir>/bin/caddy): <why>. Install a fresh build recorded under encryption_key before the restart: sudo mooring setup --yes`.
+`<why>` says the record was made with a key declared leaked, or with neither key
+([`mooring verify-key`](./cli.md#mooring-verify-key)). Only with `edge.mode: managed` and a file at
+`<data_dir>/bin/caddy`.
 
 The warning of step 11, for a file with mode `0644`:
 
@@ -326,6 +395,41 @@ warning: mooring serve will not start with /etc/mooring/config.yaml as it is now
   Its owner and mode were kept as they were. To fix them:
   sudo chown root:mooring /etc/mooring/config.yaml && sudo chmod 0640 /etc/mooring/config.yaml
 ```
+
+### Keys in the copy
+
+The copy's `encryption_key` and `encryption_key_previous` are checked against the database in its
+`data_dir` as the start checks them. A refusal prints
+`<reason>, so the service would not start. To fix: <hint>`, then
+`The edited file is refused; <file> was not changed.`:
+
+| Cause | `<reason>` | `<hint>` |
+|---|---|---|
+| A key change is unfinished and `encryption_key_previous` is not set | `a change of encryption_key has not finished: …` | `set encryption_key to the new key and encryption_key_previous to the old key, or the other way round to go back to the old key, then: sudo systemctl restart mooring`; for a change from a key declared leaked, `a change from a leaked key can only be finished: set encryption_key to the new key and encryption_key_previous to the leaked key, then: sudo systemctl restart mooring` |
+| A key change is unfinished and the two keys are not its keys | `encryption_key and encryption_key_previous are not the two keys of the unfinished key change: …` | The same. |
+| `encryption_key` is a key declared leaked on the database | `encryption_key is a key declared leaked on this database` | `put a new key in encryption_key (sudo mooring gen-key) and the leaked key in encryption_key_previous, then: sudo systemctl restart mooring`. When the database's last change is complete and went to the key in `encryption_key_previous`: `encryption_key_previous is the key this database uses now: set encryption_key to it and remove encryption_key_previous, then: sudo systemctl restart mooring` |
+| `encryption_key_previous_leaked: true` with the same key in both | `encryption_key is a key declared leaked: encryption_key_previous_leaked is set and encryption_key is the same key as encryption_key_previous` | `put a new key in encryption_key (sudo mooring gen-key) and the leaked key in encryption_key_previous, then: sudo systemctl restart mooring` |
+| `encryption_key` is the leaked old key of an unfinished change after a leak | `encryption_key is a key declared leaked: it is the old key of the unfinished key change` | `a change from a leaked key can only be finished: set encryption_key to the new key and encryption_key_previous to the leaked key, then: sudo systemctl restart mooring` |
+| `encryption_key_previous_leaked: true` while the keys go back from an unfinished key change (`encryption_key` its old key, `encryption_key_previous` its new key), and the database does not declare `encryption_key_previous` leaked yet, whatever values the change has moved | `encryption_key_previous_leaked is set, but encryption_key is the old key of the unfinished key change and encryption_key_previous is its new key: which of them leaked is not known` | `if encryption_key, the old key of the change, is the key that leaked: swap encryption_key and encryption_key_previous and keep encryption_key_previous_leaked: true, then: sudo systemctl restart mooring. If encryption_key_previous, the new key of the change, is the key that leaked: swap them and remove encryption_key_previous_leaked, then: sudo systemctl restart mooring, and wait for the start log to say the move is complete; then change from that key after a leak: move it to encryption_key_previous, put a new key in encryption_key (sudo mooring gen-key), set encryption_key_previous_leaked: true, then: sudo systemctl restart mooring` |
+| `encryption_key_previous_leaked: true` while `encryption_key` is the old key of the last, completed key change and `encryption_key_previous` its new key (the key the database uses now), and the database does not declare `encryption_key_previous` leaked yet, whatever the key check and the stored values are under | `encryption_key_previous_leaked is set, but encryption_key is the old key of the last key change and encryption_key_previous is its new key, the key this database uses now: which of them leaked is not known` | `if encryption_key, the old key of the last change, is the key that leaked: swap encryption_key and encryption_key_previous and keep encryption_key_previous_leaked: true, then: sudo systemctl restart mooring. If encryption_key_previous, the key this database uses now, is the key that leaked: put a new key in encryption_key (sudo mooring gen-key), keep encryption_key_previous and encryption_key_previous_leaked: true, then: sudo systemctl restart mooring` |
+| `encryption_key_previous_leaked: true`, `encryption_key` opens the database's key check, the database does not declare `encryption_key_previous` leaked yet, no change from `encryption_key_previous` to `encryption_key` is recorded, and no stored encrypted value opens only with `encryption_key_previous` | `encryption_key_previous_leaked is set, but encryption_key already opens this database, so it is not the new key` | `if encryption_key is the key that leaked, move it to encryption_key_previous, put a new key in encryption_key (sudo mooring gen-key) and keep encryption_key_previous_leaked: true; if encryption_key_previous is an older key that nothing in this database is stored under any more, remove encryption_key_previous and encryption_key_previous_leaked from config.yaml; then: sudo systemctl restart mooring` |
+
+The refusals apply in the order of the table. The last one needs a key check that `encryption_key`
+opens; the others apply also when neither of the copy's keys opens it.
+
+`config edit` does not make every key check of `config check`
+([Keys and the database](#keys-and-the-database)). By the state of the database:
+
+| Database | `config check` | `config edit` |
+|---|---|---|
+| None, or never set up (no schema version and none of the tables, indexes or views Mooring creates) | Refuses only `encryption_key_previous_leaked: true` with the same key in both. | The same. |
+| Can't be opened | A permission error: the keys are not checked, with a note. Any other error: not judged (status `2`). | The keys are not checked. The copy is checked without the dashboard settings, with the note `note: the dashboard settings could not be read (<reason>), so the edit was checked without them; check the result: sudo mooring config check`. |
+| The list of keys declared leaked is corrupt | Refused (status `78`) with the start's reason and `hint`. | Not refused for its keys. With `encryption_key_previous` set, the copy is checked without the dashboard settings, with the `could not be read` note. Without it, no refusal of the table applies, the dashboard settings are read as usual, and the install is preceded by `note: what the database records about the keys can't be read (<reason>), so the service will not start until it can be`. |
+| The key-change record (a corrupt one included) or the list of keys declared leaked can't be read for another reason, a database without a `settings` table included when it has a schema version or any of the tables, indexes or views Mooring creates, or when its `schema_meta` can't be read | Not judged (status `2`). | As for a corrupt list. |
+| Neither key opens the key check | Refused (status `78`): `KEY MISMATCH: …, so the service would not start. To fix: <hint>`. | Not refused for that. All but the last refusal of the table apply. With stored dashboard settings, the install is preceded by the `encryption_key does not open` note of [Edit the file](#edit-the-file). |
+| The key check can't be read | Not judged (status `2`). | With `encryption_key_previous` set, as for a corrupt list. Without it, the refusals of the table apply. |
+| The keys look swapped, and the stored values can't be read to tell | Not judged (status `2`). | The copy is checked without the dashboard settings, with the `could not be read` note; `<reason>` starts `checking whether stored values open with encryption_key_previous: `. |
+| Otherwise | The refusals of the table, in its order. | The same. |
 
 ### When the file does not exist
 
@@ -787,6 +891,7 @@ A reload:
   | `INFO` | `config reloaded (allowlist + auth)` | The configuration was applied. The lines about the edge follow ([`ip_allowlist` at the edge](#ip_allowlist-at-the-edge)). |
   | `ERROR` | `config reload rejected; keeping previous` | The file did not load, or not together with the dashboard settings (`err` has the problem). Nothing was applied: the dashboard, the edge and the retention policy keep the previous settings. Fix the file (`sudo mooring config check`) and reload again. When a dashboard value `config.yaml` overrides breaks a rule, the line has `hint` `remove a dashboard value marked "config.yaml overrides it" with sudo mooring settings unset <key>`. |
   | `ERROR` | `config reload rejected; keeping previous: the newest stored dashboard settings fail their integrity check` | Nothing was applied ([Integrity check](./settings.md#integrity-check)). |
+  | `ERROR` | `key change after a leak: config reload rejected; keeping previous: the newest stored dashboard settings are signed with encryption_key_previous, which is declared leaked` | With `version` and `hint`. Nothing was applied ([Versions signed with a leaked key](./settings.md#versions-signed-with-a-leaked-key)). |
   | `ERROR` | `config reload rejected; keeping previous: the dashboard settings can't be read` | Nothing was applied (`err` has the cause). |
   | `ERROR` | `config reload: the dashboard refused the config; nothing was applied (the dashboard, the edge's ip_allowlist and the retention policy keep the previous settings)` | The file loaded and the dashboard refused it (`err` has the cause). Nothing was applied. |
 - Sent while the service is starting (`SIGHUP` before start-up has finished), is handled once
@@ -842,6 +947,10 @@ around an entry are ignored.
 | `systemctl reload mooring` | The check fails, the reload fails, and the running service is not touched. | Fix the file, `sudo mooring config check`, reload again. |
 | Package upgrade | The new version checks the file before the restart. When it is refused, the service is not restarted. The installer prints the problems. | Fix the file, `sudo mooring config check`, `sudo systemctl restart mooring`. |
 
+The check of a reload and of an upgrade is `mooring config check`. It also refuses keys the start
+would refuse ([Keys and the database](#keys-and-the-database)): a key change in `config.yaml`
+that the start would refuse holds the reload and the upgrade's restart back in the same way.
+
 ### Start
 
 `mooring serve` logs one `ERROR` line and exits in these cases. systemd does not restart the unit
@@ -856,14 +965,20 @@ on a volume that attaches late is picked up without a restart.
 | The file is group-readable and its group is neither `root` nor the service's | `78` | `config.yaml belongs to another group than the service's; not starting` | `give it to the service's group: sudo chown root:mooring /etc/mooring/config.yaml && sudo chmod 0640 /etc/mooring/config.yaml` |
 | The file is refused (its content, owner or mode) | `78` | `config.yaml is not valid; not starting` | `run: sudo mooring config check` |
 | `data_dir`, `<data_dir>-apps` or, with `edge.mode: managed`, `/var/lib/caddy` is missing or not writable | `1` | `a required directory is missing or not writable; not starting` | `make it writable by the service user and list it in the unit's ReadWritePaths (a non-default data_dir must be added there); the unit starts the service again every 2s, so a volume that attaches late is picked up without a restart` |
+| The database's list of keys declared leaked is corrupt ([Keys declared leaked](./backup-and-recovery.md#keys-declared-leaked)) | `78` | `the list of keys declared leaked in the database is corrupt; not starting` | `restore the database from a state backup (sudo mooring restore --from FILE --force, or --from-s3 latest --force); if encryption_key_previous is a key that has leaked, set encryption_key_previous_leaked: true in config.yaml, then: sudo systemctl restart mooring` |
 | Neither `encryption_key` nor `encryption_key_previous` opens the database | `78` | `encryption_key does not match the database; not starting` | `put back the encryption_key this database was created with (or restore the database that belongs to this key), then: sudo systemctl restart mooring. If you changed encryption_key, set encryption_key_previous to the old key and restart: Mooring then moves the data to the new key`; with `encryption_key_previous` set: `neither encryption_key nor encryption_key_previous is the key this database was created with: put that key back as encryption_key or encryption_key_previous (or restore the database that belongs to these keys), then: sudo systemctl restart mooring` |
-| A key change is unfinished and `encryption_key_previous` is not set | `78` | `a change of encryption_key has not finished; not starting` | `set encryption_key to the new key and encryption_key_previous to the old key, or the other way round to go back to the old key, then: sudo systemctl restart mooring` |
-| A key change is unfinished and the two configured keys are not its keys | `78` | `encryption_key and encryption_key_previous are not the two keys of the unfinished key change; not starting` | `set encryption_key to the new key and encryption_key_previous to the old key, or the other way round to go back to the old key, then: sudo systemctl restart mooring` |
+| A key change is unfinished and `encryption_key_previous` is not set | `78` | `a change of encryption_key has not finished; not starting` | `set encryption_key to the new key and encryption_key_previous to the old key, or the other way round to go back to the old key, then: sudo systemctl restart mooring`. For a change from a key declared leaked: `a change from a leaked key can only be finished: set encryption_key to the new key and encryption_key_previous to the leaked key, then: sudo systemctl restart mooring` |
+| A key change is unfinished and the two configured keys are not its keys | `78` | `encryption_key and encryption_key_previous are not the two keys of the unfinished key change; not starting` | The same. |
+| `encryption_key` is a key declared leaked ([Keys declared leaked](./backup-and-recovery.md#keys-declared-leaked)) | `78` | `encryption_key is a key declared leaked; not starting` | `put a new key in encryption_key (sudo mooring gen-key) and the leaked key in encryption_key_previous, then: sudo systemctl restart mooring`. When `encryption_key` is the leaked old key of an unfinished change: `a change from a leaked key can only be finished: set encryption_key to the new key and encryption_key_previous to the leaked key, then: sudo systemctl restart mooring`. When the last change is complete and went to the key in `encryption_key_previous`: `encryption_key_previous is the key this database uses now: set encryption_key to it and remove encryption_key_previous, then: sudo systemctl restart mooring` |
+| `encryption_key_previous_leaked: true` while the keys go back from an unfinished key change (`encryption_key` its old key, `encryption_key_previous` its new key), and `encryption_key_previous` is not declared leaked yet, whatever values the change has moved ([Keys declared leaked](./backup-and-recovery.md#keys-declared-leaked)) | `78` | `encryption_key_previous_leaked is set while the keys go back from an unfinished key change; not starting` | `if encryption_key, the old key of the change, is the key that leaked: swap encryption_key and encryption_key_previous and keep encryption_key_previous_leaked: true, then: sudo systemctl restart mooring. If encryption_key_previous, the new key of the change, is the key that leaked: swap them and remove encryption_key_previous_leaked, then: sudo systemctl restart mooring, and wait for the start log to say the move is complete; then change from that key after a leak: move it to encryption_key_previous, put a new key in encryption_key (sudo mooring gen-key), set encryption_key_previous_leaked: true, then: sudo systemctl restart mooring` |
+| `encryption_key_previous_leaked: true` while `encryption_key` is the old key of the last, completed key change and `encryption_key_previous` its new key (the key the database uses now), and `encryption_key_previous` is not declared leaked yet, whatever the key check and the stored values are under ([Keys declared leaked](./backup-and-recovery.md#keys-declared-leaked)) | `78` | `encryption_key_previous_leaked is set while encryption_key is the old key of the last key change; not starting` | `if encryption_key, the old key of the last change, is the key that leaked: swap encryption_key and encryption_key_previous and keep encryption_key_previous_leaked: true, then: sudo systemctl restart mooring. If encryption_key_previous, the key this database uses now, is the key that leaked: put a new key in encryption_key (sudo mooring gen-key), keep encryption_key_previous and encryption_key_previous_leaked: true, then: sudo systemctl restart mooring` |
+| `encryption_key_previous_leaked: true`, and `encryption_key` already opens the database while no change from `encryption_key_previous` to it is recorded, `encryption_key_previous` is not declared leaked yet, and no stored encrypted value opens only with `encryption_key_previous` ([Keys declared leaked](./backup-and-recovery.md#keys-declared-leaked)) | `78` | `encryption_key_previous_leaked is set, but encryption_key is the key this database uses now; not starting` | `if encryption_key is the key that leaked, move it to encryption_key_previous, put a new key in encryption_key (sudo mooring gen-key) and keep encryption_key_previous_leaked: true; if encryption_key_previous is an older key that nothing in this database is stored under any more, remove encryption_key_previous and encryption_key_previous_leaked from config.yaml; then: sudo systemctl restart mooring` |
 | `setup.enabled: true` on a host without a working sandbox | `78` | `setup.enabled is set but this host has no working sandbox; not starting` | `install what the sandbox needs, or set setup.enabled: false in config.yaml, then: sudo systemctl restart mooring` |
 | The stored dashboard settings can't be read (a database error) | `1` | `the dashboard settings can't be read; not starting` | `the unit starts the service again every 2s, so a volume that attaches late is picked up without a restart` |
 | The newest stored dashboard settings are not settings this version takes | `78` | `the stored dashboard settings are refused; not starting` | `see them: sudo mooring settings list; go back to an earlier version: sudo mooring settings history, then sudo mooring settings restore <id>; then: sudo systemctl restart mooring` |
 | The file together with the newest stored dashboard settings is refused | `78` | `config.yaml with the dashboard settings is not valid; not starting` | `run: sudo mooring config check (it checks config.yaml with the dashboard settings); the dashboard settings: sudo mooring settings list` |
 | The newest stored dashboard settings fail their integrity check, and the file alone is refused | `78` | `the stored dashboard settings fail their integrity check, and config.yaml alone is not valid; not starting` | `someone with write access to mooring.db may have changed the stored settings. sudo mooring settings verify lists the versions that fail; restore one that verifies (sudo mooring settings restore <id>), or set the keys in config.yaml, then: sudo systemctl restart mooring` |
+| The newest stored dashboard settings are signed with `encryption_key_previous`, declared leaked, and the file alone is refused | `78` | `key change after a leak: the newest stored dashboard settings are signed with encryption_key_previous, which is declared leaked, and config.yaml alone is not valid; not starting` | `review them with sudo mooring settings show N, then accept them with sudo mooring settings restore N --unverified --yes; or restore a version that verifies (sudo mooring settings restore <id>), or set the keys in config.yaml; then: sudo systemctl restart mooring`. While the key change is unfinished: `set the keys in config.yaml, then: sudo systemctl restart mooring; sudo mooring settings restore is refused until the key change is complete, after that review them with sudo mooring settings show N, then accept them with sudo mooring settings restore N --unverified --yes` |
 
 Without stored dashboard settings, a missing key that the dashboard settings could hold
 (`edge.acme_email`) gives `config.yaml is not valid; not starting`. Set it in the file. The start

@@ -80,7 +80,7 @@ func TestServeRestartRefusesWhatTheNextStartRefuses(t *testing.T) {
 			tc.setup(t, cfgPath, dataDir)
 			before := settingsSnapshot(t, dataDir)
 			r, n, log, _ := srvRestarter(t, cfgPath, dataDir)
-			err := r.Restart(context.Background(), "owner")
+			_, err := r.Restart(context.Background(), "owner")
 			if err == nil {
 				t.Fatal("Restart accepted a config.yaml the next start refuses")
 			}
@@ -131,7 +131,7 @@ func TestServeRestartAcceptsWhatTheNextStartAccepts(t *testing.T) {
 		setKeys(t, cfgPath, rotNewKey, rotOldKey)
 		before := settingsSnapshot(t, dataDir)
 		r, n, log, _ := srvRestarter(t, cfgPath, dataDir)
-		if err := r.Restart(context.Background(), "owner"); err != nil {
+		if _, err := r.Restart(context.Background(), "owner"); err != nil {
 			t.Fatal(err)
 		}
 		srvWaitCancels(t, n, 1)
@@ -145,7 +145,7 @@ func TestServeRestartAcceptsWhatTheNextStartAccepts(t *testing.T) {
 	t.Run("a database without a key check", func(t *testing.T) {
 		cfgPath, dataDir := cliHost(t)
 		r, n, _, _ := srvRestarter(t, cfgPath, dataDir)
-		if err := r.Restart(context.Background(), "owner"); err != nil {
+		if _, err := r.Restart(context.Background(), "owner"); err != nil {
 			t.Fatal(err)
 		}
 		srvWaitCancels(t, n, 1)
@@ -160,7 +160,7 @@ func TestServeRestartAcceptsWhatTheNextStartAccepts(t *testing.T) {
 		t.Cleanup(func() { sandboxAvailable = prev })
 		srvSetupOn(t, cfgPath)
 		r, n, _, _ := srvRestarter(t, cfgPath, dataDir)
-		if err := r.Restart(context.Background(), "owner"); err != nil {
+		if _, err := r.Restart(context.Background(), "owner"); err != nil {
 			t.Fatal(err)
 		}
 		srvWaitCancels(t, n, 1)

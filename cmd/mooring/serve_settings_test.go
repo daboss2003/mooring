@@ -378,10 +378,10 @@ func srvWaitCancels(t *testing.T, n *atomic.Int32, want int32) {
 func TestServeRestartStopsServeWithExit75(t *testing.T) {
 	cfgPath, dataDir := cliHost(t)
 	r, n, log, _ := srvRestarter(t, cfgPath, dataDir)
-	if err := r.Restart(context.Background(), "owner"); err != nil {
+	if _, err := r.Restart(context.Background(), "owner"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Restart(context.Background(), "owner"); err != nil {
+	if _, err := r.Restart(context.Background(), "owner"); err != nil {
 		t.Fatalf("a second press while the first is on its way: %v", err)
 	}
 	srvWaitCancels(t, n, 1)
@@ -416,7 +416,7 @@ func TestServeRestartRefusesAConfigThatWouldNotStart(t *testing.T) {
 		cfgPath, dataDir := cliHost(t)
 		r, n, _, _ := srvRestarter(t, cfgPath, dataDir)
 		srvAppend(t, dataDir, rotOldKey, "monitor:\n  poll_interval: -5s\n")
-		err := r.Restart(context.Background(), "owner")
+		_, err := r.Restart(context.Background(), "owner")
 		if err == nil || !strings.Contains(err.Error(), "monitor.poll_interval") || !strings.Contains(err.Error(), "would not start") {
 			t.Fatalf("err %v", err)
 		}
@@ -429,7 +429,7 @@ func TestServeRestartRefusesAConfigThatWouldNotStart(t *testing.T) {
 		cfgPath, dataDir := cliHost(t)
 		r, n, _, _ := srvRestarter(t, cfgPath, dataDir)
 		srvEdit(t, cfgPath, func(s string) string { return s + "no_such_key: 1\n" })
-		if err := r.Restart(context.Background(), "owner"); err == nil {
+		if _, err := r.Restart(context.Background(), "owner"); err == nil {
 			t.Fatal("a refused config.yaml restarted")
 		}
 		srvWaitCancels(t, n, 0)
@@ -440,7 +440,7 @@ func TestServeRestartRefusesAConfigThatWouldNotStart(t *testing.T) {
 		srvAppend(t, dataDir, rotOldKey, srvACMEDoc)
 		r, n, _, _ := srvRestarter(t, cfgPath, dataDir)
 		srvTamper(t, dataDir)
-		err := r.Restart(context.Background(), "owner")
+		_, err := r.Restart(context.Background(), "owner")
 		if err == nil || !strings.Contains(err.Error(), "integrity check") {
 			t.Fatalf("err %v", err)
 		}
@@ -451,7 +451,7 @@ func TestServeRestartRefusesAConfigThatWouldNotStart(t *testing.T) {
 		srvAppend(t, dataDir, rotOldKey, "monitor:\n  poll_interval: 45s\n")
 		r, n, log, _ := srvRestarter(t, cfgPath, dataDir)
 		srvTamper(t, dataDir)
-		if err := r.Restart(context.Background(), "owner"); err != nil {
+		if _, err := r.Restart(context.Background(), "owner"); err != nil {
 			t.Fatalf("the service starts on config.yaml and the defaults alone: %v", err)
 		}
 		srvWaitCancels(t, n, 1)

@@ -197,10 +197,18 @@ type SettingsDeps struct {
 	// Tampered: the newest stored version failed its integrity check at start, so the service runs on
 	// config.yaml and the defaults alone (banner; saves refused until it is resolved with the CLI).
 	Tampered bool
+	// SignedByLeaked reports whether stored version id, which fails its check on Store, is signed with
+	// encryption_key_previous declared leaked (key change after a leak): the banner and the history say
+	// so and how to accept it. unfinished (with leaked): the key change is not complete, so every
+	// settings restore is refused until it is, and the words say to set the keys in config.yaml first.
+	// nil: the integrity failure's words.
+	SignedByLeaked func(ctx context.Context, id int64) (leaked, unfinished bool, err error)
 	// Restart stops the service so that systemd starts it again (exit status settingsstore.ExitRestart).
 	// It first checks the effective config (config.yaml + the newest stored settings) and returns an
-	// error, doing nothing, if the service would not start with it. nil: no Restart button.
-	Restart func(ctx context.Context, actor string) error
+	// error, doing nothing, if the service would not start with it. notes are what the check found that
+	// the start goes ahead with (stored settings it won't use, a Caddy build it will refuse): the
+	// Restarting page shows them. nil: no Restart button.
+	Restart func(ctx context.Context, actor string) (notes []string, err error)
 	// ApplyLive receives the new effective config after a save or restore that changed a key whose
 	// Apply is SettingLive or SettingRevokeLive, for the parts outside web (the retention runner, the
 	// catch-all closure). nil: nothing outside web is told.

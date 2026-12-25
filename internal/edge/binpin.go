@@ -64,6 +64,8 @@ const (
 	RefusedNotRecorded     = "its SHA-256 is not in the record of builds Mooring installed (bin/caddy.sums)"
 	RefusedNoRecord        = "the record of builds Mooring installed (bin/caddy.sums) is missing"
 	RefusedRecordForged    = "the record of builds Mooring installed (bin/caddy.sums) was not written with this server's encryption_key"
+	RefusedRecordLeakedKey = "the record of builds Mooring installed (bin/caddy.sums) was made with a key declared leaked (encryption_key_previous) and is no longer trusted"
+	RefusedRecordNextKey   = "the record of builds Mooring installed (bin/caddy.sums) was recorded under the encryption_key the next restart uses"
 	RefusedRecordMalformed = "the record of builds Mooring installed (bin/caddy.sums) is not a valid record"
 	RefusedNotRegular      = "it is not a regular, non-empty, executable file (a symlink is refused)"
 	RefusedWritable        = "it is writable by its group or by everyone"
@@ -76,6 +78,11 @@ var (
 	errSumsMalformed = errors.New("edge: the Caddy build record is not in its exact format")
 	errSumsForged    = errors.New("edge: the Caddy build record's mac was made with another key")
 )
+
+// ErrRecordNextKey: an install through a pin whose record verifies only under BinPinOptions.NextKey (between
+// `mooring setup` after a change of encryption_key and the restart that loads it). Nothing was installed or
+// recorded; an install works again once Mooring runs with that key.
+var ErrRecordNextKey = errors.New("edge: the Caddy build record was recorded under the encryption_key the next restart uses; no build is installed until Mooring restarts")
 
 // deriveCaddySumsKey derives the record's mac key from the master key the way DeriveLBCookieSecret
 // derives the edge's cookie secret: HMAC-SHA256(master, label).
@@ -234,7 +241,15 @@ type BinPinOptions struct {
 	DataDir     string // the owned build is <DataDir>/bin/caddy
 	Key         []byte // the master key (encryption_key, decoded): 32 bytes
 	PreviousKey []byte // encryption_key_previous, decoded; nil when not set
-	Log         *slog.Logger
+	// LeakedKey is a key declared leaked (encryption_key_previous after a leak), decoded; nil when none. It
+	// only names why a record is refused (RefusedRecordLeakedKey): a record it made never verifies.
+	LeakedKey []byte
+	// NextKey, when set, gives the key the next start of the service will run with (config.yaml's
+	// encryption_key as it is now), or nil. It is asked only for a record that no other key verifies, and
+	// only names the refusal of a build a record it made lists (RefusedRecordNextKey); a file that record
+	// does not list is RefusedNotRecorded. Every file is refused until the pin is made with that key.
+	NextKey func() []byte
+	Log     *slog.Logger
 	// OnRefused runs once for each distinct refused file (digest and reason) at bin/caddy, and again for
 	// the same file only after OnCleared. OnCleared runs when, after a refusal, bin/caddy is a recorded
 	// build again or is gone. Both run on one goroutine, in order, never on the caller of Resolve.
@@ -246,6 +261,8 @@ type BinPinOptions struct {
 type BinPin struct {
 	dataDir   string
 	keys      [][]byte // record mac keys: [0] the current key's, [1] the previous key's
+	leaked    []byte   // the mac key of a key declared leaked: names a refusal, never accepts
+	nextKey   func() []byte
 	log       *slog.Logger
 	onRefused func(BinRefusal)
 	onCleared func()
@@ -278,7 +295,7 @@ func NewBinPin(opt BinPinOptions) (*BinPin, error) {
 	if len(opt.Key) != 32 {
 		return nil, errors.New("edge: the Caddy build record needs the 32-byte encryption_key")
 	}
-	p := &BinPin{dataDir: opt.DataDir, keys: [][]byte{deriveCaddySumsKey(opt.Key)}, log: opt.Log,
+	p := &BinPin{dataDir: opt.DataDir, keys: [][]byte{deriveCaddySumsKey(opt.Key)}, nextKey: opt.NextKey, log: opt.Log,
 		onRefused: opt.OnRefused, onCleared: opt.OnCleared, settle: 2 * time.Second,
 		cache: map[string]hashEntry{}, reported: map[string]bool{}}
 	if opt.PreviousKey != nil {
@@ -286,6 +303,12 @@ func NewBinPin(opt BinPinOptions) (*BinPin, error) {
 			return nil, errors.New("edge: encryption_key_previous must be 32 bytes")
 		}
 		p.keys = append(p.keys, deriveCaddySumsKey(opt.PreviousKey))
+	}
+	if opt.LeakedKey != nil {
+		if len(opt.LeakedKey) != 32 {
+			return nil, errors.New("edge: a key declared leaked must be 32 bytes")
+		}
+		p.leaked = deriveCaddySumsKey(opt.LeakedKey)
 	}
 	if p.log == nil {
 		p.log = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -327,8 +350,8 @@ func (p *BinPin) Status() BinStatus {
 	st := BinStatus{Path: owned}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	sums, recReason := p.loadRecord()
-	present, digest, reason := p.verdict(ownedCaddyRel, sums, recReason)
+	sums, next, recReason := p.loadRecord()
+	present, digest, reason := p.verdict(ownedCaddyRel, sums, next, recReason)
 	switch {
 	case !present:
 		st.State = BinNotInstalled
@@ -336,7 +359,7 @@ func (p *BinPin) Status() BinStatus {
 		st.State, st.Digest, st.Using = BinVerified, digest, owned
 	default:
 		st.State, st.Digest, st.Reason = BinRefused, digest, reason
-		if ok, _, why := p.verdict(ownedCaddyBakRel, sums, recReason); ok && why == "" {
+		if ok, _, why := p.verdict(ownedCaddyBakRel, sums, next, recReason); ok && why == "" {
 			st.Using = filepath.Join(p.dataDir, ownedCaddyBakRel)
 		}
 	}
@@ -356,13 +379,31 @@ func (p *BinPin) Status() BinStatus {
 	if key := st.Reason + "\x00" + st.Digest; !p.reported[key] {
 		p.reported[key] = true
 		r := BinRefusal{Path: owned, Digest: st.Digest, Reason: st.Reason, Using: st.Using}
-		p.log.Warn("edge: refusing to run the file at the Mooring-owned Caddy build's path", "path", owned,
-			"sha256", st.Digest, "reason", st.Reason, "using", st.Using)
+		if st.Reason == RefusedRecordNextKey {
+			// Intentional: Info, not Warn, for a refusal all the same: `mooring setup` recorded this build
+			// under the key config.yaml holds now, and it runs once Mooring restarts with that key.
+			p.log.Info("edge: not running the file at the Mooring-owned Caddy build's path until Mooring restarts: it was recorded under the encryption_key the next restart uses",
+				"path", owned, "sha256", st.Digest, "using", st.Using)
+		} else {
+			p.log.Warn("edge: refusing to run the file at the Mooring-owned Caddy build's path", "path", owned,
+				"sha256", st.Digest, "reason", st.Reason, "using", st.Using)
+		}
 		if p.onRefused != nil {
 			p.enqueue(func() { p.onRefused(r) })
 		}
 	}
 	return st
+}
+
+// RecordRefusal is why the record of installed builds verifies under none of the pin's keys (one of the
+// RefusedRecord* texts, or RefusedNoRecord); "" when it verifies. It reads the record only: no file in
+// bin/ is hashed, and nothing is logged, reported (OnRefused) or written. A nil pin: "".
+func (p *BinPin) RecordRefusal() string {
+	if p == nil {
+		return ""
+	}
+	_, _, _, reason := p.readRecord()
+	return reason
 }
 
 // enqueue hands f to the hook goroutine. Caller holds p.mu.
@@ -399,52 +440,76 @@ func (p *BinPin) waitHooks() {
 	p.mu.Unlock()
 }
 
-// loadRecord reads the record: its digests, or the reason nothing verifies. Never cached: it is under
-// maxCaddySumsSize, and another process (`mooring setup`) may have replaced it.
-func (p *BinPin) loadRecord() (sums map[string]bool, reason string) {
-	list, _, reason := p.readRecord()
+// loadRecord reads the record: its digests, or the reason nothing verifies. next holds the digests of a
+// record only NextKey verifies (reason RefusedRecordNextKey): they never make a file a recorded build.
+// Never cached: it is under maxCaddySumsSize, and another process (`mooring setup`) may have replaced it.
+func (p *BinPin) loadRecord() (sums, next map[string]bool, reason string) {
+	list, _, nextList, reason := p.readRecord()
+	set := func(l []string) map[string]bool {
+		m := make(map[string]bool, len(l))
+		for _, s := range l {
+			m[s] = true
+		}
+		return m
+	}
 	if reason != "" {
-		return nil, reason
+		return nil, set(nextList), reason
 	}
-	sums = make(map[string]bool, len(list))
-	for _, s := range list {
-		sums[s] = true
-	}
-	return sums, ""
+	return set(list), nil, ""
 }
 
-func (p *BinPin) readRecord() (sums []string, keyIdx int, reason string) {
+// readRecord reads the record: its digests and the index in p.keys of the key that verifies it, or the
+// reason none does. next is the record's digests when only NextKey verifies it (RefusedRecordNextKey);
+// nil otherwise.
+func (p *BinPin) readRecord() (sums []string, keyIdx int, next []string, reason string) {
 	f, err := openNoFollow(CaddySumsPath(p.dataDir))
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, 0, RefusedNoRecord
+		return nil, 0, nil, RefusedNoRecord
 	}
 	if err != nil {
-		return nil, 0, RefusedRecordMalformed // a symlink, or unreadable
+		return nil, 0, nil, RefusedRecordMalformed // a symlink, or unreadable
 	}
 	defer f.Close()
 	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
-		return nil, 0, RefusedRecordMalformed
+		return nil, 0, nil, RefusedRecordMalformed
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxCaddySumsSize+1))
 	if err != nil {
-		return nil, 0, RefusedRecordMalformed
+		return nil, 0, nil, RefusedRecordMalformed
 	}
 	sums, keyIdx, err = parseCaddySums(b, p.keys)
 	switch {
 	case errors.Is(err, errSumsForged):
-		return nil, 0, RefusedRecordForged
+		if p.leaked != nil {
+			if _, _, lerr := parseCaddySums(b, [][]byte{p.leaked}); lerr == nil {
+				return nil, 0, nil, RefusedRecordLeakedKey
+			}
+		}
+		if p.nextKey != nil {
+			if k := p.nextKey(); len(k) == 32 {
+				if list, _, nerr := parseCaddySums(b, [][]byte{deriveCaddySumsKey(k)}); nerr == nil {
+					return nil, 0, list, RefusedRecordNextKey
+				}
+			}
+		}
+		return nil, 0, nil, RefusedRecordForged
 	case err != nil:
-		return nil, 0, RefusedRecordMalformed
+		return nil, 0, nil, RefusedRecordMalformed
 	}
-	return sums, keyIdx, ""
+	return sums, keyIdx, nil, ""
 }
 
 // verdict checks the file at rel (bin/caddy or bin/caddy.bak) against the record. present=false: no
-// file. reason "" = a recorded build; otherwise why it is refused. Caller holds p.mu.
-func (p *BinPin) verdict(rel string, sums map[string]bool, recReason string) (present bool, digest, reason string) {
+// file. reason "" = a recorded build; otherwise why it is refused. A record only NextKey verifies
+// (recReason RefusedRecordNextKey, its digests in next) refuses every file: one it lists with that
+// reason, any other as not recorded. Caller holds p.mu.
+func (p *BinPin) verdict(rel string, sums, next map[string]bool, recReason string) (present bool, digest, reason string) {
 	digest, reason, present = p.inspect(rel)
 	if !present || reason != "" {
 		return present, digest, reason
+	}
+	if recReason == RefusedRecordNextKey && !next[digest] {
+		return true, digest, RefusedNotRecorded
 	}
 	if recReason != "" {
 		return true, digest, recReason
@@ -533,6 +598,8 @@ func (p *BinPin) inspect(rel string) (digest, reason string, present bool) {
 //     the current key;
 //   - one that verifies under neither, or is malformed: left alone. Every file in bin/ is refused until
 //     an install (`sudo mooring setup`, the DNS plugin install) writes a new record;
+//   - one that verifies only under NextKey: left alone, and every file in bin/ is refused until Mooring
+//     restarts with that key; an install through this pin is refused meanwhile;
 //   - no record, and marker says the installation never had one: the builds found at bin/caddy and
 //     bin/caddy.bak (installed before records existed) are recorded, once, and logged;
 //   - no record, and the marker is set, unreadable or nil: nothing is recorded (the record was deleted).
@@ -558,7 +625,7 @@ func (p *BinPin) Init(ctx context.Context, marker AdoptionMarker) error {
 		return err
 	}
 	defer unlock()
-	sums, keyIdx, reason := p.readRecord()
+	sums, keyIdx, _, reason := p.readRecord()
 	switch reason {
 	case "":
 		if keyIdx != 0 {
@@ -568,6 +635,9 @@ func (p *BinPin) Init(ctx context.Context, marker AdoptionMarker) error {
 			p.log.Info("edge: the Caddy build record was made with encryption_key_previous; wrote it again with encryption_key",
 				"path", CaddySumsPath(p.dataDir))
 		}
+	case RefusedRecordNextKey:
+		p.log.Info("edge: the Caddy build record was recorded under the encryption_key the next restart uses; the files in the bin directory are not run until Mooring restarts",
+			"path", CaddySumsPath(p.dataDir))
 	case RefusedNoRecord:
 		if marker == nil {
 			return nil
@@ -628,7 +698,13 @@ func (p *BinPin) recordInstall(root *os.Root, tmp, digest string, owner *Owner) 
 	if !downloadIntact(root, tmp, digest) {
 		return false, errDownloadChanged
 	}
-	sums, _ := p.loadRecord() // no valid record: nothing on disk is carried over
+	sums, _, why := p.loadRecord() // no valid record: nothing on disk is carried over
+	if why == RefusedRecordNextKey {
+		// Intentional: refused, not written over under this process's key. `mooring setup` recorded the
+		// build in place under the key the next start runs with; a record under the key in use now would
+		// be refused after that restart (and is, when that key is declared leaked).
+		return false, ErrRecordNextKey
+	}
 	keep := []string{digest}
 	if cur, ok := hashInRoot(root, ownedCaddyRel); ok && sums[cur] {
 		keep, keepCurrent = append(keep, cur), true
@@ -645,7 +721,7 @@ func (p *BinPin) recordInstall(root *os.Root, tmp, digest string, owner *Owner) 
 
 // recordedIn reports whether the file at rel is a build in the record.
 func (p *BinPin) recordedIn(root *os.Root, rel string) bool {
-	sums, _ := p.loadRecord()
+	sums, _, _ := p.loadRecord()
 	d, ok := hashInRoot(root, rel)
 	return ok && sums[d]
 }

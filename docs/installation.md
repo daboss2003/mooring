@@ -881,7 +881,8 @@ Check: `mooring version` prints the new version and `systemctl is-active mooring
 What the upgrade does:
 
 - The service stays enabled. The installer restarts it on the new version. Apps keep running.
-- Before the restart the new version checks `/etc/mooring/config.yaml`. When it refuses the file,
+- Before the restart the new version checks `/etc/mooring/config.yaml` and its keys
+  ([Keys and the database](./config-editing.md#keys-and-the-database)). When it refuses them,
   the service is not restarted and the installer prints
   `mooring: NOT restarted. This version refuses /etc/mooring/config.yaml:` with what to fix. A
   service that was running keeps running on the previous version.

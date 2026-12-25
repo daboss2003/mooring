@@ -66,7 +66,7 @@ func anyOSEdge(t *testing.T) {
 
 // start is the service's start: the guard, with the settings row as the adoption marker.
 func (r *caddyPinRig) start() *edge.BinPin {
-	return serveCaddyPin(context.Background(), r.cfg, edge.NewSettingsAdoptionMarker(r.db), r.alerts, r.log)
+	return serveCaddyPin(context.Background(), r.cfg, cfgPrevious(r.cfg), edge.NewSettingsAdoptionMarker(r.db), r.alerts, r.log)
 }
 
 func (r *caddyPinRig) rows() []caddyAlertRow {
@@ -249,7 +249,7 @@ func TestServeCaddyPinKeepsTheGuardWhenInitFails(t *testing.T) {
 	anyOSEdge(t)
 	fakeCaddy(t, r.owned, "v2.11.2 h1:x") // installed before records existed; no record
 	m := &failingMarker{}
-	pin := serveCaddyPin(context.Background(), r.cfg, m, r.alerts, r.log)
+	pin := serveCaddyPin(context.Background(), r.cfg, cfgPrevious(r.cfg), m, r.alerts, r.log)
 	if pin == nil {
 		t.Fatal("an Init error must not drop the guard")
 	}
@@ -449,4 +449,16 @@ func TestServeCaddyWiringGoesThroughTheGuard(t *testing.T) {
 			t.Errorf("cmd_serve.go lacks %q", want)
 		}
 	}
+}
+
+// cfgPrevious is cfg's encryption_key_previous, decoded; nil when it is not set or doesn't decode.
+func cfgPrevious(cfg *config.Config) []byte {
+	if cfg == nil || cfg.EncryptionKeyPrevious == "" {
+		return nil
+	}
+	prev, err := config.DecodeKey(cfg.EncryptionKeyPrevious)
+	if err != nil {
+		return nil
+	}
+	return prev
 }

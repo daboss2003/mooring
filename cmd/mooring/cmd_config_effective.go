@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,7 +13,9 @@ import (
 	"strings"
 
 	"github.com/daboss2003/mooring/internal/config"
+	"github.com/daboss2003/mooring/internal/secret"
 	"github.com/daboss2003/mooring/internal/settingsstore"
+	"github.com/daboss2003/mooring/internal/store"
 	"github.com/daboss2003/mooring/internal/yamldiag"
 )
 
@@ -24,10 +27,15 @@ import (
 // Fixed texts about the stored settings, shared by doctor, `config check`, `config edit` and setup.
 const (
 	settingsTamperedText = "the stored settings fail their integrity check"
+	// settingsLeakedNote is settingsSummary.Note of a tampered version that verifies only under
+	// encryption_key_previous, declared leaked.
+	settingsLeakedNote = "signed with encryption_key_previous, which is declared leaked"
 	// settingsRecoverFix is what to do about stored settings that fail their check or are refused.
 	settingsRecoverFix = "sudo mooring settings verify, then sudo mooring settings restore ID (a version that verifies) or sudo mooring settings reset"
 	// settingsSetHow is how a key of the dashboard settings is changed.
 	settingsSetHow = "Settings page / sudo mooring settings set"
+	// settingsNotMigratedText is settingsSummary.Note of a database that was never migrated (state no_table).
+	settingsNotMigratedText = "the database has not been set up yet; the service sets it up at its next start"
 	// settingsKeyMismatchText and settingsKeyMismatchFix are about an encryption_key that doesn't open
 	// the database's key check: the stored settings can't be checked with it, and serve refuses it.
 	settingsKeyMismatchText = "the configured encryption_key does not open this database's key check"
@@ -98,27 +106,210 @@ func missingKeysFix(st settingsState, missing []string) string {
 	return set + ", or " + all + ": sudo mooring settings set " + strings.Join(pairs, " ") + " (or sudo mooring settings import FILE)"
 }
 
+// startKeysRead is what serve's key start reads before it writes anything (serveKeyStart), read
+// read-only by readStartKeys: what the database records about the keys, then the key check under the
+// configured keys, then, when the keys look swapped, the stored values (previousHolds).
+type startKeysRead struct {
+	ks    keyState // empty (no record, no key listed) when ksErr is set
+	ksErr error    // the key-change record or the list of keys declared leaked can't be read or is corrupt
+	// res is checkSentinel's result under the configured keys; sentinelAbsent when resErr is set, so only
+	// a key check encryption_key opens can make keys swapped (keysSwappedRefusal).
+	res    sentinelResult
+	resErr error // errKeyMismatch: neither key opens the key check; else it can't be read
+	// prevHolds is previousHolds' answer, read only when ksErr and resErr are nil; holdsErr: that read
+	// failed.
+	prevHolds bool
+	holdsErr  error
+}
+
+// readStartKeys reads what serve's key start reads of the database at dbPath with file's keys cur and prev
+// (nil when not set), read-only: it never creates, migrates or writes the database. The record and the
+// key check are both read even when one fails. err: the database can't be opened (wrapping
+// fs.ErrNotExist when it doesn't exist, fs.ErrPermission when this user may not read it).
+//
+// A database that was never set up (store.Migrated: no schema version and none of Mooring's tables; 0
+// bytes, say) records nothing and has no key check: serve's store.Open migrates it from the start, before
+// its key start. One with Mooring's tables but without the settings table fails the reads, as serve fails
+// on it (at store.Open when its schema version is gone too).
+func readStartKeys(ctx context.Context, file *config.Config, dbPath string, cur, prev []byte) (startKeysRead, error) {
+	c, err := secret.NewCipher(cur, prev)
+	if err != nil {
+		return startKeysRead{}, err
+	}
+	var r startKeysRead
+	err = cliSettingsReadOnly(ctx, dbPath, func(db *store.DB) error {
+		r = startKeysRead{ks: keyState{leaked: leakedKeys{}}, res: sentinelAbsent}
+		var one int
+		switch err := db.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'`).Scan(&one); {
+		case errors.Is(err, sql.ErrNoRows):
+			migrated, merr := store.Migrated(ctx, db.DB)
+			if merr != nil {
+				r.ksErr, r.resErr = merr, merr
+				return nil
+			}
+			if !migrated {
+				return nil
+			}
+			// Intentional: a migrated database without the table (dropped by a database writer) goes on to
+			// the reads below, which fail on it as serve's do.
+		case err != nil:
+			r.ksErr, r.resErr = err, err
+			return nil
+		}
+		if ks, err := readKeyState(db); err != nil {
+			r.ksErr = err
+		} else {
+			r.ks = ks
+		}
+		if res, err := checkSentinel(c, db); err != nil {
+			r.resErr = err
+		} else {
+			r.res = res
+		}
+		if r.ksErr == nil && r.resErr == nil {
+			r.prevHolds, r.holdsErr = previousHolds(ctx, file, db, r.ks, cur, prev, r.res)
+		}
+		return nil
+	})
+	return r, err
+}
+
+// keysUnreadError is startKeysCheck's unread when the database opened but what serve's key start reads of
+// it can't be: the key-change record or the list of keys declared leaked, the key check, or (values) the
+// stored values when the keys look swapped. serve fails on it before it reads the dashboard settings.
+type keysUnreadError struct {
+	err    error
+	values bool // the stored values could not be read (previousHolds)
+}
+
+func (e keysUnreadError) Error() string { return e.err.Error() }
+func (e keysUnreadError) Unwrap() error { return e.err }
+
+// keysValuesUnreadText starts `config check`'s error when the stored values of keys that look swapped
+// can't be read.
+const keysValuesUnreadText = "the stored encrypted values can't be read to check which key they are under"
+
+// keysUnjudged is `config check`'s error when what the database records about the keys, or the stored
+// values that say whether the keys are swapped, can't be read (unread, startKeysCheck's): path was not
+// checked with it (exit 2).
+func keysUnjudged(unread error, path string) error {
+	var ku keysUnreadError
+	if errors.As(unread, &ku) && ku.values {
+		return fmt.Errorf("%s (%s): %s was not checked with these keys, and mooring will not start with them until the values can be read", keysValuesUnreadText, errorLine(unread), path)
+	}
+	return fmt.Errorf("what the database records about the keys can't be read (%s): %s was not checked with them, and mooring will not start until it can be", errorLine(unread), path)
+}
+
+// keysUnreadNote is config edit's note when what the database records about the keys can't be read
+// (err) though the dashboard settings were judged: serve fails on it.
+func keysUnreadNote(err error) string {
+	return "what the database records about the keys can't be read (" + errorLine(err) + "), so the service will not start until it can be"
+}
+
+// keysNotCheckedText starts `config check`'s note when this user can't read the database: the keys were
+// not checked the way the start checks them.
+const keysNotCheckedText = "encryption_key and encryption_key_previous were not checked against the database"
+
+// startKeysCheck is `config check`'s check of file's keys as serve's key start checks them, in serve's
+// order and read-only (readStartKeys). refused (exit 78), with serve's reason and hint: a corrupt list of
+// keys declared leaked, neither key opens the key check, then startKeyRefusal with the key check's result.
+// Without a database there is no key check: only startKeyRefusal of a database that records nothing.
+// unread: the keys were not checked, as the database or what it records about the keys can't be read
+// (wrapping fs.ErrPermission when this user may not read it; anything else fails the start too). It is a
+// keysUnreadError when the database opened.
+func startKeysCheck(ctx context.Context, file *config.Config) (refused, unread error) {
+	cur, prev, err := configKeys(file)
+	if err != nil {
+		return nil, err
+	}
+	r, err := readStartKeys(ctx, file, settingsDBPath(file), cur, prev)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return startKeyRefusal(file, keyState{leaked: leakedKeys{}}, cur, prev, sentinelAbsent, false), nil
+	case err != nil:
+		return nil, err
+	case errors.Is(r.ksErr, errLeakedKeysCorrupt):
+		return keyStartRefusal(r.ksErr, leakedListCorruptHint), nil
+	case r.ksErr != nil:
+		return nil, keysUnreadError{err: r.ksErr}
+	case errors.Is(r.resErr, errKeyMismatch):
+		return keyStartRefusal(r.resErr, keyMismatchHint(prev != nil)), nil
+	case r.resErr != nil:
+		return nil, keysUnreadError{err: r.resErr}
+	case r.holdsErr != nil:
+		return nil, keysUnreadError{err: r.holdsErr, values: true}
+	}
+	return startKeyRefusal(file, r.ks, cur, prev, r.res, r.prevHolds), nil
+}
+
+// keysDenied reports that startKeysCheck could not read the database for want of permission (a user other
+// than root and the service's).
+func keysDenied(unread error) bool { return errors.Is(unread, fs.ErrPermission) }
+
+// splitKeyRefusal is a refusal in keyStartRefusal's form as a problem's message and hint.
+func splitKeyRefusal(err error) (msg, hint string) {
+	msg, hint, _ = strings.Cut(err.Error(), ". To fix: ")
+	return msg, hint
+}
+
 // readSettingsReadOnly reads the newest stored dashboard settings of the installation file describes
 // (its data_dir and keys) read-only, exactly as loadEffectiveReadOnly does for the file at a path: it
 // never creates, migrates or writes the database. config edit judges an edited copy before it is at
-// the config path.
+// the config path. It also sets KeyRefused when serve would refuse file's keys after its key check
+// (startKeyRefusal with the key check's result, read like the rest by readStartKeys: an unfinished key
+// change they are not the two of, an encryption_key declared leaked, keys swapped), with or without a
+// database.
 func readSettingsReadOnly(ctx context.Context, file *config.Config) settingsState {
 	var st settingsState
 	dbPath := settingsDBPath(file)
+	cur, prev, kerr := configKeys(file)
 	switch _, serr := os.Stat(dbPath); {
 	case errors.Is(serr, fs.ErrNotExist):
 		st.NoDB = true
+		if kerr == nil {
+			st.KeyRefused = startKeyRefusal(file, keyState{leaked: leakedKeys{}}, cur, prev, sentinelAbsent, false)
+		}
 	case serr != nil:
 		st.ReadErr = serr
 	default:
-		cur, prev, kerr := configKeys(file)
 		if kerr != nil {
 			st.ReadErr = kerr
 			break
 		}
-		v, rerr := settingsstore.ReadLatest(ctx, dbPath, cur, prev)
+		r, rerr := readStartKeys(ctx, file, dbPath, cur, prev)
+		if rerr != nil {
+			st.ReadErr = rerr
+			break
+		}
+		ks := r.ks
+		switch {
+		case r.ksErr != nil && prev != nil:
+			// A record or list that can't be read is a read failure: which key to trust is not known.
+			st.ReadErr = r.ksErr
+		case r.ksErr != nil:
+			// Without encryption_key_previous it leaves nothing to trust but encryption_key: the settings are
+			// judged with it, and config edit's note says the start fails on it.
+			st.KeysErr = r.ksErr
+		case r.resErr != nil && !errors.Is(r.resErr, errKeyMismatch) && prev != nil:
+			// A key check that can't be read is a read failure too: whether the keys are swapped is not known.
+			st.ReadErr = r.resErr
+		case r.holdsErr != nil:
+			// The stored values of keys that look swapped can't be read: whether they are is not known.
+			st.ReadErr = r.holdsErr
+		default:
+			// Intentional: also when neither key opens the key check. serve's first refusal is then the
+			// key mismatch, which config edit only notes (tamperedEditNote); the file is still refused,
+			// for the next reason serve has.
+			st.KeyRefused = startKeyRefusal(file, ks, cur, prev, r.res, r.prevHolds)
+		}
+		if st.ReadErr != nil {
+			break
+		}
+		sigPrev := signaturePrevious(file, ks, prev)
+		v, rerr := settingsstore.ReadLatest(ctx, dbPath, cur, sigPrev)
 		st.record(v, rerr)
 		st.checkKey(ctx, file)
+		st.checkLeaked(ctx, file, dbPath, sigPrev)
 	}
 	return st
 }
@@ -154,7 +345,7 @@ const (
 	settingsApplied  = "applied"     // a valid version is in the effective config
 	settingsNone     = "none"        // the database has no version
 	settingsNoDB     = "no_database" // there is no database yet
-	settingsNoTable  = "no_table"    // the database is from before v0.37.0
+	settingsNoTable  = "no_table"    // the database is from before v0.37.0, or was never migrated (Note)
 	settingsTampered = "tampered"    // the newest version fails its check: not applied
 	settingsUnread   = "unread"      // the settings could not be read: not judged
 	settingsRefused  = "refused"     // the newest version is not a settings document Mooring takes
@@ -180,9 +371,15 @@ func summarizeSettings(st settingsState, src config.Sources, docErr error) setti
 		return s
 	case st.Tampered:
 		s.State = settingsTampered
+		if st.Leaked {
+			s.Note = settingsLeakedNote
+		}
 		return s
 	case st.NoTable:
 		s.State = settingsNoTable
+		if st.NotMigrated {
+			s.Note = settingsNotMigratedText
+		}
 		return s
 	case st.NoDB:
 		s.State = settingsNoDB
@@ -223,10 +420,16 @@ func (s settingsSummary) text() string {
 	case settingsUnread:
 		return "the dashboard settings could not be read (" + s.Note + ")"
 	case settingsTampered:
+		if s.Note == settingsLeakedNote {
+			return settingsLeakedText(s.Version)
+		}
 		return settingsTamperedText + " (version " + strconv.FormatInt(s.Version, 10) + ")"
 	case settingsKeyMismatch:
 		return settingsKeyMismatchText + ", so the stored settings (version " + strconv.FormatInt(s.Version, 10) + ") can't be checked with it"
 	case settingsNoTable:
+		if s.Note != "" {
+			return "the database has no settings yet (" + s.Note + ")"
+		}
 		return "the database has no settings yet (from before v0.37.0)"
 	case settingsNoDB:
 		return "no dashboard settings (there is no database yet)"
@@ -265,17 +468,25 @@ func (s settingsSummary) checkLine() string {
 	case settingsNoDB:
 		return lead + "none (there is no database yet)"
 	case settingsNoTable:
+		if s.Note != "" {
+			return lead + "none (" + s.Note + ")"
+		}
 		return lead + "none (the database is from before v0.37.0)"
 	}
 	return ""
 }
 
-// tamperedCheckNote is what `config check` says about stored settings that fail their check (or
-// can't be checked with the configured key). fileRefused: config.yaml alone is refused too, for want
-// of the keys missing (settingsMissingKeys).
+// tamperedCheckNote is what `config check` says about stored settings that fail their check.
+// fileRefused: config.yaml alone is refused too, for want of the keys missing (settingsMissingKeys). A key
+// that doesn't open the key check is refused before the settings are read (startKeysCheck), so it has no
+// words here.
 func tamperedCheckNote(st settingsState, fileRefused bool, missing []string) string {
-	if st.KeyMismatch {
-		return settingsKeyMismatchText + ", so the stored settings (" + settingsVersionText(st) + ") can't be checked with it; the service will not start with this key (to fix: " + settingsKeyMismatchFix + ")"
+	if st.Leaked {
+		fix := settingsLeakedAcceptWhen(st.Version.ID, st.Unfinished)
+		if fileRefused {
+			fix = "set the missing keys in config.yaml" + cliSettingsKeysNote(missing) + "; then " + fix
+		}
+		return settingsLeakedText(st.Version.ID) + ", so the service would run on config.yaml and the defaults (to fix: " + fix + ")"
 	}
 	fix := settingsRecoverFix
 	if fileRefused {

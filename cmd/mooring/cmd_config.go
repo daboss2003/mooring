@@ -192,6 +192,8 @@ type configCheckReport struct {
 	RejectedEdit string `json:"rejected_edit,omitempty"`
 	// Settings is what the stored dashboard settings added to the file (v0.37.0).
 	Settings settingsSummary `json:"settings"`
+	// KeysNote says the keys were not checked against the database (this user can't read it).
+	KeysNote string `json:"keys_note,omitempty"`
 }
 
 type configCheckCert struct {
@@ -301,6 +303,22 @@ func runConfigCheck(args []string, env configCheckEnv) error {
 		return &exitError{code: config.ExitInvalid, err: verr, printed: true}
 	}
 
+	// The keys, as serve's key start checks them, before it reads the stored settings (owner decision
+	// 2026-12-25): read-only, with serve's reason and hint. What could not be read is judged below.
+	keysRefused, keysUnread := startKeysCheck(context.Background(), cfg)
+	if keysRefused != nil {
+		switch {
+		case *quiet:
+		case *asJSON:
+			msg, hint := splitKeyRefusal(keysRefused)
+			fmt.Fprintf(env.stdout, "%s\n", refusalJSON(*path, errors.New(msg), hint))
+		default:
+			fmt.Fprintln(env.stderr, keysRefused)
+			fmt.Fprintf(env.stderr, refusedLine, *path)
+		}
+		return &exitError{code: config.ExitInvalid, err: keysRefused, printed: true}
+	}
+
 	// The effective phase (v0.37.0): the file with the newest stored dashboard settings, as the
 	// service starts and reloads with them. They are read read-only.
 	effective := env.effective
@@ -309,9 +327,15 @@ func runConfigCheck(args []string, env configCheckEnv) error {
 	}
 	ecfg, src, st, raw, eerr := effective(context.Background(), *path)
 	var withoutSettings error // st.ReadErr: the file alone's refusal, which the settings may lift
+	var keysRead keysUnreadError
 	switch {
 	case eerr != nil && configUnreadable(eerr):
 		return unjudged(eerr) // the file went away (or became unreadable) between the two reads
+	case errors.As(keysUnread, &keysRead) && !keysDenied(keysUnread):
+		// Before the settings' read failure: the database opened, and serve's key start fails on what it
+		// records about the keys before it reads the settings (with encryption_key_previous set, the
+		// settings read fails on the same key-change record).
+		return unjudged(keysUnjudged(keysUnread, *path))
 	case st.ReadErr != nil && !settingsDenied(st):
 		// Not judged (exit 2, like a file that can't be read): the service would not start or reload
 		// with settings it can't read, so the reload this guards must not go ahead.
@@ -323,6 +347,17 @@ func runConfigCheck(args []string, env configCheckEnv) error {
 		// the service, which reads them.
 		withoutSettings = eerr
 		ecfg, src, eerr = cfg, nil, nil
+	}
+	// After the settings' read failure, which a database that can't be opened at all gets first.
+	var keysNote string
+	switch {
+	case keysDenied(keysUnread):
+		// Intentional: not judged, but not a refusal either, like stored settings this user may not read:
+		// the check that guards a reload (the unit's ExecReload) runs as the service, which reads them.
+		keysNote = keysNotCheckedText + " (" + errorLine(keysUnread) + "); to check them: " + checkCommand
+	case keysUnread != nil:
+		// Not judged (exit 2): the start fails on it too.
+		return unjudged(keysUnjudged(keysUnread, *path))
 	}
 	var docErr error
 	if errors.Is(eerr, config.ErrDocument) {
@@ -390,7 +425,7 @@ func runConfigCheck(args []string, env configCheckEnv) error {
 		return nil
 	}
 
-	rep := configCheckReport{OK: true, File: *path, Warnings: append([]string{}, cfg.LoadWarnings...), CertHostnames: []configCheckCert{}, Settings: sum}
+	rep := configCheckReport{OK: true, File: *path, Warnings: append([]string{}, cfg.LoadWarnings...), CertHostnames: []configCheckCert{}, Settings: sum, KeysNote: keysNote}
 	for _, n := range cfg.CertHostnames() {
 		rep.CertHostnames = append(rep.CertHostnames, configCheckCert{Host: n.Host, Why: n.Why})
 	}
@@ -446,6 +481,9 @@ func runConfigCheck(args []string, env configCheckEnv) error {
 				fmt.Fprintf(w, "  %s\n", line)
 			}
 		}
+	}
+	if keysNote != "" {
+		fmt.Fprintf(w, "note: %s\n", keysNote)
 	}
 	for _, x := range rep.Warnings {
 		fmt.Fprintf(w, "warning: %s\n", x)

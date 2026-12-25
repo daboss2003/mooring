@@ -75,6 +75,25 @@ func (s *Server) restartBlockers() []string {
 type settingsRestartState struct {
 	mu        sync.Mutex // one restart request at a time
 	requested bool       // Restart returned nil: the service is stopping
+	notes     []string   // what the check found that the start goes ahead with (Restart's notes)
+}
+
+// renderSettingsRestarting is the Restarting page. With notes it lists them and stays open (no reload
+// after 10 s), so they can be read; without, it opens the settings again by itself.
+func (s *Server) renderSettingsRestarting(w http.ResponseWriter, r *http.Request, status int, notes []string) {
+	p := &settingsPage{tmplData: tmplData{SettingsRefresh: len(notes) == 0}}
+	for _, n := range notes {
+		p.RestartNotes = append(p.RestartNotes, restartNoteText(n))
+	}
+	s.renderSettings(w, r, status, "settings_restarting.html", "Restarting", p)
+}
+
+// restartNoteText is a note of Restart's as a sentence for the page: its first letter in upper case.
+func restartNoteText(n string) string {
+	if n != "" && n[0] >= 'a' && n[0] <= 'z' {
+		return string(n[0]-'a'+'A') + n[1:]
+	}
+	return n
 }
 
 func (s *Server) settingsRestartRefused(w http.ResponseWriter, r *http.Request, status int, msg string) {
@@ -99,8 +118,8 @@ func (s *Server) handleSettingsRestart(w http.ResponseWriter, r *http.Request) {
 	defer rs.mu.Unlock()
 	if rs.requested {
 		// Before the password check: a double submit sends the same 2FA code again, which must not
-		// count as a failed sign-in.
-		s.renderSettings(w, r, http.StatusConflict, "settings_restarting.html", "Restarting", &settingsPage{tmplData: tmplData{SettingsRefresh: true}})
+		// count as a failed sign-in. The browser shows this answer, not the first one: the notes again.
+		s.renderSettingsRestarting(w, r, http.StatusConflict, rs.notes)
 		return
 	}
 	busy := func() bool {
@@ -142,12 +161,13 @@ func (s *Server) handleSettingsRestart(w http.ResponseWriter, r *http.Request) {
 	peer := ClientIP(r.Context()).String()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), settingsRestartTimeout)
 	defer cancel()
-	if err := s.settings.Restart(ctx, actor); err != nil {
+	notes, err := s.settings.Restart(ctx, actor)
+	if err != nil {
 		_ = s.audit.Log(ctx, audit.Event{Actor: actor, IP: peer, Action: settingsstore.AuditRestart, Target: "mooring", Outcome: audit.Error, Level: audit.Security, Detail: "refused: " + err.Error()})
 		s.settingsRestartRefused(w, r, http.StatusConflict, "Mooring was not restarted: "+err.Error())
 		return
 	}
-	rs.requested = true
+	rs.requested, rs.notes = true, notes
 	_ = s.audit.Log(ctx, audit.Event{Actor: actor, IP: peer, Action: settingsstore.AuditRestart, Target: "mooring", Outcome: audit.OK, Level: audit.Security, Detail: "restart requested from the dashboard"})
-	s.renderSettings(w, r, http.StatusOK, "settings_restarting.html", "Restarting", &settingsPage{tmplData: tmplData{SettingsRefresh: true}})
+	s.renderSettingsRestarting(w, r, http.StatusOK, notes)
 }

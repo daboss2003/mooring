@@ -244,7 +244,41 @@ record is protected by an HMAC keyed from `encryption_key`. Mooring does not run
 - A build installed before v0.35.0 is recorded once, the first time Mooring starts after the
   upgrade. The log has `edge: recorded the Caddy build installed before this release`.
 - After `encryption_key` is rotated with `encryption_key_previous` set, Mooring rewrites the record
-  under the new key at its next start.
+  under the new key at its next start, unless `encryption_key_previous` is declared leaked.
+- While `encryption_key_previous` is declared leaked
+  ([After a leak of the master key](./backup-and-recovery.md#after-a-leak-of-the-master-key)), a
+  record made with it is refused with
+  `the record of builds Mooring installed (bin/caddy.sums) was made with a key declared leaked (encryption_key_previous) and is no longer trusted`.
+  Neither `<data_dir>/bin/caddy` nor `caddy.bak` is run: the edge uses the system `caddy`. The
+  start log has
+  `edge: the Caddy build record does not verify; the files in the bin directory are not run until a build is installed again (sudo mooring setup --yes)`.
+  The `caddy_build_refused` alert ends with
+  `To install a fresh build recorded under encryption_key: sudo mooring setup --yes`, and doctor's
+  fix is `sudo mooring setup --yes (installs a fresh build recorded under encryption_key)`.
+  Run `sudo mooring setup --yes` after the key change is in `config.yaml` and before the restart. It
+  writes a new record under `encryption_key` and does not keep the old build as `caddy.bak`: its plan
+  says `no earlier build is kept, as the record of builds Mooring installed does not verify`.
+  `sudo mooring verify-key`, `sudo mooring config edit` and **Restart Mooring** say so before the
+  restart when a build is still recorded under a key declared leaked:
+  `after the restart Mooring refuses to run its Caddy build (<path>): <why>. Install a fresh build recorded under encryption_key before the restart: sudo mooring setup --yes`.
+- Between that `setup --yes` and the restart, the running service does not run the new build and
+  sends no alert about it. The Caddy it runs keeps running. The log has
+  `edge: not running the file at the Mooring-owned Caddy build's path until Mooring restarts: it was recorded under the encryption_key the next restart uses`
+  (`INFO`), with the path and the SHA-256. A Caddy run by files that a package upgrade replaced is
+  not restarted: the log has `hostproc: Caddy runs files a package upgrade replaced; not restarting it yet`
+  (`INFO`). A DNS-plugin install or a Caddy refresh fails with
+  `edge: the Caddy build record was recorded under the encryption_key the next restart uses; no build is installed until Mooring restarts`.
+  The `caddy_build_refresh_failed` alert of such a refresh ends with
+  `Restart Mooring so it runs with the encryption_key config.yaml holds now: sudo systemctl restart mooring. Mooring tries again after the next scan (at most once a day)`.
+  The restart runs the new build.
+- Only a build the new record lists is held this way. Any other file at `<data_dir>/bin/caddy` or
+  `caddy.bak` in that time is refused as not recorded: the log has
+  `edge: refusing to run the file at the Mooring-owned Caddy build's path` (`WARN`) with `reason`
+  `its SHA-256 is not in the record of builds Mooring installed (bin/caddy.sums)`, the
+  `caddy_build_refused` alert is raised, and a Caddy run by files that a package upgrade replaced
+  raises `edge_child_stale`.
+- Once `encryption_key_previous` is removed, a record made with the leaked key is refused with
+  `the record of builds Mooring installed (bin/caddy.sums) was not written with this server's encryption_key`.
 - The record holds the digest of what was downloaded over TLS. Caddy's download server publishes no
   checksum or signature, so the record does not prove where a build came from. To accept only a
   build you checked, set `edge.caddy_sha256` ([Pin the download](#pin-the-download)).

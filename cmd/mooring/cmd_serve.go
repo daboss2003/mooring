@@ -140,7 +140,14 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	// The key besides encryption_key that signed rows (the Caddy build record) may verify under: nil when
+	// encryption_key_previous is not set or is declared leaked.
+	sigPrev, err := serveSignaturePrevious(fileCfg, db)
+	if err != nil {
+		return err
+	}
 	alertStore := alertstore.New(db, cipher)
+	serveKeyGap(context.Background(), fileCfg, db, infraAlertsOf(alertStore), log)
 
 	// The effective config: config.yaml with the newest stored dashboard settings for every key the file
 	// doesn't set (config.yaml wins per key). Read after the key-change pass, which signed the stored
@@ -351,7 +358,7 @@ func cmdServe(args []string) error {
 	// The guard of the Mooring-owned Caddy build (the record of builds Mooring installed): every Caddy
 	// the edge resolves, checks, installs or relaunches goes through it. Built before the block list,
 	// which asks whether there is a Caddy to run.
-	caddyPin := serveCaddyPin(ctx, cfg, edge.NewSettingsAdoptionMarker(db), infraAlertsOf(alertStore), log)
+	caddyPin := serveCaddyPinWith(ctx, cfg, sigPrev, caddyNextKey(*configPath, db), edge.NewSettingsAdoptionMarker(db), infraAlertsOf(alertStore), log)
 	blocker := openBlocker(ctx, cfg, db, alertStore, late, caddyPin, log)
 	if blocker != nil {
 		defer blocker.Close()
@@ -1191,11 +1198,12 @@ func cmdServe(args []string) error {
 		// The dashboard settings: what the service started on, the Restart Mooring button and the live
 		// keys' way to the rest of serve.
 		Settings: web.SettingsDeps{
-			Store:     settings.store,
-			Sources:   settings.sources,
-			Tampered:  settings.tampered,
-			Restart:   restarter.Restart,
-			ApplyLive: live.ApplyLive,
+			Store:          settings.store,
+			Sources:        settings.sources,
+			Tampered:       settings.tampered,
+			SignedByLeaked: settings.signedByLeaked,
+			Restart:        restarter.Restart,
+			ApplyLive:      live.ApplyLive,
 		},
 	})
 	if err != nil {
@@ -1603,6 +1611,9 @@ func cmdServe(args []string) error {
 						return newCfg, st, lerr
 					},
 					tampered: func(v *settingsstore.Version) { raiseSettingsTampered(infraAlertsOf(alertStore), v, log) },
+					leaked: func(v *settingsstore.Version, unfinished bool) {
+						raiseSettingsLeakedFor(infraAlertsOf(alertStore), v, unfinished, log)
+					},
 					verified: live.verified,
 					apply: func(newCfg *config.Config) {
 						// Tier-1 retention policy (plan §16.1 SIGHUP-reloadable), set with the live config.
@@ -2026,10 +2037,13 @@ func caddyBuildRefusedAlert(r edge.BinRefusal) alert.Outbox {
 	case r.Path + ".bak":
 		using = "The edge uses the previous build (" + r.Using + ") instead"
 	}
+	fix := caddyBuildCompromised + " To install a fresh build: sudo mooring setup --yes"
+	if r.Reason == edge.RefusedRecordLeakedKey {
+		fix = caddyBuildLeakedFix
+	}
 	return alert.Outbox{Target: "caddy", Kind: kindCaddyBuildRefused, Level: alert.LevelCritical, Transition: "firing",
 		DedupeKey: "caddybin:" + key,
-		Summary: "Mooring refuses to run the file at " + r.Path + ": " + what + ". " + using +
-			"; a running Caddy is not stopped. " + caddyBuildCompromised + " To install a fresh build: sudo mooring setup --yes"}
+		Summary:   "Mooring refuses to run the file at " + r.Path + ": " + what + ". " + using + "; a running Caddy is not stopped. " + fix}
 }
 
 // resolveCaddyBuildAlerts ends every caddy_build_refused alert that is open, this process's or an
@@ -2051,11 +2065,17 @@ func resolveCaddyBuildAlerts(alerts infraAlerts, summary string, log *slog.Logge
 	}
 }
 
-// serveCaddyPin builds the guard of the Mooring-owned Caddy build for the service and prepares its
+// serveCaddyPin is serveCaddyPinWith without a next key.
+func serveCaddyPin(ctx context.Context, cfg *config.Config, sigPrev []byte, marker edge.AdoptionMarker, alerts infraAlerts, log *slog.Logger) *edge.BinPin {
+	return serveCaddyPinWith(ctx, cfg, sigPrev, nil, marker, alerts, log)
+}
+
+// serveCaddyPinWith builds the guard of the Mooring-owned Caddy build for the service and prepares its
 // record (edge.BinPin.Init with marker: the builds of an installation that never had a record are
 // recorded once). A refused file raises caddy_build_refused, once per file: an alert already open from
 // an earlier start is not raised again. It is resolved when the file is a recorded build again or is
-// gone, and at start when nothing is refused.
+// gone, and at start when nothing is refused. nextKey (caddyNextKey; nil: none) is the guard's NextKey: a
+// record made with it is refused without an alert.
 //
 // nil — the edge then runs only the system caddy — when edge.mode isn't managed, when Mooring runs as
 // root (ownedCaddyDir), or when encryption_key can't be decoded.
@@ -2063,20 +2083,23 @@ func resolveCaddyBuildAlerts(alerts infraAlerts, summary string, log *slog.Logge
 // Intentional: an Init error (the database can't say whether this installation had a record) is logged
 // and the guard is KEPT: it still refuses what the record does not cover. Falling back to an unchecked
 // resolve would run the very file the record exists to refuse.
-func serveCaddyPin(ctx context.Context, cfg *config.Config, marker edge.AdoptionMarker, alerts infraAlerts, log *slog.Logger) *edge.BinPin {
+func serveCaddyPinWith(ctx context.Context, cfg *config.Config, sigPrev []byte, nextKey func() []byte, marker edge.AdoptionMarker, alerts infraAlerts, log *slog.Logger) *edge.BinPin {
 	dir := ownedCaddyDir(cfg)
 	if cfg.Edge.Mode != config.EdgeManaged || dir == "" {
 		resolveCaddyBuildAlerts(alerts, "Mooring no longer runs a Mooring-owned Caddy build on this server.", log)
 		return nil
 	}
-	opt, ok := caddyPinOptions(cfg, dir)
+	opt, ok := caddyPinOptions(cfg, dir, sigPrev)
 	if !ok {
 		log.Error("edge: encryption_key can't be decoded, so the Mooring-owned Caddy build can't be checked against the record of builds Mooring installed; the edge runs only the system caddy")
 		return nil
 	}
-	opt.Log = log
+	opt.Log, opt.NextKey = log, nextKey
 	opt.OnRefused = func(r edge.BinRefusal) {
-		if alerts == nil {
+		// Intentional: no alert for a record made with the key the next restart uses (owner decision
+		// 2026-12-25): `mooring setup` recorded that build under the encryption_key config.yaml holds now.
+		// The guard still refuses it until the restart, and logs one info line.
+		if alerts == nil || r.Reason == edge.RefusedRecordNextKey {
 			return
 		}
 		o := caddyBuildRefusedAlert(r)
@@ -2129,6 +2152,11 @@ func caddyRefreshFailedSummary(owned string, err error) string {
 		// settings, not the routes the edge serves, so it could install the refused build and the
 		// edge would restart onto a binary that rejects its config.
 		retry = ". The current build keeps running; Mooring tries again after the next scan (at most once a day)"
+	case errors.Is(err, edge.ErrRecordNextKey):
+		// Between `sudo mooring setup --yes` and the restart after a change of encryption_key: no install
+		// works until the restart, and removing the build and running setup again changes nothing.
+		retry = ". Restart Mooring so it runs with the encryption_key config.yaml holds now: " + restartCommand +
+			". Mooring tries again after the next scan (at most once a day)"
 	}
 	return "The Mooring-owned Caddy build (" + owned + ") has a vulnerability with a fix available, but installing a current build failed: " +
 		err.Error() + retry
@@ -2143,8 +2171,22 @@ func (e *caddyBuildRefusedError) Error() string {
 }
 
 // StaleAdvice is what edge_child_stale tells the operator to do (hostproc reads it from the error).
+//
+// Intentional: no advice of its own for edge.RefusedRecordNextKey. That hold is StaleExpected, for which
+// hostproc's watcher raises no edge_child_stale and never asks for this advice.
 func (e *caddyBuildRefusedError) StaleAdvice() string {
-	return caddyBuildCompromised + " Install a fresh build with `sudo mooring setup --yes`; Mooring restarts Caddy once the file at that path is a recorded build or is removed."
+	const restarts = "; Mooring restarts Caddy once the file at that path is a recorded build or is removed."
+	if e.st.Reason == edge.RefusedRecordLeakedKey {
+		return "Install a fresh build recorded under encryption_key with `sudo mooring setup --yes`" + restarts
+	}
+	return caddyBuildCompromised + " Install a fresh build with `sudo mooring setup --yes`" + restarts
+}
+
+// StaleExpected reports that the restart is held back only until Mooring restarts with the key the build
+// at the path was recorded under (a build that record lists; any other file there is not recorded):
+// nothing to fix, so hostproc's watcher logs the hold and raises no edge_child_stale.
+func (e *caddyBuildRefusedError) StaleExpected() bool {
+	return e.st.Reason == edge.RefusedRecordNextKey
 }
 
 // pinnedRelaunchCheck is the stale-child watcher's check: caddyRelaunchCheck on the Caddy the guard

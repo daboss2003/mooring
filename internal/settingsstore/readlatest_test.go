@@ -263,11 +263,37 @@ func TestReadLatestNoTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := stateOf(t, path)
-	if v, err := ReadLatest(within(t), path, keyNew, nil); !errors.Is(err, ErrNoTable) || v != nil {
-		t.Fatalf("ReadLatest = %+v, %v; want ErrNoTable", v, err)
+	if v, err := ReadLatest(within(t), path, keyNew, nil); !errors.Is(err, ErrNoTable) || errors.Is(err, ErrNoSettings) || v != nil {
+		t.Fatalf("ReadLatest = %+v, %v; want ErrNoTable alone", v, err)
 	}
 	if after := stateOf(t, path); !after.same(before) {
 		t.Error("ReadLatest changed a database from before migration 0046")
+	}
+
+	// A database that was never migrated (0 bytes, a SQLite file of something else) is ErrNoSettings, which
+	// is also ErrNoTable: it has no settings yet, and the service sets it up at its next start.
+	empty := filepath.Join(t.TempDir(), "mooring.db")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(t.TempDir(), "mooring.db")
+	if raw, err = sql.Open("sqlite", "file:"+other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE notes (body TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{empty, other} {
+		before := stateOf(t, p)
+		if v, err := ReadLatest(within(t), p, keyNew, nil); !errors.Is(err, ErrNoSettings) || !errors.Is(err, ErrNoTable) || v != nil {
+			t.Errorf("never migrated: %+v, %v; want ErrNoSettings", v, err)
+		}
+		if after := stateOf(t, p); !after.same(before) {
+			t.Error("ReadLatest changed a database that was never migrated")
+		}
 	}
 
 	// A file that is not a database is an error, not ErrNoTable, and is left as it is.
@@ -281,5 +307,143 @@ func TestReadLatestNoTable(t *testing.T) {
 	}
 	if after := stateOf(t, junk); !after.same(before) {
 		t.Error("ReadLatest changed a file that is not a database")
+	}
+}
+
+// ReadSetting reads a row of the settings table the way ReadLatest reads: from a closed database file
+// without writing to it or leaving a -wal or -shm file, and through the log while the service has the
+// database open. A row that doesn't exist is ok=false, never an error.
+func TestReadSetting(t *testing.T) {
+	path, _ := writtenDB(t, "a: 1\n")
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO settings(key, value) VALUES('k', 'v1')`); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok, err := ReadSetting(within(t), path, "k"); err != nil || !ok || v != "v1" {
+		t.Errorf("while the service runs: %q, %v, %v; want v1", v, ok, err)
+	}
+	if _, err := db.Exec(`UPDATE settings SET value = 'v2' WHERE key = 'k'`); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok, err := ReadSetting(within(t), path, "k"); err != nil || !ok || v != "v2" {
+		t.Errorf("after an update: %q, %v, %v; want v2", v, ok, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	before := stateOf(t, path)
+	if v, ok, err := ReadSetting(within(t), path, "k"); err != nil || !ok || v != "v2" {
+		t.Errorf("closed: %q, %v, %v; want v2", v, ok, err)
+	}
+	if v, ok, err := ReadSetting(within(t), path, "missing"); err != nil || ok || v != "" {
+		t.Errorf("a missing row: %q, %v, %v; want not ok and no error", v, ok, err)
+	}
+	if after := stateOf(t, path); !after.same(before) {
+		t.Error("ReadSetting changed the database file")
+	}
+	for _, side := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Stat(path + side); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("ReadSetting left %s (%v)", side, err)
+		}
+	}
+
+	dir := t.TempDir()
+	if _, _, err := ReadSetting(within(t), filepath.Join(dir, "mooring.db"), "k"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a missing database: %v; want fs.ErrNotExist", err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("ReadSetting created %d files", len(entries))
+	}
+}
+
+// A read that fails is ReadSetting's error, never "no row": a database without a settings table, or a
+// file that is not a database. The caller must not take a missing key-change record or list for granted.
+// Only a database that was never migrated (no schema version) is ErrNoSettings: a migrated one whose
+// settings table is gone (dropped by a database writer) is a read failure.
+func TestReadSettingReadError(t *testing.T) {
+	sqliteFile := func(ddl string) string {
+		path := filepath.Join(t.TempDir(), "mooring.db")
+		raw, err := sql.Open("sqlite", "file:"+path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	noTable := sqliteFile(`CREATE TABLE schema_meta (version INTEGER PRIMARY KEY, name TEXT NOT NULL)`)
+	dropped := sqliteFile(`CREATE TABLE schema_meta (version INTEGER PRIMARY KEY, name TEXT NOT NULL);
+		INSERT INTO schema_meta(version, name) VALUES (1, '0001_init.sql')`)
+	junk := filepath.Join(t.TempDir(), "mooring.db")
+	if err := os.WriteFile(junk, bytes.Repeat([]byte("not a database "), 64), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, path := range map[string]string{"no settings table": noTable, "migrated, the settings table dropped": dropped, "not a database": junk} {
+		before := stateOf(t, path)
+		v, ok, err := ReadSetting(within(t), path, "key_change")
+		if err == nil || ok || v != "" || errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s: %q, %v, %v; want a read error", name, v, ok, err)
+		}
+		// A database without the settings table records nothing; a file that is not a database is a failure.
+		if want := name == "no settings table"; errors.Is(err, ErrNoSettings) != want {
+			t.Errorf("%s: %v; ErrNoSettings %v", name, err, want)
+		}
+		if after := stateOf(t, path); !after.same(before) {
+			t.Errorf("%s: ReadSetting changed the file", name)
+		}
+	}
+}
+
+// A database with Mooring's tables is set up even when its schema_meta records nothing or is gone (a
+// database writer's doing; the service fails on it): a missing settings table is a read failure, a
+// missing settings_versions table ErrNoTable alone, never ErrNoSettings. A schema_meta that can't be read
+// is a read failure for both.
+func TestReadNotSetUpNeedsNoTables(t *testing.T) {
+	opened := func(stmts string) string {
+		path := filepath.Join(t.TempDir(), "mooring.db")
+		db, err := store.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(stmts); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	const broken = `; DROP TABLE schema_meta; CREATE TABLE schema_meta (name TEXT); INSERT INTO schema_meta VALUES ('x')`
+	for _, tc := range []struct {
+		name    string
+		stmts   string
+		noTable bool // ReadLatest: ErrNoTable alone; else a read failure
+	}{
+		{"schema_meta emptied", `DROP TABLE settings; DROP TABLE settings_versions; DELETE FROM schema_meta`, true},
+		{"schema_meta dropped", `DROP TABLE settings; DROP TABLE settings_versions; DROP TABLE schema_meta`, true},
+		{"schema_meta without a version column", `DROP TABLE settings; DROP TABLE settings_versions` + broken, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := opened(tc.stmts)
+			before := stateOf(t, path)
+			if v, ok, err := ReadSetting(within(t), path, "key_change"); err == nil || ok || v != "" || errors.Is(err, ErrNoTable) {
+				t.Errorf("ReadSetting: %q, %v, %v; want a read failure", v, ok, err)
+			}
+			v, err := ReadLatest(within(t), path, keyNew, nil)
+			if v != nil || err == nil || errors.Is(err, ErrNoSettings) || errors.Is(err, ErrNoTable) != tc.noTable {
+				t.Errorf("ReadLatest: %+v, %v; want ErrNoTable alone %v, else a read failure", v, err, tc.noTable)
+			}
+			if after := stateOf(t, path); !after.same(before) {
+				t.Error("the file changed")
+			}
+		})
 	}
 }

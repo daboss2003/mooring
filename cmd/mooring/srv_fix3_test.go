@@ -199,7 +199,7 @@ func TestSrvRestartCheckAcceptsAnOverriddenProblem(t *testing.T) {
 		srvProxyKeys(t, cfgPath)
 		srvAppend(t, dataDir, rotOldKey, "edge:\n  trusted_proxies: []\n")
 		r, n, _, _ := srvRestarter(t, cfgPath, dataDir)
-		if err := r.Restart(context.Background(), "owner"); err != nil {
+		if _, err := r.Restart(context.Background(), "owner"); err != nil {
 			t.Fatalf("the start runs, so Restart must too: %v", err)
 		}
 		srvWaitCancels(t, n, 1)
@@ -209,7 +209,7 @@ func TestSrvRestartCheckAcceptsAnOverriddenProblem(t *testing.T) {
 		srvProxyKeys(t, cfgPath)
 		srvAppend(t, dataDir, rotOldKey, "edge:\n  trusted_proxies: []\nmonitor:\n  poll_interval: -5s\n")
 		r, n, _, _ := srvRestarter(t, cfgPath, dataDir)
-		err := r.Restart(context.Background(), "owner")
+		_, err := r.Restart(context.Background(), "owner")
 		if err == nil || !strings.Contains(err.Error(), "would not start") || !strings.Contains(err.Error(), "monitor.poll_interval") {
 			t.Fatalf("err %v", err)
 		}

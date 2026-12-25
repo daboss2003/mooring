@@ -3,9 +3,17 @@
 <main class="wrap">
   <h1>Restarting Mooring</h1>
   <section class="panel" role="status">
+    {{if .RestartNotes}}
+    <p>Mooring is restarting.</p>
+    <div class="notice notice-warn" id="settings-restart-notes">The check before the restart found:
+      <ul class="checks">{{range .RestartNotes}}<li class="sec-what">{{.}}</li>{{end}}</ul></div>
+    <p class="muted small">This page stays open so you can read the notes. If the dashboard doesn't come back, check the service on the server: <code>sudo systemctl status mooring</code>.</p>
+    <a class="btn btn-ghost btn-sm" href="/settings">Open the settings</a>
+    {{else}}
     <p>Mooring is restarting. This page opens the settings again in about 10 seconds.</p>
     <p class="muted small">If the dashboard doesn't come back, check the service on the server: <code>sudo systemctl status mooring</code>.</p>
     <a class="btn btn-ghost btn-sm" href="/settings">Open the settings now</a>
+    {{end}}
   </section>
 </main>
 {{template "bottom" .}}

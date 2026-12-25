@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"reflect"
@@ -26,6 +27,17 @@ import (
 
 const settingsTampered = "The stored settings fail their integrity check. Mooring runs on config.yaml and the defaults. See sudo mooring settings verify."
 
+// settingsLeakedText is settingsTampered when the newest version (id) is signed with a key declared
+// leaked. unfinished: the key change is not complete, so every settings restore is refused until it is.
+func settingsLeakedText(id int64, unfinished bool) string {
+	if unfinished {
+		return fmt.Sprintf("The newest stored settings (version %d) are signed with encryption_key_previous, which is declared leaked. Mooring runs on config.yaml and the defaults. "+
+			"The key change is not complete, so sudo mooring settings restore is refused until it is: set the keys in config.yaml, then restart Mooring (sudo systemctl restart mooring). "+
+			"After that, review them (sudo mooring settings show %d) and accept them (sudo mooring settings restore %d --unverified --yes).", id, id, id)
+	}
+	return fmt.Sprintf("The newest stored settings (version %d) are signed with encryption_key_previous, which is declared leaked. Mooring runs on config.yaml and the defaults until they are reviewed (sudo mooring settings show %d) and accepted (sudo mooring settings restore %d --unverified --yes).", id, id, id)
+}
+
 // settingsState is what one request reads: config.yaml as it is now, the newest stored settings and
 // the effective config of the two.
 type settingsState struct {
@@ -34,11 +46,15 @@ type settingsState struct {
 	fileIx   *yamldiag.Index
 	latest   *settingsstore.Version // nil: no version stored
 	tampered bool
-	readErr  bool           // the store could not be read
-	doc      []byte         // the newest document (nil when none, tampered or unreadable)
-	eff      *config.Config // nil when the effective config is refused
-	src      config.Sources // nil when unknown
-	effErr   error
+	leaked   bool // with tampered: the newest version is signed with a key declared leaked
+	// unfinished (with leaked): the key change is not complete, so every settings restore is refused
+	unfinished bool
+	leak       *settingsLeakProbe // asks SignedByLeaked for this page view
+	readErr    bool               // the store could not be read
+	doc        []byte             // the newest document (nil when none, tampered or unreadable)
+	eff        *config.Config     // nil when the effective config is refused
+	src        config.Sources     // nil when unknown
+	effErr     error
 }
 
 func (st *settingsState) id() int64 {
@@ -51,9 +67,20 @@ func (st *settingsState) id() int64 {
 // settingsLoad reads the settings state. config.yaml is read fresh, with the same checks the service
 // starts with.
 func (s *Server) settingsLoad(ctx context.Context) *settingsState {
+	return s.settingsLoadWith(ctx, &settingsLeakProbe{ask: s.settings.SignedByLeaked, log: s.log})
+}
+
+// settingsReload is settingsLoad again in the same page view as prev: it asks SignedByLeaked through
+// prev's probe, so a failure is logged once per page view.
+func (s *Server) settingsReload(ctx context.Context, prev *settingsState) *settingsState {
+	return s.settingsLoadWith(ctx, prev.leak)
+}
+
+// settingsLoadWith is settingsLoad, asking SignedByLeaked through leak.
+func (s *Server) settingsLoadWith(ctx context.Context, leak *settingsLeakProbe) *settingsState {
 	// tampered is what the store says now, not s.settings.Tampered (the start): settings restored with
 	// the CLI since can be saved again.
-	st := &settingsState{}
+	st := &settingsState{leak: leak}
 	if s.configPath != "" {
 		if fc, err := config.Load(s.configPath); err != nil {
 			s.log.Warn("settings page: config.yaml does not load", "err", err)
@@ -69,6 +96,7 @@ func (s *Server) settingsLoad(ctx context.Context) *settingsState {
 		switch {
 		case errors.Is(err, settingsstore.ErrTampered):
 			st.tampered, st.latest = true, v
+			st.leaked, st.unfinished = leak.of(ctx, v.ID)
 		case err != nil:
 			s.log.Warn("settings page: can't read the stored settings", "err", err)
 			st.readErr = true
@@ -86,6 +114,48 @@ func (s *Server) settingsLoad(ctx context.Context) *settingsState {
 		st.src = s.settings.Sources
 	}
 	return st
+}
+
+// settingsLeakProbe asks SettingsDeps.SignedByLeaked about the stored versions one page view shows: each
+// version once, and a failure is logged once (the history asks about every version that fails its check).
+type settingsLeakProbe struct {
+	ask    func(ctx context.Context, id int64) (leaked, unfinished bool, err error) // nil: never leaked
+	log    *slog.Logger
+	seen   map[int64][2]bool
+	warned bool
+}
+
+// of reports whether stored version id (failing its check) is signed with a key declared leaked, and
+// whether the key change is unfinished. false when that can't be told: the words are then the integrity
+// failure's, and saves are refused either way.
+func (p *settingsLeakProbe) of(ctx context.Context, id int64) (leaked, unfinished bool) {
+	if p == nil || p.ask == nil {
+		return false, false
+	}
+	if r, ok := p.seen[id]; ok {
+		return r[0], r[1]
+	}
+	leaked, unfinished, err := p.ask(ctx, id)
+	if err != nil {
+		if !p.warned {
+			p.log.Warn("settings page: can't tell which key signed a stored version", "version", id, "err", err)
+		}
+		p.warned = true
+		leaked, unfinished = false, false
+	}
+	if p.seen == nil {
+		p.seen = map[int64][2]bool{}
+	}
+	p.seen[id] = [2]bool{leaked, unfinished}
+	return leaked, unfinished
+}
+
+// tamperedText is why saves are refused while the newest version fails its check.
+func (st *settingsState) tamperedText() string {
+	if st.leaked {
+		return settingsLeakedText(st.id(), st.unfinished)
+	}
+	return settingsTampered
 }
 
 // settingsLock is settings_lock: the stricter of the value the service started with and config.yaml's
@@ -116,7 +186,7 @@ func (s *Server) settingsBlocked(st *settingsState) string {
 	case s.settings.Store == nil:
 		return "The dashboard settings are not available in this service."
 	case st.tampered:
-		return settingsTampered
+		return st.tamperedText()
 	case st.readErr:
 		return "The stored settings could not be read, so nothing can be saved. The service log has the reason."
 	case st.fileCfg == nil:
@@ -166,11 +236,15 @@ type settingsPage struct {
 	tmplData
 	Set  *settingsView
 	Hist *settingsHistoryView
+	// RestartNotes are the Restarting page's notes (Restart's), plain text.
+	RestartNotes []string
 }
 
 type settingsView struct {
 	Unavailable string // the page shows only this (no settings store)
 	Tampered    bool
+	Leaked      bool   // with Tampered: the newest version is signed with a key declared leaked
+	Unfinished  bool   // with Leaked: the key change is not complete (every settings restore is refused)
 	StartedBad  bool   // the newest stored version failed its check at start, and verifies now: a notice
 	Blocked     string // saves are refused: why (tampered and unavailable have their own banners)
 	Lock        string // "security" or "all" ("" none)
@@ -348,6 +422,8 @@ func settingsKeyOf(path string) (string, bool) {
 func (s *Server) settingsBuildView(st *settingsState, username string, fieldProblems map[string][]string) *settingsView {
 	v := &settingsView{
 		Tampered:   st.tampered,
+		Leaked:     st.leaked,
+		Unfinished: st.leaked && st.unfinished,
 		StartedBad: s.settings.Tampered && !st.tampered,
 		Version:    st.id(),
 		CanRestart: s.settings.Restart != nil,
@@ -645,7 +721,7 @@ func (s *Server) handleSettingsExport(w http.ResponseWriter, r *http.Request) {
 	st := s.settingsLoad(r.Context())
 	switch {
 	case st.tampered:
-		http.Error(w, settingsTampered, http.StatusConflict)
+		http.Error(w, st.tamperedText(), http.StatusConflict)
 		return
 	case st.readErr:
 		http.Error(w, "the stored settings could not be read", http.StatusInternalServerError)

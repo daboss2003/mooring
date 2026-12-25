@@ -381,6 +381,12 @@ Each `<box>-<seq>.ndjson.gz.enc` object has a `<box>-<seq>.seal.json` object nex
 
 Missing segments after the newest one in the directory can't be detected.
 
+After a leak of `encryption_key` ([After a leak of the master key](./backup-and-recovery.md#after-a-leak-of-the-master-key)),
+seals and objects made with the leaked key prove nothing against whoever holds it: with the key
+they can write segments, seals and chain links that pass `verify`. An object version stored under
+Object Lock retention before the leak stays as it was uploaded until its retention ends
+([Protect the archive](#protect-the-archive)).
+
 ## Host log access
 
 The host logs are readable by the `adm` group on Debian and Ubuntu (`/var/log/auth.log` and
@@ -595,6 +601,9 @@ Hashed values are `h:` and 16 hex characters, a keyed HMAC-SHA256 whose key is d
 - An email address or phone number in a field name is replaced by its hash; the rest of the name
   is kept (`limits.login:h:…`).
 - Pairs with a dropped name in text get `[redacted]`. The `geo` field Mooring adds is kept.
+- Whoever holds the key can hash values they guess or know (phone numbers, email addresses) and
+  match them with `h:` values made under it. After a leak of `encryption_key`, the `h:` values
+  stored before the key change can be matched this way.
 
 ### Your own names
 

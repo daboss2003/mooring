@@ -45,7 +45,11 @@ func doctorLoad(ctx context.Context, path string) (cfg *config.Config, src confi
 		lines = append(lines, x)
 	}
 	set := settingsResult(st, src, docErr)
-	if st.Tampered && !st.KeyMismatch && err != nil && docErr == nil {
+	switch {
+	case st.Tampered && !st.KeyMismatch && err != nil && docErr == nil && st.Leaked:
+		// config.yaml alone is refused, so the service would not start to run on it.
+		set.fix = "set the missing keys in config.yaml" + cliSettingsKeysNote(missing) + "; then " + settingsLeakedAcceptWhen(st.Version.ID, st.Unfinished)
+	case st.Tampered && !st.KeyMismatch && err != nil && docErr == nil:
 		// config.yaml alone is refused: a reset would be too.
 		set.fix = tamperedRecoverFix(missing)
 	}
@@ -210,6 +214,9 @@ func settingsResult(st settingsState, src config.Sources, docErr error) result {
 	s := summarizeSettings(st, src, docErr)
 	switch s.State {
 	case settingsTampered:
+		if st.Leaked {
+			return result{name, "fail", s.text() + "; Mooring runs on config.yaml and the defaults", settingsLeakedFix(s.Version, st.Unfinished)}
+		}
 		return result{name, "fail", s.text() + "; Mooring runs on config.yaml and the defaults", settingsRecoverFix}
 	case settingsKeyMismatch:
 		return result{name, "fail", s.text() + "; the service will not start with this key", settingsKeyMismatchFix}
@@ -248,6 +255,8 @@ func loadSetupConfig(ctx context.Context, path string) (cfg *config.Config, src 
 			"fix it (" + checkCommand + " shows why), then run sudo mooring setup again"}}
 	case st.KeyMismatch:
 		return eff, src, []result{{"settings", "warn", settingsKeyMismatchText + ", so the stored settings (" + settingsVersionText(st) + ") can't be checked with it: the plan uses config.yaml and the defaults", settingsKeyMismatchFix}}
+	case st.Tampered && st.Leaked && st.Version != nil:
+		return eff, src, []result{{"settings", "warn", settingsLeakedText(st.Version.ID) + ": the plan uses config.yaml and the defaults, as the service does", settingsLeakedFix(st.Version.ID, st.Unfinished)}}
 	case st.Tampered:
 		return eff, src, []result{{"settings", "warn", settingsTamperedText + " (" + settingsVersionText(st) + "): the plan uses config.yaml and the defaults, as the service does", settingsRecoverFix}}
 	}

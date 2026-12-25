@@ -273,12 +273,23 @@ func (e *configEdit) run(ctx context.Context) error {
 		newCfg, st, perr := e.check(ctx, edited)
 		if perr == nil {
 			e.settingsNote(st)
+			if note := caddyRestartNote(ctx, newCfg, settingsDBPath(newCfg)); note != "" {
+				fmt.Fprintf(e.out, "note: %s\n", note)
+			}
 			return e.install(dir, base, tmp, target, edited, newCfg, st)
 		}
 		fmt.Fprintln(e.out, strings.TrimRight(refusalText(perr), "\n"))
-		if st.doc() != nil {
+		switch {
+		case st.KeyRefused != nil:
+			fmt.Fprintf(e.out, "\nThe edited file is refused; %s was not changed.\n", e.path)
+		case st.doc() != nil:
 			fmt.Fprintf(e.out, "\nThe edited file is refused together with the dashboard settings (%s); %s was not changed.\n", settingsVersionText(st), e.path)
-		} else {
+		case st.Leaked:
+			// A start the restart would refuse also stops the edge, so every app goes offline.
+			fmt.Fprintf(e.out, "note: %s, so the service would not start with the edited file: it would run on config.yaml and the defaults alone, which are refused. Set the keys named above in config.yaml; after the restart, %s\n",
+				settingsLeakedText(st.Version.ID), settingsLeakedAcceptWhen(st.Version.ID, st.Unfinished))
+			fmt.Fprintf(e.out, "\nThe edited file is refused; %s was not changed.\n", e.path)
+		default:
 			if st.Tampered {
 				fmt.Fprintf(e.out, "note: %s\n", tamperedEditNote(st))
 			}
@@ -295,12 +306,18 @@ func (e *configEdit) run(ctx context.Context) error {
 // e.settings, the effective config with the stored dashboard settings of the installation raw
 // describes (its data_dir and keys), read-only. So an edit that removes a key the dashboard
 // settings supply is accepted, and one that makes the two together invalid is refused.
+//
+// Keys serve refuses after its key check (an unfinished key change they are not the two of, an
+// encryption_key declared leaked) are refused with serve's reason and hint (st.KeyRefused).
 func (e *configEdit) check(ctx context.Context, raw []byte) (*config.Config, settingsState, error) {
 	file, err := e.parse(raw, e.path)
 	if err != nil || e.settings == nil {
 		return file, settingsState{}, err
 	}
 	st := e.settings(ctx, file)
+	if st.KeyRefused != nil {
+		return nil, st, st.KeyRefused
+	}
 	cfg, err := e.effectiveWith(raw, st)
 	return cfg, st, err
 }
@@ -316,7 +333,8 @@ func (e *configEdit) effectiveWith(raw []byte, st settingsState) (*config.Config
 	return cfg, err
 }
 
-// settingsNote says, before an install, when the edit was not judged with the stored settings.
+// settingsNote says, before an install, when the edit was not judged with the stored settings, and when
+// what the database records about the keys could not be read.
 func (e *configEdit) settingsNote(st settingsState) {
 	switch {
 	case st.Tampered:
@@ -324,10 +342,16 @@ func (e *configEdit) settingsNote(st settingsState) {
 	case st.ReadErr != nil:
 		fmt.Fprintf(e.out, "note: the dashboard settings could not be read (%s), so the edit was checked without them; check the result: %s\n", settingsReadErrText(st.ReadErr), checkCommand)
 	}
+	if st.KeysErr != nil {
+		fmt.Fprintf(e.out, "note: %s\n", keysUnreadNote(st.KeysErr))
+	}
 }
 
 // tamperedEditNote is what `config edit` says about stored settings that fail their check.
 func tamperedEditNote(st settingsState) string {
+	if st.Leaked {
+		return settingsLeakedText(st.Version.ID) + ", so the edit was checked with config.yaml and the defaults alone, as the service runs after the restart until they are reviewed and accepted (" + settingsLeakedAcceptWhen(st.Version.ID, st.Unfinished) + ")"
+	}
 	if st.KeyMismatch {
 		return settingsKeyMismatchText + ", so the stored settings (" + settingsVersionText(st) + ") can't be checked with it, and the edit was checked with config.yaml and the defaults alone; the service will not start with this key (to fix: " + settingsKeyMismatchFix + ")"
 	}

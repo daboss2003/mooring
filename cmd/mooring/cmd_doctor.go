@@ -587,7 +587,11 @@ func ownedCaddyStep(apply bool, cfg *config.Config, caddyBin string, systemCaddy
 	if len(want) > 0 {
 		mods = strings.Join(want, ", ")
 	}
-	desc := ownedCaddyStepPrefix + mods + " as " + owned + " (from caddyserver.com; checked before use, the previous build kept as .bak)"
+	keep := ", the previous build kept as .bak"
+	if caddyInstallKeepsNone(cfg) {
+		keep = "; no earlier build is kept, as the record of builds Mooring installed does not verify"
+	}
+	desc := ownedCaddyStepPrefix + mods + " as " + owned + " (from caddyserver.com; checked before use" + keep + ")"
 	if refused {
 		desc += " — it replaces the file there now, which Mooring refuses to run (`mooring doctor` shows why)"
 	}
@@ -655,7 +659,11 @@ var installOwnedCaddy = func(apply bool, cfg *config.Config, dnsPkgs, want []str
 	if expect != "" {
 		fmt.Println("       check its SHA-256 equals edge.caddy_sha256 before running it")
 	}
-	fmt.Printf("       check it runs, is at least %s and %s; keep the current build as %s.bak\n", edge.MinCaddyVersion, check, owned)
+	keep := "keep the current build as " + owned + ".bak"
+	if caddyInstallKeepsNone(cfg) {
+		keep = "keep no earlier build (the record of builds Mooring installed does not verify)"
+	}
+	fmt.Printf("       check it runs, is at least %s and %s; %s\n", edge.MinCaddyVersion, check, keep)
 	if configCheck != nil {
 		settings := "the edge settings in config.yaml"
 		if len(cfg.Edge.CAs) > 0 {

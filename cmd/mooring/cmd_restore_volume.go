@@ -25,6 +25,13 @@ import (
 // written), gunzipped, and extracted into the volume via a throwaway `docker run -i --rm`
 // sidecar.
 func cmdRestoreVolume(args []string) error {
+	return restoreVolumeRun(context.Background(), args, os.Stdout)
+}
+
+// restoreVolumeInto writes a verified snapshot into a docker volume (swapped in tests).
+var restoreVolumeInto = appbackup.RestoreVolume
+
+func restoreVolumeRun(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("restore-volume", flag.ContinueOnError)
 	configPath := fs.String("config", config.DefaultPath, "path to config.yaml")
 	backupID := fs.String("backup", "", "catalogued backup id (from the Backups page) to restore")
@@ -51,9 +58,13 @@ func cmdRestoreVolume(args []string) error {
 		return err
 	}
 	defer db.Close()
+	live := readLiveKeyState(db)
+	if err := leakedKeyRefusal(cfg, live.ks, keys.cur, keys.prev); err != nil {
+		return fmt.Errorf("%w (the volume was NOT touched); %s", err, restoreLeakedHintFor(cfg, live.ks, keys))
+	}
 
 	cat := backupstore.New(db, filepath.Join(cfg.DataDir, "backups"), keys.cur)
-	rec, ok, err := cat.Get(context.Background(), *backupID)
+	rec, ok, err := cat.Get(ctx, *backupID)
 	if err != nil {
 		return err
 	}
@@ -87,7 +98,8 @@ func cmdRestoreVolume(args []string) error {
 		return err
 	}
 	if usedPrev {
-		fmt.Println(madeWithPreviousNote)
+		fmt.Fprintln(stdout, madeWithPreviousNote)
+		warnLeakedBackup(stdout, cfg, keys.prev, live)
 	}
 	f, err := os.Open(archive) // #nosec G304 -- FilePath keeps only the base name of the catalog's file: always inside the backups directory
 	if err != nil {
@@ -100,15 +112,15 @@ func cmdRestoreVolume(args []string) error {
 	// A standalone CLI restore holds its OWN fresh one-docker-child semaphore (no serve is
 	// sharing it), so RunStreamStdinHeld is correct. *dockerexec.Runner satisfies StdinRunner.
 	runner := dockerexec.NewRunner(dockerexec.NewSemaphore(), true, "")
-	fmt.Printf("restoring volume %q (app %q) from backup %s …\n", target, rec.Project, *backupID)
+	fmt.Fprintf(stdout, "restoring volume %q (app %q) from backup %s …\n", target, rec.Project, *backupID)
 	tmpDir := filepath.Join(cfg.DataDir, "backups") // 0700; holds the verified plaintext transiently
-	image := restoreHelperImage(context.Background(), *configPath, cfg, os.Stdout)
-	if err := appbackup.RestoreVolume(context.Background(), runner, target, image, key, f, tmpDir, func(line string) {
-		fmt.Println("  " + line)
+	image := restoreHelperImage(ctx, *configPath, cfg, stdout)
+	if err := restoreVolumeInto(ctx, runner, target, image, key, f, tmpDir, func(line string) {
+		fmt.Fprintln(stdout, "  "+line)
 	}); err != nil {
 		return err
 	}
-	fmt.Printf("restored volume %q. Start the app again from the dashboard.\n", target)
+	fmt.Fprintf(stdout, "restored volume %q. Start the app again from the dashboard.\n", target)
 	return nil
 }
 
@@ -122,6 +134,8 @@ func restoreHelperImage(ctx context.Context, path string, file *config.Config, w
 	switch {
 	case st.ReadErr != nil:
 		why = "the dashboard settings can't be read (" + errorLine(st.ReadErr) + ")"
+	case st.Tampered && st.Leaked && st.Version != nil:
+		why = settingsLeakedText(st.Version.ID) + " (" + settingsLeakedAcceptWhen(st.Version.ID, st.Unfinished) + ")"
 	case st.Tampered:
 		why = "the newest stored dashboard settings fail their integrity check (" + settingsVerifyCommand + ")"
 	case err != nil || cfg == nil:

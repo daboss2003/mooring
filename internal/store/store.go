@@ -4,14 +4,18 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"embed"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	_ "modernc.org/sqlite"
 )
@@ -82,6 +86,74 @@ func Inspect(path string) (int, error) {
 	}
 	return v, nil
 }
+
+// Migrated reports whether Mooring has set the database db up: its schema_meta (a table or a view, in any
+// letter case, as Open's migrations find it) records a version, or a table, index, view or trigger exists
+// with the name of one the migrations create (a database writer may have emptied or dropped schema_meta;
+// Open then fails on that name). false only for a database with neither (an empty file, a SQLite file
+// with only other objects), which Open migrates from the start. An error when either can't be read (a
+// schema_meta without a version column, say). It only reads.
+func Migrated(ctx context.Context, db *sql.DB) (bool, error) {
+	var one int
+	switch err := db.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = 'schema_meta' COLLATE NOCASE`).Scan(&one); {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return false, err
+	default:
+		var v int
+		if err := db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_meta`).Scan(&v); err != nil {
+			return false, err
+		}
+		if v > 0 {
+			return true, nil
+		}
+	}
+	names, err := migrationNames()
+	if err != nil {
+		return false, err
+	}
+	args := make([]any, len(names))
+	for i, n := range names {
+		args[i] = n
+	}
+	// Intentional: any type and COLLATE NOCASE, and an object a migration creates IF NOT EXISTS (Open would
+	// not fail on it) counts too. Tables, indexes and views share SQLite's names, which ignore letter case,
+	// so a view settings or an index SETTINGS fails Open's CREATE TABLE settings as well; and a database
+	// that holds any of Mooring's names is read as set up, so a table missing from it is a read failure,
+	// never a database that records nothing (fail closed).
+	q := `SELECT 1 FROM sqlite_master WHERE name COLLATE NOCASE IN (?` + strings.Repeat(`, ?`, len(names)-1) + `) LIMIT 1`
+	switch err := db.QueryRowContext(ctx, q, args...).Scan(&one); {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return true, nil
+}
+
+// createObject finds the table, index, view or trigger each CREATE statement of a migration creates.
+var createObject = regexp.MustCompile(`(?im)^\s*CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX|VIEW|TRIGGER)\s+(?:IF\s+NOT\s+EXISTS\s+)?["` + "`" + `\[]?([A-Za-z_][A-Za-z0-9_]*)`)
+
+// migrationNames is the names of the tables, indexes, views and triggers the migrations create, read from
+// the migration files.
+var migrationNames = sync.OnceValues(func() ([]string, error) {
+	ms, err := loadMigrations()
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, m := range ms {
+		for _, sub := range createObject.FindAllStringSubmatch(m.sql, -1) {
+			if !slices.Contains(names, sub[1]) {
+				names = append(names, sub[1])
+			}
+		}
+	}
+	if len(names) == 0 {
+		return nil, errors.New("store: the migrations create nothing")
+	}
+	return names, nil
+})
 
 type migration struct {
 	version int

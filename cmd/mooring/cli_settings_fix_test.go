@@ -276,12 +276,11 @@ func TestCliWrongKeyIsAKeyMismatchInDoctorAndCheck(t *testing.T) {
 		!strings.Contains(s.fix, "sudo mooring verify-key") {
 		t.Errorf("settings line %+v", s)
 	}
+	// config check refuses the key as serve's key start does (owner decision 2026-12-25, round 2): exit 78
+	// with the key mismatch, never the stored settings' integrity.
 	code, out, errOut := docCheck(t, "--config", cfgPath)
-	if code != 0 || strings.Contains(out+errOut, "integrity") || !strings.Contains(out, "warning: the configured encryption_key does not open this database's key check") {
+	if code != config.ExitInvalid || strings.Contains(out+errOut, "integrity") || !strings.Contains(errOut, errKeyMismatch.Error()) {
 		t.Errorf("config check: exit %d\n%s%s", code, out, errOut)
-	}
-	if rep := docCheckJSON(t, cfgPath); rep.Settings.State != settingsKeyMismatch || rep.Settings.Version != 1 {
-		t.Errorf("settings %+v", rep.Settings)
 	}
 	if _, errOut, code := cliSettingsRun(t, "export", "--config", cfgPath); code != 1 || strings.Contains(errOut, "integrity") || !strings.Contains(errOut, "verify-key") {
 		t.Errorf("export: exit %d\n%s", code, errOut)

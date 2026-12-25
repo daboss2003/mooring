@@ -9,7 +9,9 @@
   {{else}}
   <p class="muted">Every save is kept as a version, up to the newest {{.Keep}}. Restoring a version saves its settings again as a new version, with the same checks as a save.</p>
   {{if .Err}}<div class="error" role="alert" id="settings-error">{{.Err}}</div>{{end}}
-  {{if .Tampered}}<div class="error" role="alert" id="settings-tampered">The stored settings fail their integrity check. Mooring runs on config.yaml and the defaults. See <code>sudo mooring settings verify</code>. Nothing can be saved or restored until it is resolved.</div>{{end}}
+  {{if and .Leaked .Unfinished}}<div class="error" role="alert" id="settings-leaked">The newest stored settings (version {{.Version}}) are signed with <code>encryption_key_previous</code>, which is declared leaked. Mooring runs on config.yaml and the defaults. The key change is not complete, so <code>sudo mooring settings restore</code> is refused until it is: set the keys in config.yaml, then <code>sudo systemctl restart mooring</code>. After that, review them with <code>sudo mooring settings show {{.Version}}</code> and accept them with <code>sudo mooring settings restore {{.Version}} --unverified --yes</code>. Nothing can be saved or restored here until then.</div>
+  {{else if .Leaked}}<div class="error" role="alert" id="settings-leaked">The newest stored settings (version {{.Version}}) are signed with <code>encryption_key_previous</code>, which is declared leaked. Mooring runs on config.yaml and the defaults until they are reviewed and accepted: <code>sudo mooring settings show {{.Version}}</code>, then <code>sudo mooring settings restore {{.Version}} --unverified --yes</code>. Nothing can be saved or restored here until then.</div>
+  {{else if .Tampered}}<div class="error" role="alert" id="settings-tampered">The stored settings fail their integrity check. Mooring runs on config.yaml and the defaults. See <code>sudo mooring settings verify</code>. Nothing can be saved or restored until it is resolved.</div>{{end}}
   {{if .Blocked}}<div class="notice notice-warn" role="status">{{.Blocked}}</div>{{end}}
 
   <section class="panel">
@@ -26,7 +28,8 @@
           <td>{{.Actor}}</td>
           <td>{{.Source}}{{if .Note}}<div class="small muted">{{.Note}}</div>{{end}}</td>
           <td class="wrap-cell">
-            {{if not .Valid}}<span class="pill pill-down">integrity check failed</span>
+            {{if .Leaked}}<span class="pill pill-down">signed with a key declared leaked</span>
+            {{else if not .Valid}}<span class="pill pill-down">integrity check failed</span>
             {{else if .Changed}}<span class="mono small">{{range $i, $p := .Changed}}{{if $i}}, {{end}}{{$p}}{{end}}</span>{{if .Oldest}}<div class="small muted">compared with no settings (the oldest version kept)</div>{{end}}
             {{else}}<span class="muted small">no change</span>{{end}}
           </td>

@@ -72,8 +72,9 @@ type childState struct {
 
 // Why a stale child was left running; one alert per pid and reason.
 const (
-	reasonRecent = "recent" // restarted within MinGap
-	reasonCheck  = "check"  // the updated files fail Validate
+	reasonRecent   = "recent"   // restarted within MinGap
+	reasonCheck    = "check"    // the updated files fail Validate
+	reasonExpected = "expected" // Validate holds the restart back as it expects to (StaleExpected): logged once, no alert
 )
 
 func (w *Watcher) interval() time.Duration { return orDefault(w.Interval, time.Minute) }
@@ -182,6 +183,21 @@ func (w *Watcher) check(ctx context.Context, c *Child, st *childState) {
 			return // shutting down: not a failed check
 		}
 		if verr != nil {
+			// A check that holds the restart back only until something already on its way (serve's Caddy
+			// check while the build setup installed waits for the restart of Mooring that loads its key)
+			// needs no one to act: logged once per pid, no alert.
+			var expected interface{ StaleExpected() bool }
+			if errors.As(verr, &expected) && expected.StaleExpected() {
+				if !st.notified[reasonExpected] {
+					if st.notified == nil {
+						st.notified = map[string]bool{}
+					}
+					st.notified[reasonExpected] = true
+					w.log().Info("hostproc: "+c.Name+" runs files a package upgrade replaced; not restarting it yet",
+						"pid", pid, "files", strings.Join(files, ","), "reason", verr.Error())
+				}
+				return
+			}
 			// No "restart Mooring" advice here: the relaunch would fail the same way and leave the child down.
 			what := "the updated files fail the start check (" + oneLine(verr.Error(), maxErrText) + "), so the old process keeps running; restarting Mooring would not start it either. Fix what the check reports (for an interrupted upgrade, `sudo dpkg --configure -a`) and run `sudo mooring doctor`; Mooring restarts it once the check passes."
 			// A check that holds the restart back for a reason other than the updated files (serve's Caddy

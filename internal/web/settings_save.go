@@ -31,6 +31,25 @@ type settingsRefusal struct {
 	status int
 	msg    string
 	fields map[string][]string
+	// tampered: refused because the newest stored version fails its check (msg is tamperedText), which
+	// the page's banner says already.
+	tampered bool
+}
+
+// shown is the refusal's message on a page about st: nothing (what was not done, the banner says why)
+// when it is the banner's text.
+func (e *settingsRefusal) shown(st *settingsState, nothing string) string {
+	if e.tampered && st.tampered {
+		return nothing
+	}
+	return e.msg
+}
+
+// settingsRefuseBlocked is the refusal of a save or restore while settingsBlocked says why not.
+func settingsRefuseBlocked(st *settingsState, why string) *settingsRefusal {
+	r := settingsRefuse(http.StatusConflict, "%s", why)
+	r.tampered = st.tampered
+	return r
 }
 
 func (e *settingsRefusal) Error() string { return e.msg }
@@ -69,13 +88,13 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 // values, never the submitted ones.
 func (s *Server) settingsRenderRefusal(w http.ResponseWriter, r *http.Request, st *settingsState, section string, rerr *settingsRefusal) {
 	if rerr.status == http.StatusConflict {
-		st = s.settingsLoad(r.Context())
+		st = s.settingsReload(r.Context(), st)
 	}
 	v := s.settingsBuildView(st, sessionUser(r), rerr.fields)
-	v.Err = rerr.msg
+	v.Err = rerr.shown(st, "Nothing was saved.")
 	for _, sv := range v.Sections {
 		if sv.ID == section {
-			sv.Err = rerr.msg
+			sv.Err = v.Err
 		}
 	}
 	s.renderSettings(w, r, rerr.status, "settings.html", "Settings", &settingsPage{Set: v})
@@ -91,7 +110,7 @@ func settingsExpectID(r *http.Request) (int64, bool) {
 // It returns the new version's id (0: nothing changed).
 func (s *Server) settingsSaveSection(r *http.Request, st *settingsState, sec config.Section) (int64, *settingsRefusal) {
 	if why := s.settingsBlocked(st); why != "" {
-		return 0, settingsRefuse(http.StatusConflict, "%s", why)
+		return 0, settingsRefuseBlocked(st, why)
 	}
 	expect, ok := settingsExpectID(r)
 	if !ok {
@@ -508,6 +527,8 @@ type settingsHistoryView struct {
 	Unavailable string
 	Blocked     string
 	Tampered    bool
+	Leaked      bool // with Tampered: the newest version is signed with a key declared leaked
+	Unfinished  bool // with Leaked: the key change is not complete (every settings restore is refused)
 	Version     int64
 	Rows        []*settingsHistoryRow
 	Has2FA      bool
@@ -522,6 +543,7 @@ type settingsHistoryRow struct {
 	Source     string
 	Note       string
 	Valid      bool
+	Leaked     bool     // not Valid: signed with a key declared leaked
 	Changed    []string // vs the version before it (an empty document for the oldest kept)
 	Oldest     bool
 	Current    bool
@@ -533,7 +555,7 @@ type settingsHistoryRow struct {
 }
 
 func (s *Server) settingsBuildHistory(ctx context.Context, st *settingsState, username string) *settingsHistoryView {
-	v := &settingsHistoryView{Tampered: st.tampered, Version: st.id(), Has2FA: s.security().totpEnabled(username), Keep: settingsstore.KeepVersions}
+	v := &settingsHistoryView{Tampered: st.tampered, Leaked: st.leaked, Unfinished: st.leaked && st.unfinished, Version: st.id(), Has2FA: s.security().totpEnabled(username), Keep: settingsstore.KeepVersions}
 	if s.settings.Store == nil {
 		v.Unavailable = "The dashboard settings are not available in this service. Settings come from config.yaml only."
 		return v
@@ -563,7 +585,17 @@ func (s *Server) settingsBuildHistory(ctx context.Context, st *settingsState, us
 				row.Changed, _ = config.DocumentChanged(prev, h.Doc)
 			}
 		}
+		var leaked, unfinished bool
+		if !h.Valid {
+			leaked, unfinished = st.leak.of(ctx, h.ID)
+		}
 		switch {
+		case leaked && unfinished:
+			row.Leaked = true
+			row.RestoreWhy = fmt.Sprintf("Review it with sudo mooring settings show %d. The key change is not complete, so sudo mooring settings restore is refused until it is; after that, accept it with sudo mooring settings restore %d --unverified --yes", h.ID, h.ID)
+		case leaked:
+			row.Leaked = true
+			row.RestoreWhy = fmt.Sprintf("Review it with sudo mooring settings show %d; accept it with sudo mooring settings restore %d --unverified --yes", h.ID, h.ID)
 		case !h.Valid:
 			row.RestoreWhy = "Fails its integrity check"
 		case row.Current:
@@ -616,10 +648,10 @@ func (s *Server) handleSettingsRestore(w http.ResponseWriter, r *http.Request) {
 	id, rerr := s.settingsRestore(r, st)
 	if rerr != nil {
 		if rerr.status == http.StatusConflict {
-			st = s.settingsLoad(r.Context())
+			st = s.settingsReload(r.Context(), st)
 		}
 		h := s.settingsBuildHistory(r.Context(), st, sessionUser(r))
-		h.Err = rerr.msg
+		h.Err = rerr.shown(st, "Nothing was restored.")
 		paths := make([]string, 0, len(rerr.fields))
 		for p := range rerr.fields {
 			paths = append(paths, p)
@@ -640,7 +672,7 @@ func (s *Server) handleSettingsRestore(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) settingsRestore(r *http.Request, st *settingsState) (int64, *settingsRefusal) {
 	if why := s.settingsBlocked(st); why != "" {
-		return 0, settingsRefuse(http.StatusConflict, "%s", why)
+		return 0, settingsRefuseBlocked(st, why)
 	}
 	expect, ok := settingsExpectID(r)
 	from, err := strconv.ParseInt(strings.TrimSpace(r.PostFormValue("id")), 10, 64)
@@ -659,6 +691,12 @@ func (s *Server) settingsRestore(r *http.Request, st *settingsState) (int64, *se
 		return 0, settingsRefuse(http.StatusInternalServerError, "Version %d could not be read. Nothing was restored.", from)
 	}
 	if !v.Valid {
+		switch leaked, unfinished := st.leak.of(r.Context(), from); {
+		case leaked && unfinished:
+			return 0, settingsRefuse(http.StatusConflict, "Version %d is signed with encryption_key_previous, which is declared leaked, so it can't be restored here. Review it with sudo mooring settings show %d. The key change is not complete, so sudo mooring settings restore is refused until it is; after that, accept it with sudo mooring settings restore %d --unverified --yes.", from, from, from)
+		case leaked:
+			return 0, settingsRefuse(http.StatusConflict, "Version %d is signed with encryption_key_previous, which is declared leaked, so it can't be restored here. Review it with sudo mooring settings show %d; accept it with sudo mooring settings restore %d --unverified --yes.", from, from, from)
+		}
 		return 0, settingsRefuse(http.StatusConflict, "Version %d fails its integrity check, so it can't be restored.", from)
 	}
 	changed, err := config.DocumentChanged(st.doc, v.Doc)

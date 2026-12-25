@@ -430,12 +430,13 @@ is an optional second key of the same form: the key used before a key change.
 | What | Key used |
 |---|---|
 | Values Mooring stores encrypted (secrets, credentials) | Written with `encryption_key`. Read with `encryption_key`, then with `encryption_key_previous` when it is set. |
-| Stored `mooring.yaml` versions | Each carries an HMAC keyed from `encryption_key`. A version whose HMAC does not verify under `encryption_key` is not used for a deploy or a rollback. |
-| Stored [dashboard settings](./settings.md) versions | Each carries an HMAC keyed from `encryption_key`. A version that verifies under `encryption_key` or `encryption_key_previous` is valid. When the newest one verifies under neither, Mooring runs on `config.yaml` and the defaults ([Integrity check](./settings.md#integrity-check)). |
-| The Caddy build record (`<data_dir>/bin/caddy.sums`) | An HMAC keyed from `encryption_key`. A record that verifies with `encryption_key_previous` is accepted. |
+| Stored `mooring.yaml` versions | Each carries an HMAC keyed from `encryption_key`. A version whose HMAC does not verify under `encryption_key` is not used for a deploy or a rollback. After a leak, versions signed with the leaked key are not signed again ([After a leak of the master key](#after-a-leak-of-the-master-key)). |
+| Stored [dashboard settings](./settings.md) versions | Each carries an HMAC keyed from `encryption_key`. A version that verifies under `encryption_key`, or under `encryption_key_previous` while that key is not declared leaked, is valid. When the newest one is not valid, Mooring runs on `config.yaml` and the defaults ([Integrity check](./settings.md#integrity-check)). |
+| The Caddy build record (`<data_dir>/bin/caddy.sums`) | An HMAC keyed from `encryption_key`. A record that verifies with `encryption_key_previous` is accepted, unless that key is declared leaked. |
 | The key check | A known value sealed with the master key and stored in the database. `serve`, `verify-key`, `token` and `secret import` check it. Only `serve` writes it: on a new database, and when a key change completes. |
-| The key-change record | The settings row `key_change`: which change of `encryption_key` the database is in or last completed (`moving` or `done`). It names the two keys by a fingerprint (HMAC-SHA256 under the key), never by the key. Only `serve` writes it. |
-| `.mbk` backups | Written with `encryption_key`. `restore` and `restore-volume` try `encryption_key`, then `encryption_key_previous`. |
+| The key-change record | The settings row `key_change`: which change of `encryption_key` the database is in or last completed (`moving` or `done`; after a leak `moving-leaked` or `done-leaked`). It names the two keys by a fingerprint (HMAC-SHA256 under the key), never by the key. Only `serve` writes it. |
+| The keys declared leaked | The settings row `leaked_keys`: the fingerprint of every key ever declared leaked on the database. `serve` adds a key at the start that records a change from it after a leak, in the same transaction as the key-change record. `restore` copies the list into the restored database. No key is removed from it ([After a leak of the master key](#after-a-leak-of-the-master-key)). |
+| `.mbk` backups | Written with `encryption_key`. `restore` and `restore-volume` try `encryption_key`, then `encryption_key_previous`. A backup that opens only with a key declared leaked is restored with a warning ([Backups and archives made with an old key](#backups-and-archives-made-with-an-old-key)). |
 | Security-log archive objects and seals | Written with `encryption_key`. `mooring security-logs verify` and `decrypt` try `encryption_key`, then `encryption_key_previous`. |
 | Hashed personal data in security logs (`h:…`) | Keyed from `encryption_key`. Not changed by a key change. |
 
@@ -494,19 +495,43 @@ At every start with `encryption_key_previous` set, before anything else uses the
 6. When steps 2 to 5 succeeded, stores the key check under `encryption_key` and records the change
    as `done`, in one transaction.
 
+With `encryption_key_previous_leaked: true` the steps differ:
+[After a leak of the master key](#after-a-leak-of-the-master-key).
+
 | Start log line | Meaning |
 |---|---|
 | `INFO key change: the move to encryption_key is complete` | Steps 1 to 6 succeeded. `values_rekeyed`, `versions_resigned` and `settings_resigned` count what was moved at this start: `0` when nothing was left. |
 | `INFO key change: encryption_key_previous is no longer needed by the database; …` | The change is recorded as `done`. Remove `encryption_key_previous` from `config.yaml`. |
 | `WARN key change: stored values that open with neither encryption_key nor encryption_key_previous are left as they are` with `<table>=<count>` | Values neither key opens, counted by database table (`env_blobs`, `app_git`, `alert_channels`, …). The key change completes. |
 | `WARN key change: stored mooring.yaml versions that verify under neither encryption_key nor encryption_key_previous are left as they are, and stay refused` with `count` | A rollback to those versions stays refused. Deploy the app to store a new version. The key change completes. |
-| `WARN key change: stored dashboard settings versions that verify under neither encryption_key nor encryption_key_previous are left as they are, and stay refused` with `count` | Those versions can't be restored. When the newest is one of them, see [Integrity check](./settings.md#integrity-check). The key change completes. |
+| `WARN key change: stored dashboard settings versions that verify under neither encryption_key nor encryption_key_previous are left as they are, and stay refused` with `count` | Those versions are restored only with `sudo mooring settings restore ID --unverified --yes`. When the newest is one of them, see [Integrity check](./settings.md#integrity-check). The key change completes. |
 | `ERROR key change: moving the data to encryption_key did not finish; …` with `err` | A step failed; `err` names it. The service starts and reads with both keys. The change stays `moving`, and the next start runs the steps again. |
+| `ERROR key change: moving the data to encryption_key did not start; encryption_key_previous is still needed, and the next start tries again` with `err` | The steps could not be prepared: the database could not be read. The service starts and reads with both keys. The change stays `moving`. |
 | `INFO edge: the Caddy build record was made with encryption_key_previous; wrote it again with encryption_key` | Step 5 rewrote the record. |
+| `WARN key change after a leak: encryption_key_previous was declared leaked after a routine change from it to encryption_key had started or finished; …` | `encryption_key_previous_leaked: true` was set after a change between the same two keys had started or completed without it. What that change signed again with `encryption_key` is valid and is not listed by the lines below. The start runs the steps of [a change after a leak](#after-a-leak-of-the-master-key). |
+| `WARN key change after a leak: stored values that open with neither encryption_key nor encryption_key_previous are left as they are` with `<table>=<count>` | As the line without `after a leak`. |
+| `WARN key change after a leak: these values could be read with the leaked key: change each at its source and enter it again` with `table`, `what`, and `apps` or `channels` | One line per table that holds encrypted values. `what` says what the values are; `apps` or `channels` names whose they are. A `github_connection` line has neither. |
+| `WARN key change after a leak: the stored mooring.yaml versions of these apps were signed with the leaked key and stay refused: deploy each app from git; rollbacks to those versions stay refused` with `apps` and `versions` | Deploy each app in `apps` from git. |
+| `WARN key change after a leak: the newest dashboard settings version was signed with the leaked key and is not used: …` with `versions` and `newest` | Mooring runs on `config.yaml` and the defaults until a version is reviewed and accepted (step 9 of [the steps](#steps-after-a-leak)). |
+| `WARN key change after a leak: older dashboard settings versions were signed with the leaked key and are not accepted: …` with `versions` | The newest version is valid. The older ones signed with the leaked key are restored only with `sudo mooring settings restore ID --unverified --yes`. |
+| `INFO key change after a leak: the move to encryption_key is complete` | The values were moved and the change is recorded as `done-leaked`. `versions_leaked_key` and `settings_leaked_key` count the versions only the leaked key signed; `versions_invalid` and `settings_invalid` count those neither key signed. |
+| `INFO key change after a leak: next: …` | What is left to do: steps 9 to 14 of [the steps](#steps-after-a-leak). |
+| `ERROR key change after a leak: moving the data to encryption_key did not finish; encryption_key_previous is still needed, and the next start tries again` with `err` | As the line without `after a leak`. The change stays `moving-leaked`. |
+| `ERROR key change after a leak: moving the data to encryption_key did not start; encryption_key_previous is still needed, and the next start tries again` with `err` | As the line without `after a leak`. The change stays `moving-leaked`. |
+| `ERROR encryption_key is a key declared leaked; not starting` with `detail` and `hint` | The start is refused (exit status `78`): [Keys declared leaked](#keys-declared-leaked). |
+| `ERROR encryption_key_previous_leaked is set while the keys go back from an unfinished key change; not starting` with `detail` and `hint` | The start is refused (exit status `78`): `encryption_key` is the old key of the unfinished change and `encryption_key_previous` its new key ([Keys declared leaked](#keys-declared-leaked)). |
+| `ERROR encryption_key_previous_leaked is set while encryption_key is the old key of the last key change; not starting` with `detail` and `hint` | The start is refused (exit status `78`): `encryption_key` is the old key of the last, completed change and `encryption_key_previous` its new key ([Keys declared leaked](#keys-declared-leaked)). |
+| `ERROR encryption_key_previous_leaked is set, but encryption_key is the key this database uses now; not starting` with `detail` and `hint` | The start is refused (exit status `78`): the keys are the wrong way round, or `encryption_key_previous` is a key nothing in the database is stored under any more ([Keys declared leaked](#keys-declared-leaked)). |
+| `ERROR the list of keys declared leaked in the database is corrupt; not starting` with `detail` and `hint` | The start is refused (exit status `78`): [Keys declared leaked](#keys-declared-leaked). |
+| `WARN key change after a leak: could not record that the change is complete; older versions of Mooring keep refusing this database until a start without encryption_key_previous records it` with `err` | At a start without `encryption_key_previous`, the record could not be changed from `done-leaked` to `done`. The start goes on; the next start without `encryption_key_previous` tries again. |
+| `ERROR key change after a leak: the newest stored dashboard settings are signed with encryption_key_previous, which is declared leaked; running on config.yaml and the defaults alone until they are reviewed and accepted` with `version` and `hint` | Logged after the key-change lines. The newest dashboard settings version is not used ([Integrity check](./settings.md#integrity-check)). |
+| `WARN key change: stored values don't open with encryption_key; if you changed encryption_key, set encryption_key_previous to the old key and restart` with `table`, `count`, and `apps` or `channels` (neither for `github_connection`) | At a start without `encryption_key_previous`: values of that table don't open with `encryption_key`. For `env_blobs`, `count` leaves out older versions of an app's environment and `older_versions` counts them. |
+| `WARN key change: could not check that the stored values open with encryption_key` with `err` | The check of the line above failed. The start goes on. |
+| `WARN key change: could not record the alert about stored values that don't open with encryption_key` with `err` | The `key_values_unreadable` alert could not be raised or resolved. |
 
 - The steps run at every start while `encryption_key_previous` is set. A stop or a crash during
   them loses nothing: the next start does the rest.
-- While the change is `moving`, the service starts only with its two keys:
+- While the change is `moving` or `moving-leaked`, the service starts only with its two keys:
   `encryption_key` the new key and `encryption_key_previous` the old key, or the other way round.
   Any other keys are refused (exit status `78`):
 
@@ -517,18 +542,380 @@ At every start with `encryption_key_previous` set, before anything else uses the
 
   `detail` says which configured key is the old or the new key of the change. The `hint` is
   `set encryption_key to the new key and encryption_key_previous to the old key, or the other way
-  round to go back to the old key, then: sudo systemctl restart mooring`.
+  round to go back to the old key, then: sudo systemctl restart mooring`. During a change from a
+  key declared leaked the `hint` is
+  `a change from a leaked key can only be finished: set encryption_key to the new key and encryption_key_previous to the leaked key, then: sudo systemctl restart mooring`.
 - Finish one key change before starting the next.
 - When neither key opens the key check, Mooring does not start:
   `encryption_key does not match the database; not starting`
   ([exit status 78](./troubleshooting.md#the-service-does-not-start)).
 - Hashed personal data in security logs: after a change the same value hashes to a different
   `h:` value. A search does not match events stored before the change.
-- If the old key leaked, also change the secrets Mooring stores (app environment values, git
-  credentials, webhook secrets, alert channel settings, the GitHub connection), then deploy each
-  app. A key change does not change them. A stored `mooring.yaml` version written with the leaked
-  key verifies under it and is signed again too: do not roll back to a version made before the
-  change.
+- If the old key leaked, follow [After a leak of the master key](#after-a-leak-of-the-master-key)
+  instead. A routine change signs again what the old key signed, including what someone holding
+  it wrote.
+
+At every start without `encryption_key_previous`, Mooring checks that every stored encrypted value
+opens with `encryption_key`. The start goes on in every case. Values that don't open, left under
+another key by a change outside the key-change record (by an older version of Mooring, or in a
+restored database), are logged once per table and raise the `key_values_unreadable` alert (level
+`warning`):
+`<N> stored values don't open with encryption_key (<table>=<count>, …). If you changed encryption_key, set encryption_key_previous to the old key and restart. Setting encryption_key_previous can't help for values that neither key opens: enter those again (<what>, …); the start log names the apps and alert channels they belong to.`
+`<what>` names each table's values: `app environment values`, `git credentials, known_hosts and webhook secrets`,
+`ops interface secrets`, `config file templates`, `setup scripts`, `alert channel settings`,
+`the GitHub connection`.
+
+- When the old key leaked, also set `encryption_key_previous_leaked: true`: the start makes a
+  [change after a leak](#after-a-leak-of-the-master-key) from it.
+- Older versions of an app's environment are logged and not alerted.
+- A start that finds the same counts raises nothing. A start that finds other counts resolves the
+  open alert with
+  `The stored values that don't open with encryption_key changed; a new alert has the current count.`
+  and raises a new one.
+- A start that finds none resolves the alert: `Every stored value opens with encryption_key again.`
+- `sudo mooring verify-key` prints the same text ([`mooring verify-key`](./cli.md#mooring-verify-key)).
+
+### After a leak of the master key
+
+When `encryption_key` leaked, or a copy of `config.yaml` that holds it, change the key with
+`encryption_key_previous_leaked: true` in `config.yaml`. The flag declares the key in
+`encryption_key_previous` leaked. Without `encryption_key_previous` it has no effect now, and
+`config check` (`warning:`) and the start log (`WARN config:`) say
+`encryption_key_previous_leaked is set without encryption_key_previous: it has no effect now, but at the next change of encryption_key it declares that change's old key leaked. Remove it from config.yaml`.
+
+Only the old key of the change being made can be declared leaked: `encryption_key` must be the new
+key. A start with the flag set is refused when `encryption_key` already opens the database, unless
+the database records a change from `encryption_key_previous` to `encryption_key`, already
+declares `encryption_key_previous` leaked, or holds an encrypted value that opens only with
+`encryption_key_previous` ([Keys declared leaked](#keys-declared-leaked)). Such a value is left by
+a key change made outside the key-change record, by an older version of Mooring (after a
+downgrade, for example): `encryption_key_previous` is then the database's old key, and the change
+after a leak goes ahead. A start with the flag set is also refused while the keys go back from an
+unfinished key change (`encryption_key` its old key, `encryption_key_previous` its new key), unless
+the database already declares `encryption_key_previous` leaked
+([Go back to the old key](#go-back-to-the-old-key)). The same holds after the last key change is
+complete: with `encryption_key` its old key and `encryption_key_previous` its new key (the key the
+database uses now), a start with the flag set is refused, unless the database already declares
+`encryption_key_previous` leaked. The old key of the last change can't be the new key of a change
+after a leak: put a new key in `encryption_key` (`sudo mooring gen-key`). A key from two changes
+back can't be declared leaked at a start.
+`restore` and `restore-volume` with that key as `encryption_key_previous` and the flag set still
+warn about a backup made with it
+([Backups and archives made with an old key](#backups-and-archives-made-with-an-old-key)).
+
+At every start with `encryption_key_previous` set and declared leaked, before anything else uses
+the database, Mooring:
+
+1. Records the change as `moving-leaked`, from `encryption_key_previous` to `encryption_key`, and
+   adds `encryption_key_previous` to the database's list of keys declared leaked, in one
+   transaction.
+2. Encrypts again with `encryption_key` every stored value that opens only with
+   `encryption_key_previous`.
+3. Logs, without changing anything, which tables, apps and alert channels hold encrypted values,
+   which apps have stored `mooring.yaml` versions signed only with the leaked key, and how many
+   dashboard settings versions the leaked key signed.
+4. When steps 2 and 3 succeeded, stores the key check under `encryption_key` and records the change
+   as `done-leaked`, in one transaction.
+
+- Stored `mooring.yaml` versions, dashboard settings versions and the Caddy build record that
+  verify only under the leaked key are not signed again and are not accepted. Encrypted values open
+  with both keys while `encryption_key_previous` is set.
+- A rollback to a `mooring.yaml` version made before the change is refused.
+- A dashboard settings version signed with the leaked key is not used until it is reviewed and
+  accepted. Until then Mooring runs on `config.yaml` and the defaults
+  ([Integrity check](./settings.md#integrity-check)). When `config.yaml` with the defaults alone is
+  refused, the start is refused (exit status `78`), and Caddy and the L4 nginx, which run in the
+  service's unit, stop with it.
+- A Caddy build record made with the leaked key is refused, and the edge does not run
+  `<data_dir>/bin/caddy` or `caddy.bak` ([The record of installed builds](./edge-certificates.md#the-record-of-installed-builds)).
+- The first start without `encryption_key_previous` records the change as `done`, with the leak
+  kept.
+- While the change is recorded as `moving-leaked` or `done-leaked`, Mooring v0.36.0 to v0.40.0 do
+  not start on the database ([Upgrading during a key change](#upgrading-during-a-key-change)).
+
+#### Keys declared leaked
+
+A key stays declared leaked on the database for good, in the settings row `leaked_keys`. A key is
+declared leaked when it is in that list, when it is the old key of a change after a leak in the
+key-change record, or when it is `encryption_key_previous` and `encryption_key_previous_leaked: true`
+is set.
+
+- After the start that records the change, `encryption_key_previous_leaked` can be removed from
+  `config.yaml`. Removing it does not end the change after a leak.
+- A key declared leaked is never accepted for a signature again, whatever `config.yaml` says
+  later: dashboard settings versions and Caddy build records it signed stay refused.
+- A start whose `encryption_key` is a key declared leaked is refused (exit status `78`). This
+  covers going back to the leaked key, and `encryption_key_previous_leaked: true` with the same
+  key in `encryption_key` and `encryption_key_previous`.
+- `restore`, `restore-volume`, `secret import` and the `mooring settings` commands that store a
+  version refuse such an `encryption_key` too, and so do `config check` and the checks before a
+  restart (`verify-key`, `config edit`, **Restart Mooring**).
+- `restore` copies the list into the restored database
+  ([Backups and archives made with an old key](#backups-and-archives-made-with-an-old-key)).
+
+The refused start logs `encryption_key is a key declared leaked; not starting`:
+
+| `detail` | `hint` |
+|---|---|
+| `encryption_key is a key declared leaked on this database` | `put a new key in encryption_key (sudo mooring gen-key) and the leaked key in encryption_key_previous, then: sudo systemctl restart mooring` |
+| `encryption_key is a key declared leaked: encryption_key_previous_leaked is set and encryption_key is the same key as encryption_key_previous` | The same. |
+| `encryption_key is a key declared leaked: it is the old key of the unfinished key change` | `a change from a leaked key can only be finished: set encryption_key to the new key and encryption_key_previous to the leaked key, then: sudo systemctl restart mooring` |
+
+When the database's last change is complete and went to the key in `encryption_key_previous` (the
+leaked key put back in `encryption_key` after the change), the `hint` of
+`encryption_key is a key declared leaked on this database` is
+`encryption_key_previous is the key this database uses now: set encryption_key to it and remove encryption_key_previous, then: sudo systemctl restart mooring`.
+
+A start with `encryption_key_previous_leaked: true` is refused (exit status `78`) while the keys
+go back from an unfinished key change: the change is recorded as `moving`, `encryption_key` is its
+old key, `encryption_key_previous` is its new key, and the database does not declare
+`encryption_key_previous` leaked yet. It is refused whatever values the change has already moved.
+The start writes nothing and logs
+`encryption_key_previous_leaked is set while the keys go back from an unfinished key change; not starting`:
+
+| Field | Text |
+|---|---|
+| `detail` | `encryption_key_previous_leaked is set, but encryption_key is the old key of the unfinished key change and encryption_key_previous is its new key: which of them leaked is not known` |
+| `hint` | `if encryption_key, the old key of the change, is the key that leaked: swap encryption_key and encryption_key_previous and keep encryption_key_previous_leaked: true, then: sudo systemctl restart mooring. If encryption_key_previous, the new key of the change, is the key that leaked: swap them and remove encryption_key_previous_leaked, then: sudo systemctl restart mooring, and wait for the start log to say the move is complete; then change from that key after a leak: move it to encryption_key_previous, put a new key in encryption_key (sudo mooring gen-key), set encryption_key_previous_leaked: true, then: sudo systemctl restart mooring` |
+
+When the database already declares `encryption_key_previous` leaked, the flag declares nothing new
+and the start goes back from the change.
+
+A start with `encryption_key_previous_leaked: true` is also refused (exit status `78`) when the
+database's last key change is complete, `encryption_key` is its old key, `encryption_key_previous`
+is its new key (the key the database uses now), and the database does not declare
+`encryption_key_previous` leaked yet. It is refused whatever the key check and the stored values
+are under. The start writes nothing and logs
+`encryption_key_previous_leaked is set while encryption_key is the old key of the last key change; not starting`:
+
+| Field | Text |
+|---|---|
+| `detail` | `encryption_key_previous_leaked is set, but encryption_key is the old key of the last key change and encryption_key_previous is its new key, the key this database uses now: which of them leaked is not known` |
+| `hint` | `if encryption_key, the old key of the last change, is the key that leaked: swap encryption_key and encryption_key_previous and keep encryption_key_previous_leaked: true, then: sudo systemctl restart mooring. If encryption_key_previous, the key this database uses now, is the key that leaked: put a new key in encryption_key (sudo mooring gen-key), keep encryption_key_previous and encryption_key_previous_leaked: true, then: sudo systemctl restart mooring` |
+
+Without the flag the same keys are a key change back to the old key
+([Go back to the old key](#go-back-to-the-old-key)). When the database already declares
+`encryption_key_previous` leaked, the flag declares nothing new and the start goes ahead.
+
+Otherwise, a start with `encryption_key_previous_leaked: true` is refused (exit status `78`) when
+all of these hold:
+
+- `encryption_key` already opens the database's key check;
+- the database does not declare `encryption_key_previous` leaked yet;
+- no recorded change goes from `encryption_key_previous` to `encryption_key`;
+- no stored encrypted value opens only with `encryption_key_previous`.
+
+The keys are the wrong way round, the leaked key was left in `encryption_key`, or
+`encryption_key_previous` is an older key that nothing in the database is stored under any more.
+The start writes nothing and logs
+`encryption_key_previous_leaked is set, but encryption_key is the key this database uses now; not starting`:
+
+| Field | Text |
+|---|---|
+| `detail` | `encryption_key_previous_leaked is set, but encryption_key already opens this database, so it is not the new key` |
+| `hint` | `if encryption_key is the key that leaked, move it to encryption_key_previous, put a new key in encryption_key (sudo mooring gen-key) and keep encryption_key_previous_leaked: true; if encryption_key_previous is an older key that nothing in this database is stored under any more, remove encryption_key_previous and encryption_key_previous_leaked from config.yaml; then: sudo systemctl restart mooring` |
+
+When a stored encrypted value opens only with `encryption_key_previous`, the start is not refused:
+the key check is under `encryption_key`, values are left under `encryption_key_previous` by a key
+change made outside the key-change record, and the start makes the change after a leak from
+`encryption_key_previous`. The stored values are read for this check only when the other three
+conditions hold and the keys don't go back from an unfinished key change or from the last,
+completed one. When they can't be read,
+the start fails with
+`mooring serve: checking whether stored values open with encryption_key_previous: …` (exit status
+`1`) and systemd starts it again every 2 seconds.
+
+`config check`, `verify-key`, `config edit` and **Restart Mooring** refuse the same keys as these
+three refusals, in the same order, after the refusal of a key declared leaked. When the stored
+values can't be read, `verify-key` exits `1` with the same error, **Restart Mooring** says
+`Mooring was not restarted: the service might not start: checking whether stored values open with encryption_key_previous: …`,
+`config check` exits `2` with
+`the stored encrypted values can't be read to check which key they are under (checking whether stored values open with encryption_key_previous: …): <file> was not checked with these keys, and mooring will not start with them until the values can be read`
+([Keys and the database](./config-editing.md#keys-and-the-database)), and `config edit` installs
+the file with a note ([Keys in the copy](./config-editing.md#keys-in-the-copy)).
+
+A list of keys declared leaked that is not a list of key fingerprints (a stored `null` included)
+stops the start (exit status `78`) with
+`the list of keys declared leaked in the database is corrupt; not starting`, `detail`
+`the list of keys declared leaked in the database is corrupt` and `hint`
+`restore the database from a state backup (sudo mooring restore --from FILE --force, or --from-s3 latest --force); if encryption_key_previous is a key that has leaked, set encryption_key_previous_leaked: true in config.yaml, then: sudo systemctl restart mooring`.
+`config check`, `verify-key` and **Restart Mooring** say the same. A key-change record that can't
+be read is a plain start failure (exit status `1`), retried every 2 seconds:
+`mooring serve: the key-change record in the database is corrupt` for a corrupt one. `verify-key`
+then exits `1` with the same error, `config check` exits `2`, and **Restart Mooring** says
+`Mooring was not restarted: the service would not start: the key-change record in the database is corrupt`.
+A record that can't be read for another reason (a database error) gives
+`Mooring was not restarted: the service might not start: …`.
+Like the start, these read the list and the record before the key check: a corrupt list or record
+is reported also when neither key opens the database. `config edit` refuses neither. Without
+`encryption_key_previous`, its install is preceded by
+`note: what the database records about the keys can't be read (<reason>), so the service will not start until it can be`,
+for a corrupt record with `<reason>` `the key-change record in the database is corrupt`
+([Keys in the copy](./config-editing.md#keys-in-the-copy)).
+
+#### Steps after a leak
+
+1. Cut the access the leak gave. When `config.yaml` leaked, change at its source every credential
+   it holds: the S3 keys of `backups.s3` and `security_logs.archive.s3`, the tokens of
+   `edge.dns01_credentials`, `github.client_secret`, and the passwords and TOTP secrets of `auth`
+   and `users` (`mooring hash-password`, `mooring gen-totp`). Put the new values in
+   `config.yaml` with `sudo mooring config edit`, then run `sudo systemctl reload mooring`. A reload
+   that changes `auth` or `users` signs every session out. Keys a reload does not apply take effect
+   at the restart in step 7.
+2. While the leaked key is still `encryption_key`, keep copies to compare with later. They can
+   already hold changes made with the leaked key: use them only to compare.
+
+   ```bash
+   sudo mooring settings export > /root/settings-before.yaml
+   sudo mooring settings history --limit 200 > /root/settings-history.txt
+   ```
+
+   Note each app's deployed commit, marked **(current)** on its **Deploy history** page.
+3. Print a new key:
+
+   ```bash
+   sudo mooring gen-key
+   ```
+
+4. Open `config.yaml` with `sudo mooring config edit`. Put the new key in `encryption_key`, the
+   leaked key in `encryption_key_previous`, and declare it leaked. Do not restart yet.
+
+   ```yaml
+   encryption_key: "<new key>"
+   encryption_key_previous: "<leaked key>"
+   encryption_key_previous_leaked: true
+   ```
+
+   With the two keys the wrong way round, the edit is refused:
+   `encryption_key_previous_leaked is set, but encryption_key already opens this database, so it is not the new key, so the service would not start. To fix: …`.
+   With the old key of the last key change in `encryption_key` instead of a new key, the edit is
+   refused too:
+   `encryption_key_previous_leaked is set, but encryption_key is the old key of the last key change and encryption_key_previous is its new key, the key this database uses now: which of them leaked is not known, so the service would not start. To fix: …`.
+   When the newest dashboard settings version is signed with the leaked key, the edit is checked
+   with `config.yaml` and the defaults alone, as the service will run after the restart. When that
+   is refused (for example `edge.acme_email` is set only in the dashboard settings), the edit is
+   refused: set the keys it names in `config.yaml` in the same edit. When the Caddy build record
+   would be refused after the restart, the edit is installed with
+   `note: after the restart Mooring refuses to run its Caddy build (<data_dir>/bin/caddy): the record of builds Mooring installed (<data_dir>/bin/caddy.sums) was made with a key declared leaked. Install a fresh build recorded under encryption_key before the restart: sudo mooring setup --yes`.
+   Step 5 does that.
+5. When `<data_dir>/bin/caddy` exists (a Mooring-owned Caddy build), install a fresh build after
+   step 4 and before the restart:
+
+   ```bash
+   sudo mooring setup --yes
+   ```
+
+   It installs a build recorded under the new `encryption_key` and does not keep the old build as
+   `caddy.bak`: its plan says
+   `no earlier build is kept, as the record of builds Mooring installed does not verify`. Until the
+   restart, the running service does not run the new build and sends no alert about it. The Caddy
+   it runs keeps running. The log has
+   `edge: not running the file at the Mooring-owned Caddy build's path until Mooring restarts: it was recorded under the encryption_key the next restart uses`
+   (`INFO`). Any other file at `<data_dir>/bin/caddy` meanwhile is refused as not recorded, with
+   the `caddy_build_refused` alert ([The record of installed builds](./edge-certificates.md#the-record-of-installed-builds)).
+   A DNS-plugin install or a Caddy refresh by the running service fails meanwhile with
+   `edge: the Caddy build record was recorded under the encryption_key the next restart uses; no build is installed until Mooring restarts`.
+   After the restart the new build runs.
+6. Check the keys:
+
+   ```console
+   $ sudo mooring verify-key
+   verify-key: the key change after a leak is not recorded as finished: start the service once with encryption_key_previous set; the start log says when it is complete.
+   verify-key: encryption_key_previous_leaked is set, so the next start declares encryption_key_previous leaked: this database then lists it as leaked for good, and nothing it signed is signed again or accepted. If that key has not leaked, remove encryption_key_previous_leaked from config.yaml before you restart.
+   verify-key: the stored dashboard settings (version 7) are signed with encryption_key_previous, which is declared leaked: after the restart the service does not use them, and runs on config.yaml and the defaults alone, until they are reviewed and accepted (sudo mooring settings show 7, then sudo mooring settings restore 7 --unverified --yes)
+   ```
+
+   The third line is printed only when the newest dashboard settings version is signed with the
+   leaked key. When step 5 was not run, a last line says
+   `verify-key: after the restart Mooring refuses to run its Caddy build (…): …`. When the service
+   would not start after the restart, the command exits `1` with
+   `the service would not start after the restart: …` and the keys to set in `config.yaml`
+   ([`mooring verify-key`](./cli.md#mooring-verify-key)). With the two keys the wrong way round it
+   exits `1` with
+   `encryption_key_previous_leaked is set, but encryption_key already opens this database, so it is not the new key, so the service would not start: …`.
+7. Restart the service:
+
+   ```bash
+   sudo systemctl restart mooring
+   ```
+
+   From this start on, the database lists the leaked key as declared leaked.
+   `encryption_key_previous_leaked` can be removed from `config.yaml` now or in step 14.
+8. Read the start log:
+
+   ```bash
+   sudo journalctl -u mooring | grep 'key change'
+   ```
+
+   ```text
+   level=WARN msg="key change after a leak: these values could be read with the leaked key: change each at its source and enter it again" table=env_blobs what="environment values" apps="billing-api, shop"
+   level=WARN msg="key change after a leak: these values could be read with the leaked key: change each at its source and enter it again" table=alert_channels what="alert channel settings" channels=ops-mail
+   level=WARN msg="key change after a leak: the stored mooring.yaml versions of these apps were signed with the leaked key and stay refused: deploy each app from git; rollbacks to those versions stay refused" apps="billing-api, shop" versions=14
+   level=WARN msg="key change after a leak: the newest dashboard settings version was signed with the leaked key and is not used: Mooring runs on config.yaml and the defaults until you review a version and accept it with sudo mooring settings show ID, then sudo mooring settings restore ID --unverified --yes" versions=7 newest=7
+   level=INFO msg="key change after a leak: the move to encryption_key is complete" values_rekeyed=42 values_unreadable=0 versions_leaked_key=14 versions_invalid=0 settings_leaked_key=7 settings_invalid=0
+   level=INFO msg="key change after a leak: next: change the values listed above at their source and enter them again, review the dashboard settings, and deploy the apps listed above; if Mooring runs its own Caddy build and you did not run sudo mooring setup --yes before this start, run it now; then run sudo mooring verify-key, remove encryption_key_previous and encryption_key_previous_leaked from config.yaml, and restart: sudo systemctl restart mooring. Keep a copy of the old key offline while backups or security-log archives made with it are kept"
+   level=ERROR msg="key change after a leak: the newest stored dashboard settings are signed with encryption_key_previous, which is declared leaked; running on config.yaml and the defaults alone until they are reviewed and accepted" version=7 hint="…"
+   ```
+
+   Every line: [the start log lines](#change-the-key).
+9. Review the dashboard settings and accept a version:
+
+   ```bash
+   sudo mooring settings history                        # CHECK is LEAKED KEY for versions the leaked key signed
+   sudo mooring settings show 7                         # compare with the copy from step 2
+   sudo mooring settings restore 7 --unverified --yes
+   sudo systemctl restart mooring
+   ```
+
+   `show` prints the version's time, actor, source and note, `verifies under: encryption_key_previous (declared leaked)`,
+   and the stored settings. `restore --unverified --yes` stores them as a new version signed with
+   `encryption_key`, noted `restored from version 7 without verification`. To take no stored
+   version, run `sudo mooring settings reset`, then `sudo mooring settings import <file>` with a file
+   you reviewed ([`mooring settings`](./cli.md#mooring-settings)).
+10. Deploy each app the log lists from git. Before each deploy, open **Connection** on the app's
+    **Repository** page and check the **Repository URL**, the **Ref**, the credentials and
+    **Known hosts**. A rollback to a version from before the change stays refused.
+11. Change every value the log lists at its source, then enter it again:
+
+    | `table` | What to change |
+    |---|---|
+    | `env_blobs` | Each secret at its source, then on the app's **Environment** page. For a `generate:` secret, remove it there and deploy: the deploy creates a new value ([Generated secrets](./config-files-and-secrets.md#generated-secrets)). |
+    | `app_git` | The token or deploy key and **Known hosts** under **Connection**; for a repository connected with GitHub, **Reinstall deploy key**. The webhook: **Rotate webhook** on **Automation**, then the new URL and signing secret in your CI. |
+    | `github_connection` | Revoke the OAuth App's authorization in GitHub, click **Disconnect** on the repository list, then authorize **Connect with GitHub** again. |
+    | `alert_channels` | The password or token of each channel at its provider, then the channel under **Alerts**, **Channels**. |
+    | `app_ops` | The shared secret of the app's [ops interface](./app-ops-interface.md), in the app and in its ops settings. |
+    | `app_config_files` | Review each [config file](./config-files-and-secrets.md#config-files) template, and change the secrets it holds. |
+    | `setup_scripts` | Review each [setup script](./security.md#setup-scripts), and change the secrets it holds. |
+
+12. Revoke every API token (`sudo mooring token list`, `sudo mooring token revoke --id ID`) and mint
+    new ones. When step 1 did not change them, change every account's password and TOTP secret.
+13. Check the keys again:
+
+    ```console
+    $ sudo mooring verify-key
+    verify-key: OK, the key change after a leak is complete; encryption_key_previous is no longer needed by the database.
+    Before you remove it and encryption_key_previous_leaked from config.yaml: change the values the start log lists at their source and enter them again, review the dashboard settings, and deploy the apps it lists. If Mooring runs its own Caddy build and you did not run sudo mooring setup --yes before the restart, run it now. Keep a copy of the old key offline while backups or security-log archives made with it are kept.
+    ```
+
+14. Remove `encryption_key_previous` and `encryption_key_previous_leaked` from `config.yaml`
+    (`sudo mooring config edit`), restart the service, and take a new Mooring-state backup
+    (**Back up state now**). Keep a copy of the leaked key offline while backups or security-log
+    archives made with it are kept. The database keeps the leaked key in its list: a later start
+    with it as `encryption_key` is refused ([Keys declared leaked](#keys-declared-leaked)).
+
+#### What this does not cover
+
+- The secrets the leaked key opened. Whoever holds the key can read them in any copy of the
+  database or of a backup. Moving them to `encryption_key` does not change them.
+- Encrypted values written into the database with the leaked key. They open, and are moved to
+  `encryption_key` as they are.
+- Data a database writer can change without any key: sessions, API tokens, an app's repository
+  URL and ref, and routes.
+- What Mooring already applied: running containers, the files of deployed apps, certificates and
+  the edge configuration.
+- Backups and security-log archives made before the change. They open with the leaked key.
+- Code that ran on the server, and what it changed.
+- An attacker who still has access to the server.
 
 ### Go back to the old key
 
@@ -538,6 +925,34 @@ moves every value back to the old key. When the start log says the move is compl
 `encryption_key_previous`. Backups and security-log archives made while the new key was set are
 encrypted with it: keep a copy of the new key offline while you keep them.
 
+With the keys swapped, before the restart, `sudo mooring verify-key` prints
+`verify-key: the key change has not finished, and encryption_key is its old key: the next start goes back to the old key and moves the data back to it; the start log says when the move is complete (the configured keys are the change's two keys).`
+
+With `encryption_key_previous_leaked: true` set, going back is refused, whatever values the change
+has already moved ([Keys declared leaked](#keys-declared-leaked)). The `hint` says to finish the
+change instead: with the flag kept when the old key leaked, or without it when the new key leaked,
+then to change from the new key after a leak. When the database already declares the new key
+leaked, the flag declares nothing new and going back goes ahead.
+
+After a change is complete, going back to its old key is a new key change: the old key in
+`encryption_key`, the key the database uses now in `encryption_key_previous`, then restart. With
+`encryption_key_previous_leaked: true` set, that start is refused, whatever the key check and the
+stored values are under, unless the database already declares `encryption_key_previous` leaked
+([Keys declared leaked](#keys-declared-leaked)). After a leak of the key the database uses now, put
+a new key in `encryption_key` (`sudo mooring gen-key`), not the old key of the last change.
+
+A change after a leak can't be gone back from once a start has recorded it: the leaked key is
+declared leaked on the database, and a start with it as `encryption_key` is refused
+([Keys declared leaked](#keys-declared-leaked)). Before that start nothing is recorded, and
+`config.yaml` can still be changed back.
+
+- During such a change, a start refused for the unfinished change or for the leaked key has the
+  `hint`
+  `a change from a leaked key can only be finished: set encryption_key to the new key and encryption_key_previous to the leaked key, then: sudo systemctl restart mooring`.
+- After the change is complete, a start with the leaked key back in `encryption_key` and the new
+  key in `encryption_key_previous` has the `hint`
+  `encryption_key_previous is the key this database uses now: set encryption_key to it and remove encryption_key_previous, then: sudo systemctl restart mooring`.
+
 ### Upgrading during a key change
 
 A version before the key-change record (v0.35.x and earlier) did not move stored values. Upgrading
@@ -545,10 +960,54 @@ with `encryption_key_previous` set: keep it set until this version's start log s
 `key change: the move to encryption_key is complete`. Until then `sudo mooring verify-key` does not
 say the change is complete.
 
+Mooring v0.36.0 to v0.40.0 do not start on a database whose key change after a leak is recorded as
+`moving-leaked` or `done-leaked`. Their log has
+`mooring serve: the key-change record in the database is corrupt`, and systemd starts the service
+again every 2 seconds. Install the current version again. Its first start without
+`encryption_key_previous` records the change as `done`; from then on those versions start.
+
 ### Backups and archives made with an old key
 
 - `restore` and `restore-volume` try `encryption_key`, then `encryption_key_previous`. With the
   previous key they print `the backup was made with encryption_key_previous; decrypted with it`.
+- The live database's list of keys declared leaked and its key-change record are read one apart
+  from the other. A part that can't be read, a corrupt list included, leaves the other in use.
+- When `encryption_key_previous` is declared leaked, by `encryption_key_previous_leaked: true` or
+  by what can be read of the live database (its list of keys declared leaked, or its key-change
+  record), the next line is
+  `warning: encryption_key_previous is declared leaked, and this backup was made with it: whoever had the key could have made or changed the backup, so what it holds may be forged`.
+  The restore goes on.
+- When it is not, and a part of the live database can't be read, the line is
+  `note: could not check whether encryption_key_previous is declared leaked (the live database's <part> can't be read: <error>); if it is, what the backup holds may be forged`.
+  `<part>` is `key-change record`, `list of keys declared leaked`, or
+  `key-change record and its list of keys declared leaked`.
+- When `encryption_key` is a key declared leaked ([Keys declared leaked](#keys-declared-leaked)),
+  by the flag or by either part that can be read, both commands refuse and change nothing:
+  `encryption_key is a key declared leaked (nothing was restored); <hint>`
+  (`restore-volume`: `(the volume was NOT touched)`). The `<hint>`:
+
+  | When | `<hint>` |
+  |---|---|
+  | The live database's last change is complete and went to the key in `encryption_key_previous` | `encryption_key_previous is the key the live database uses now: set encryption_key to it and remove encryption_key_previous (to restore a backup made with the leaked key, put the leaked key in encryption_key_previous instead), then run this command again` |
+  | `encryption_key` is the leaked old key of the live database's unfinished key change, and `encryption_key_previous` its new key | `encryption_key is the leaked old key of the live database's unfinished key change: set encryption_key to the change's new key and encryption_key_previous to the leaked key, then run this command again` |
+  | The live database's last change is complete and went from the key in `encryption_key`, and `encryption_key_previous` is not set or is not that change's new key | `encryption_key is the leaked key the live database's last key change moved away from: set encryption_key to the key the live database uses now (the new key of that change); to restore a backup made with the leaked key, also put the leaked key in encryption_key_previous, otherwise remove encryption_key_previous; then run this command again` |
+  | Otherwise | `put a new key in encryption_key (sudo mooring gen-key) and the leaked key in encryption_key_previous, then run this command again` |
+- Before it replaces the live database, `restore` writes into the restored one every key declared
+  leaked that it can read: the backup's own list, the live database's list, and the leaked old key
+  of the live key-change record. When that adds keys, it prints
+  `the restored database keeps the keys declared leaked on the live database (<N> not in the backup's list)`.
+  The restored database then declares them leaked from its first start: no flag is needed.
+- `restore` refuses a backup whose own list declares `encryption_key` leaked:
+  `in the backup: encryption_key is a key declared leaked (nothing was replaced); put a new key in encryption_key (sudo mooring gen-key) and the leaked key in encryption_key_previous, then run this command again`.
+- When a part of the live database can't be read, the restore goes on with the other and prints
+  `warning: the restored database may not get every key declared leaked on the live database: its <part> can't be read`,
+  followed, when `encryption_key_previous` is set and is not declared leaked by the flag or by
+  what was read, by
+  `; if encryption_key_previous is a key that has leaked, set encryption_key_previous_leaked: true in config.yaml before you start the service`.
+  This is the way out of a corrupt list ([Keys declared leaked](#keys-declared-leaked)): restore a
+  state backup, and set the flag when `encryption_key_previous` is a key that has leaked.
+- Without a live database (a new server), only the backup's own list and
+  `encryption_key_previous_leaked` declare a key leaked.
 - A Mooring-state backup holds the database as it was when the backup was taken. A backup taken
   before the start log says `encryption_key_previous is no longer needed` can hold values under
   the old key, including a backup taken after `encryption_key` was changed. After restoring one,

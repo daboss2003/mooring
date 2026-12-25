@@ -178,7 +178,7 @@ var Movable = []MovableKey{
 // of trust, and what a stolen dashboard session must never change. An entry covers the key itself
 // and everything under it (a list's entries and an object's keys).
 var FileOnly = []string{
-	"bind_addr", "encryption_key", "encryption_key_previous", "ip_allowlist", "trust_proxy", "trusted_proxies",
+	"bind_addr", "encryption_key", "encryption_key_previous", "encryption_key_previous_leaked", "ip_allowlist", "trust_proxy", "trusted_proxies",
 	"auth", "users", "admin", "cookie", "github", "setup",
 	"edge.mode", "edge.cas", "edge.l4_nginx_digest", "edge.caddy_sha256", "edge.client_ip_header", "edge.dns01_credentials",
 	"docker.proxy_addr", "docker.external_proxy",

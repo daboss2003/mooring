@@ -28,10 +28,12 @@ var realRekeySteps = serveRekeySteps
 type fakePass struct {
 	order                                     []string
 	valuesErr, defsErr, settingsErr, caddyErr error
-	finishErr                                 error
+	countErr, finishErr                       error
 	values                                    rekey.Result
 	versions                                  definition.ResignCounts
 	settings                                  settingsstore.ResignCounts
+	counted                                   leakCount    // what the count step of a change after a leak finds
+	leaked                                    bool         // the pass of a change after a leak
 	finish                                    func() error // the real finish, when set
 	atValues                                  func()       // runs when the values step starts
 	// settingsStep, when set, is the settings step (the real one, kept by withPassSettingsFailing).
@@ -40,6 +42,11 @@ type fakePass struct {
 
 func (f *fakePass) steps() rekeySteps {
 	return rekeySteps{
+		leaked: f.leaked,
+		count: func(context.Context) (leakCount, error) {
+			f.order = append(f.order, "count")
+			return f.counted, f.countErr
+		},
 		values: func(context.Context) (rekey.Result, error) {
 			f.order = append(f.order, "values")
 			if f.atValues != nil {
@@ -677,7 +684,9 @@ func TestRekeyCaddyRecordStep(t *testing.T) {
 	}
 	cfg := &config.Config{DataDir: dataDir, EncryptionKey: b64(rotNewKey), EncryptionKeyPrevious: b64(rotOldKey)}
 	log, buf := textLog()
-	steps, err := serveRekeySteps(cfg, nil, cipherOf(t, rotNewKey, rotOldKey), log)
+	db := openTestDB(t, t.TempDir())
+	defer db.Close()
+	steps, err := serveRekeySteps(cfg, db, cipherOf(t, rotNewKey, rotOldKey), log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -701,7 +710,9 @@ func TestRekeyCaddyRecordStepAsRoot(t *testing.T) {
 	dataDir := t.TempDir()
 	cfg := &config.Config{DataDir: dataDir, EncryptionKey: b64(rotNewKey), EncryptionKeyPrevious: b64(rotOldKey)}
 	log, _ := textLog()
-	steps, err := serveRekeySteps(cfg, nil, cipherOf(t, rotNewKey, rotOldKey), log)
+	db := openTestDB(t, t.TempDir())
+	defer db.Close()
+	steps, err := serveRekeySteps(cfg, db, cipherOf(t, rotNewKey, rotOldKey), log)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -15,6 +15,10 @@
     "encryption_key_previous": {
       "type": ["string", "number", "boolean", "null"]
     },
+    "encryption_key_previous_leaked": {
+      "type": ["boolean", "string", "null"],
+      "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+    },
     "ip_allowlist": {
       "type": ["array", "null"],
       "items": {

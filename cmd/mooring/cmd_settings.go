@@ -17,6 +17,7 @@ import (
 	"text/tabwriter"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/daboss2003/mooring/internal/alert"
 	"github.com/daboss2003/mooring/internal/alertstore"
@@ -46,7 +47,10 @@ const cliSettingsUsage = `usage: mooring settings <command> [--config PATH]
   export                 print the stored settings as YAML
   import  FILE           replace the stored settings with the settings in FILE
   history [--limit N]    the stored versions, newest first
-  restore ID             store version ID again as the newest
+  show    ID             one stored version as stored, and which key it verifies under
+  restore ID [--unverified --yes]
+                         store version ID again as the newest; with --unverified --yes also a
+                         version that fails its integrity check (review it with show first)
   verify                 check every stored version and the config they make with config.yaml
   reset                  store an empty version: config.yaml and the defaults only
   adopt   [--yes]        copy the settings config.yaml sets into the dashboard settings
@@ -88,11 +92,12 @@ type cliSettingsOut struct{ out, err io.Writer }
 
 // cliSettingsArgs is a parsed command line.
 type cliSettingsArgs struct {
-	config  string
-	section string
-	limit   int
-	yes     bool
-	pos     []string
+	config     string
+	section    string
+	limit      int
+	yes        bool
+	unverified bool
+	pos        []string
 }
 
 // cliSettingsCmd is one subcommand: the flags it takes besides --config, its positional arguments.
@@ -112,7 +117,8 @@ var cliSettingsCmds = map[string]cliSettingsCmd{
 	"export":  {run: cliSettingsExport},
 	"import":  {args: []string{"FILE"}, run: cliSettingsImport},
 	"history": {flags: []string{"limit"}, run: cliSettingsHistory},
-	"restore": {args: []string{"ID"}, run: cliSettingsRestore},
+	"show":    {args: []string{"ID"}, run: cliSettingsShow},
+	"restore": {args: []string{"ID"}, flags: []string{"unverified", "yes"}, run: cliSettingsRestore},
 	"verify":  {run: cliSettingsVerify},
 	"reset":   {run: cliSettingsReset},
 	"adopt":   {flags: []string{"yes"}, run: cliSettingsAdopt},
@@ -162,8 +168,12 @@ func cliSettingsParse(verb string, c cliSettingsCmd, args []string) (a *cliSetti
 			use += " [--section S]"
 		case "limit":
 			use += " [--limit N]"
+		case "unverified":
+			use += " [--unverified --yes]"
 		case "yes":
-			use += " [--yes]"
+			if !slices.Contains(c.flags, "unverified") {
+				use += " [--yes]"
+			}
 		}
 	}
 	use += " [--config PATH]"
@@ -185,10 +195,15 @@ func cliSettingsParse(verb string, c cliSettingsCmd, args []string) (a *cliSetti
 		if name != "config" && !slices.Contains(c.flags, name) {
 			return nil, false, usageError("settings %s: unknown flag %s\n%s", verb, "--"+name, use)
 		}
-		if name == "yes" {
-			a.yes = !hasValue || value == "true"
+		if name == "yes" || name == "unverified" {
+			on := !hasValue || value == "true"
 			if hasValue && value != "true" && value != "false" {
-				return nil, false, usageError("settings %s: --yes takes no value\n%s", verb, use)
+				return nil, false, usageError("settings %s: --%s takes no value\n%s", verb, name, use)
+			}
+			if name == "yes" {
+				a.yes = on
+			} else {
+				a.unverified = on
 			}
 			continue
 		}
@@ -350,12 +365,16 @@ func (v *cliSettingsView) state() string {
 	switch {
 	case st.NoDB:
 		return "dashboard settings: none (no database yet at " + filepath.Join(v.file.DataDir, "mooring.db") + "): config.yaml and the defaults apply"
+	case st.NoTable && st.NotMigrated:
+		return "dashboard settings: none (" + settingsNotMigratedText + "): config.yaml and the defaults apply"
 	case st.NoTable:
 		return "dashboard settings: none yet (the database is from before v0.37.0; the service adds the table at its next start)"
 	case st.ReadErr != nil:
 		return "dashboard settings: can't be read (" + st.ReadErr.Error() + "): showing config.yaml and the defaults"
 	case st.KeyMismatch:
 		return fmt.Sprintf("dashboard settings: version %d can't be checked: the configured encryption_key does not open this database's key check; showing config.yaml and the defaults", st.Version.ID)
+	case st.Leaked:
+		return fmt.Sprintf("dashboard settings: version %d is signed with encryption_key_previous, which is declared leaked, and is not applied: showing config.yaml and the defaults\n  %s", st.Version.ID, v.tamperedAdvice())
 	case st.Tampered:
 		return fmt.Sprintf("dashboard settings: version %d fails its integrity check and is not applied: showing config.yaml and the defaults\n  %s", st.Version.ID, v.tamperedAdvice())
 	case st.Version == nil:
@@ -406,6 +425,13 @@ func (v *cliSettingsView) from(path string) string {
 // or reset; when config.yaml alone is refused (and so a reset would be), restore or set the missing
 // keys in config.yaml.
 func (v *cliSettingsView) tamperedAdvice() string {
+	if v.st.Leaked {
+		advice := settingsLeakedAcceptWhen(v.st.Version.ID, v.st.Unfinished)
+		if v.refusal != nil {
+			advice = "set the missing keys in config.yaml" + cliSettingsKeysNote(v.missing()) + ", or " + advice
+		}
+		return advice
+	}
 	if v.refusal != nil {
 		return tamperedRecoverFix(v.missing())
 	}
@@ -521,6 +547,8 @@ func cliSettingsExport(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut
 	switch {
 	case v.st.KeyMismatch:
 		return errors.New(settingsKeyMismatchText + ": the stored settings can't be checked with it (see: sudo mooring verify-key)")
+	case v.st.Leaked:
+		return errors.New(settingsLeakedText(v.st.Version.ID) + ": " + v.tamperedAdvice())
 	case v.st.Tampered:
 		return errors.New(settingsTamperedText + ": " + v.tamperedAdvice())
 	case v.st.ReadErr != nil:
@@ -599,39 +627,96 @@ func cliSettingsReadOnlyOnce(ctx context.Context, dbPath, mode string, fn func(d
 	return fn(&store.DB{DB: sqldb, Path: dbPath})
 }
 
+// cliSettingsStored is what history and verify read: stored versions, newest first.
+type cliSettingsStored struct {
+	vs []settingsstore.Version
+	// leaked holds the ids of the versions that fail their check and verify under
+	// encryption_key_previous, declared leaked (settingsSignedByLeaked).
+	leaked map[int64]bool
+	// mismatch: the configured key doesn't open the database's key check.
+	mismatch bool
+	// unfinished: the key-change record is an unfinished change; every settings writer, restore
+	// included, is refused until it is complete (checkKeyForSecretWrite).
+	unfinished bool
+}
+
 // cliSettingsReadVersions reads up to limit stored versions, newest first, read-only. settingsstore.
-// ErrNoTable for a database from before the settings table. mismatch: the configured key doesn't open
-// the database's key check.
-func cliSettingsReadVersions(ctx context.Context, file *config.Config, limit int) (vs []settingsstore.Version, mismatch bool, err error) {
+// ErrNoTable for a database from before the settings table, settingsstore.ErrNoSettings for one that was
+// never migrated (store.Migrated).
+func cliSettingsReadVersions(ctx context.Context, file *config.Config, limit int) (out cliSettingsStored, err error) {
 	cur, prev, err := configKeys(file)
 	if err != nil {
-		return nil, false, err
+		return out, err
 	}
 	c, err := openCipher(file)
 	if err != nil {
-		return nil, false, err
+		return out, err
 	}
 	err = cliSettingsReadOnly(ctx, filepath.Join(file.DataDir, "mooring.db"), func(db *store.DB) error {
+		out = cliSettingsStored{leaked: map[int64]bool{}}
 		var one int
 		err := db.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings_versions'`).Scan(&one)
 		if errors.Is(err, sql.ErrNoRows) {
+			switch migrated, err := store.Migrated(ctx, db.DB); {
+			case err != nil:
+				return err
+			case !migrated:
+				return settingsstore.ErrNoSettings
+			}
 			return settingsstore.ErrNoTable
 		}
 		if err != nil {
 			return err
 		}
-		st, err := settingsstore.New(db, cur, prev)
+		ks, err := readKeyState(db)
 		if err != nil {
 			return err
 		}
-		if vs, err = st.History(ctx, limit); err != nil {
+		out.unfinished = ks.rec.moving()
+		sigPrev := signaturePrevious(file, ks, prev)
+		st, err := settingsstore.New(db, cur, sigPrev)
+		if err != nil {
 			return err
 		}
+		if out.vs, err = st.History(ctx, limit); err != nil {
+			return err
+		}
+		for _, v := range out.vs {
+			if v.Valid {
+				continue
+			}
+			leaked, err := settingsSignedByLeaked(ctx, st, v.ID, prev, sigPrev)
+			if err != nil {
+				return err
+			}
+			out.leaked[v.ID] = leaked
+		}
 		_, serr := checkSentinel(c, db)
-		mismatch = errors.Is(serr, errKeyMismatch)
+		out.mismatch = errors.Is(serr, errKeyMismatch)
 		return nil
 	})
-	return vs, mismatch, err
+	return out, err
+}
+
+// checkWord is a version's CHECK in settings history.
+func (s cliSettingsStored) checkWord(v settingsstore.Version) string {
+	switch {
+	case v.Valid:
+		return "ok"
+	case s.leaked[v.ID]:
+		return "LEAKED KEY"
+	}
+	return "FAILS"
+}
+
+// restoreUnverifiedNote is how versions that fail their check can still be taken, for history and verify:
+// after a review, with restore --unverified --yes, which every writer's key check refuses while a key
+// change is unfinished.
+func (s cliSettingsStored) restoreUnverifiedNote() string {
+	if s.unfinished {
+		return "sudo mooring settings restore is refused until the key change is complete; after that, review one with sudo mooring settings show ID, then accept it with sudo mooring settings restore ID --unverified --yes"
+	}
+	return "review one with sudo mooring settings show ID, then accept it with sudo mooring settings restore ID --unverified --yes"
 }
 
 func cliSettingsHistory(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut) error {
@@ -645,14 +730,19 @@ func cliSettingsHistory(ctx context.Context, a *cliSettingsArgs, w cliSettingsOu
 		return nil
 	}
 	// One more than shown: the oldest shown version's changes are against the one before it.
-	vs, mismatch, err := cliSettingsReadVersions(ctx, file, min(a.limit+1, settingsstore.KeepVersions))
+	stored, err := cliSettingsReadVersions(ctx, file, min(a.limit+1, settingsstore.KeepVersions))
+	if errors.Is(err, settingsstore.ErrNoSettings) {
+		fmt.Fprintln(w.out, "no dashboard settings are stored ("+settingsNotMigratedText+")")
+		return nil
+	}
 	if errors.Is(err, settingsstore.ErrNoTable) {
 		fmt.Fprintln(w.out, "no dashboard settings are stored (the database is from before v0.37.0)")
 		return nil
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("the dashboard settings can't be read: %w", err)
 	}
+	vs := stored.vs
 	if len(vs) == 0 {
 		fmt.Fprintln(w.out, "no dashboard settings are stored")
 		return nil
@@ -660,6 +750,7 @@ func cliSettingsHistory(ctx context.Context, a *cliSettingsArgs, w cliSettingsOu
 	tw := tabwriter.NewWriter(w.out, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tTIME\tACTOR\tSOURCE\tCHECK\tCHANGED\tNOTE")
 	shown := vs[:min(a.limit, len(vs))]
+	leaked := false
 	for i, v := range shown {
 		var before []byte
 		if i+1 < len(vs) {
@@ -669,20 +760,136 @@ func cliSettingsHistory(ctx context.Context, a *cliSettingsArgs, w cliSettingsOu
 		if i+1 < len(vs) || len(vs) < settingsstore.KeepVersions {
 			changed = cliSettingsChangedText(before, v.Doc)
 		}
-		check := "ok"
-		if !v.Valid {
-			check = "FAILS"
-		}
+		leaked = leaked || stored.leaked[v.ID]
 		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n", v.ID, v.CreatedAt.Format("2006-01-02 15:04 UTC"),
-			cliSettingsText(v.Actor, 64), cliSettingsText(v.Source, 16), check, changed, cliSettingsText(v.Note, 120))
+			cliSettingsText(v.Actor, 64), cliSettingsText(v.Source, 16), stored.checkWord(v), changed, cliSettingsText(v.Note, 120))
 	}
 	if err := tw.Flush(); err != nil {
 		return err
 	}
-	if mismatch {
+	if stored.mismatch {
 		fmt.Fprintln(w.out, "\nthe configured encryption_key does not open this database's key check: no version can be checked with it")
 	}
+	if leaked {
+		fmt.Fprintf(w.out, "\nLEAKED KEY: signed with a key declared leaked (encryption_key_previous); the service does not use such a version: %s\n", stored.restoreUnverifiedNote())
+	}
 	return nil
+}
+
+// cliSettingsShow is `settings show ID`: one stored version whatever its check says, which key it
+// verifies under, and its document as stored, for a review before `restore ID --unverified --yes`.
+// Read-only, like history.
+func cliSettingsShow(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut) error {
+	id, err := cliSettingsID("show", a.pos[0])
+	if err != nil {
+		return err
+	}
+	file, _, err := loadFileAndRaw(a.config)
+	if err != nil {
+		return err
+	}
+	dbPath := filepath.Join(file.DataDir, "mooring.db")
+	if _, err := os.Stat(dbPath); errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("there is no database yet (%s): no dashboard settings are stored", dbPath)
+	}
+	cur, prev, err := configKeys(file)
+	if err != nil {
+		return err
+	}
+	c, err := openCipher(file)
+	if err != nil {
+		return err
+	}
+	var (
+		v                *settingsstore.Version
+		who              settingsstore.Signer
+		leaked, mismatch bool
+	)
+	err = cliSettingsReadOnly(ctx, dbPath, func(db *store.DB) error {
+		var one int
+		err := db.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings_versions'`).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return settingsstore.ErrNotFound // a database from before the settings table holds no version
+		}
+		if err != nil {
+			return err
+		}
+		ks, err := readKeyState(db)
+		if err != nil {
+			return err
+		}
+		sigPrev := signaturePrevious(file, ks, prev)
+		leaked = previousLeaked(file, ks, prev)
+		st, err := settingsstore.New(db, cur, sigPrev)
+		if err != nil {
+			return err
+		}
+		if v, who, err = st.GetUnverified(ctx, id, prev); err != nil {
+			return err
+		}
+		_, serr := checkSentinel(c, db)
+		mismatch = errors.Is(serr, errKeyMismatch)
+		return nil
+	})
+	if errors.Is(err, settingsstore.ErrNotFound) {
+		return fmt.Errorf("there is no settings version %d (see: sudo mooring settings history)", id)
+	}
+	if err != nil {
+		return err
+	}
+	signer := "neither key (not accepted)"
+	switch {
+	case who == settingsstore.SignedByCurrent:
+		signer = "encryption_key"
+	case who == settingsstore.SignedByOther && leaked:
+		signer = "encryption_key_previous (declared leaked)"
+	case who == settingsstore.SignedByOther:
+		signer = "encryption_key_previous"
+	}
+	fmt.Fprintf(w.out, "version %d\n  time: %s\n  actor: %s\n  source: %s\n  note: %s\n  verifies under: %s\n", v.ID, v.CreatedAt.Format("2006-01-02 15:04 UTC"),
+		cliSettingsText(v.Actor, 64), cliSettingsText(v.Source, 16), cliSettingsText(v.Note, 200), signer)
+	switch {
+	case mismatch:
+		fmt.Fprintln(w.out, "  the configured encryption_key does not open this database's key check: the version can't be checked with it (see: sudo mooring verify-key)")
+	case who == settingsstore.SignedByOther && leaked:
+		fmt.Fprintf(w.out, "  not accepted: after a review, store it as the newest settings with: sudo mooring settings restore %d --unverified --yes\n", v.ID)
+	case who == settingsstore.SignedByNeither:
+		fmt.Fprintln(w.out, "  not accepted: it changed after it was signed, or a key this configuration does not have signed it")
+	}
+	fmt.Fprintln(w.out)
+	if len(v.Doc) == 0 {
+		fmt.Fprintln(w.out, "(an empty document: no dashboard setting is set)")
+		return nil
+	}
+	doc, replaced := cliSettingsPrintable(v.Doc)
+	fmt.Fprint(w.out, doc)
+	if !strings.HasSuffix(doc, "\n") {
+		fmt.Fprintln(w.out)
+	}
+	if replaced > 0 {
+		fmt.Fprintf(w.out, "\nnote: %d character(s) that can't be shown are printed as ?\n", replaced)
+	}
+	if _, err := config.ParseDocument(v.Doc); err != nil {
+		fmt.Fprintf(w.out, "\nnote: this version of Mooring can't read the document: %s\n", strings.Join(strings.Fields(err.Error()), " "))
+	}
+	return nil
+}
+
+// cliSettingsPrintable is doc with every character a terminal would not show as text (control
+// characters but newline and tab, invalid UTF-8) as ?, and how many were replaced. A version that
+// fails its check may hold anything.
+func cliSettingsPrintable(doc []byte) (string, int) {
+	var b strings.Builder
+	n := 0
+	for _, r := range strings.ToValidUTF8(string(doc), "\uFFFD") {
+		if r == '\n' || r == '\t' || (r != utf8.RuneError && unicode.IsPrint(r)) {
+			b.WriteRune(r)
+			continue
+		}
+		b.WriteByte('?')
+		n++
+	}
+	return b.String(), n
 }
 
 // cliSettingsChangedText is the paths a version changed against the one before it.
@@ -712,23 +919,30 @@ func cliSettingsVerify(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut
 	switch {
 	case v.st.NoDB:
 		fmt.Fprintf(w.out, "there is no database yet (%s): no dashboard settings are stored\n", filepath.Join(v.file.DataDir, "mooring.db"))
+	case v.st.NoTable && v.st.NotMigrated:
+		fmt.Fprintln(w.out, "no dashboard settings are stored ("+settingsNotMigratedText+")")
 	case v.st.NoTable:
 		fmt.Fprintln(w.out, "no dashboard settings are stored (the database is from before v0.37.0)")
 	case v.st.ReadErr != nil:
 		fail("the dashboard settings can't be read: %v", v.st.ReadErr)
 	default:
-		vs, mismatch, err := cliSettingsReadVersions(ctx, v.file, settingsstore.KeepVersions)
+		stored, err := cliSettingsReadVersions(ctx, v.file, settingsstore.KeepVersions)
 		if err != nil {
 			return fmt.Errorf("read the stored versions: %w", err)
 		}
+		vs := stored.vs
 		if len(vs) == 0 {
 			fmt.Fprintln(w.out, "no dashboard settings are stored")
 			break
 		}
-		bad := 0
+		bad, leaked := 0, 0
 		for _, ver := range vs {
 			check := "ok"
-			if !ver.Valid {
+			switch {
+			case ver.Valid:
+			case stored.leaked[ver.ID]:
+				check, leaked = "signed with a key declared leaked", leaked+1
+			default:
 				check, bad = "FAILS its integrity check", bad+1
 			}
 			fmt.Fprintf(w.out, "version %s  %s\n", cliSettingsVersionLine(&ver), check)
@@ -737,16 +951,23 @@ func cliSettingsVerify(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut
 		switch {
 		case v.st.Version == nil || v.st.Version.ID != newest.ID:
 			fail("the settings changed while they were checked: run this again")
-		case mismatch:
+		case stored.mismatch:
 			fail("\nthe configured encryption_key does not open this database's key check: the versions can't be checked with it (see: sudo mooring verify-key)")
+		case !newest.Valid && v.st.Leaked:
+			fail("\nthe newest version (%d) is signed with encryption_key_previous, which is declared leaked: the service does not use the stored settings and runs on config.yaml and the defaults\n%s", newest.ID, v.tamperedAdvice())
 		case !newest.Valid && v.refusal != nil:
 			fail("\nthe newest version (%d) fails its integrity check: the service ignores the stored settings, and config.yaml with the defaults alone is refused\nrestore a version that is ok (sudo mooring settings restore ID), or set the missing keys in config.yaml%s", newest.ID, cliSettingsKeysNote(v.missing()))
 		case !newest.Valid:
 			fail("\nthe newest version (%d) fails its integrity check: the service ignores the stored settings and runs on config.yaml and the defaults\nrestore a version that is ok (sudo mooring settings restore ID) or store an empty one (sudo mooring settings reset)", newest.ID)
 		default:
 			fmt.Fprintf(w.out, "\nthe newest version (%d) is ok\n", newest.ID)
+			// Intentional: restore --unverified takes either kind after a review (owner decision
+			// 2026-12-25); a plain restore takes neither.
+			if leaked > 0 {
+				fmt.Fprintf(w.out, "%d older version(s) are signed with a key declared leaked (encryption_key_previous): a plain restore refuses them; %s\n", leaked, stored.restoreUnverifiedNote())
+			}
 			if bad > 0 {
-				fmt.Fprintf(w.out, "%d older version(s) fail their integrity check: they can't be restored\n", bad)
+				fmt.Fprintf(w.out, "%d older version(s) fail their integrity check: a plain restore refuses them; %s\n", bad, stored.restoreUnverifiedNote())
 			}
 		}
 	}
@@ -1092,6 +1313,9 @@ type cliSettingsSession struct {
 	file  *config.Config
 	ix    *yamldiag.Index // nil: config.yaml can't be examined, and every key counts as set in it
 	store *settingsstore.Store
+	// prev is encryption_key_previous as configured (nil: not set), and sigPrev the key the store was
+	// given besides encryption_key (signaturePrevious): nil while prev is declared leaked.
+	prev, sigPrev []byte
 	// fileRefused: config.yaml with the defaults alone is refused, for want of missing (the keys it
 	// leaves to the dashboard settings; settingsMissingKeys); fileOther: for other problems too.
 	fileRefused bool
@@ -1099,8 +1323,16 @@ type cliSettingsSession struct {
 	fileOther   bool
 }
 
-// tamperedRefusal is the refusal of a writer while the newest version fails its check.
-func (s *cliSettingsSession) tamperedRefusal() error {
+// tamperedRefusal is the refusal of a writer while the newest version fails its check; leakedID (0:
+// none) is that version when it verifies only under encryption_key_previous, declared leaked.
+func (s *cliSettingsSession) tamperedRefusal(leakedID int64) error {
+	if leakedID > 0 {
+		how := settingsLeakedAccept(leakedID) + ", or restore a version that verifies (sudo mooring settings history, then sudo mooring settings restore ID)"
+		if s.fileRefused {
+			how += ", or set the missing keys in config.yaml" + cliSettingsKeysNote(s.missing)
+		}
+		return errors.New(settingsLeakedText(leakedID) + ": " + how)
+	}
 	if s.fileRefused {
 		return errors.New(settingsTamperedText + ", and config.yaml alone is refused: " + tamperedRecoverFix(s.missing))
 	}
@@ -1235,7 +1467,13 @@ func cliSettingsWrite(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut,
 	if err != nil {
 		return err
 	}
-	if s.store, err = settingsstore.New(db, cur, prev); err != nil {
+	ks, err := readKeyState(db)
+	if err != nil {
+		return err
+	}
+	sigPrev := signaturePrevious(file, ks, prev)
+	s.prev, s.sigPrev = prev, sigPrev
+	if s.store, err = settingsstore.New(db, cur, sigPrev); err != nil {
 		return err
 	}
 	for attempt := 1; ; attempt++ {
@@ -1245,7 +1483,13 @@ func cliSettingsWrite(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut,
 			return lerr
 		}
 		if tampered && !wr.allowTampered {
-			return s.tamperedRefusal()
+			var leakedID int64
+			if leaked, err := settingsSignedByLeaked(ctx, s.store, latest.ID, prev, sigPrev); err != nil {
+				return err
+			} else if leaked {
+				leakedID = latest.ID
+			}
+			return s.tamperedRefusal(leakedID)
 		}
 		var curDoc []byte
 		var expect int64
@@ -1662,24 +1906,52 @@ func cliSettingsImport(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut
 	})
 }
 
-func cliSettingsRestore(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut) error {
-	id, err := strconv.ParseInt(a.pos[0], 10, 64)
+// cliSettingsID is the version number of a command's ID argument.
+func cliSettingsID(verb, arg string) (int64, error) {
+	id, err := strconv.ParseInt(arg, 10, 64)
 	if err != nil || id < 1 {
-		return usageError("settings restore: ID is a version number (see: sudo mooring settings history)")
+		return 0, usageError("settings %s: ID is a version number (see: sudo mooring settings history)", verb)
 	}
+	return id, nil
+}
+
+// cliSettingsRestore is `settings restore ID [--unverified --yes]`. --unverified (owner decision
+// 2026-12-25) also takes a version that fails its integrity check, signed with an encryption_key_previous
+// declared leaked or with neither key, once the operator has reviewed it (`settings show ID`): it is
+// stored as a new version signed with encryption_key, after the checks every restore gets.
+func cliSettingsRestore(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut) error {
+	id, err := cliSettingsID("restore", a.pos[0])
+	if err != nil {
+		return err
+	}
+	if a.yes && !a.unverified {
+		return usageError("settings restore: --yes confirms --unverified; a version that verifies is restored without either")
+	}
+	if a.unverified && !a.yes {
+		return fmt.Errorf("settings restore --unverified stores version %d as the newest settings, signed with encryption_key, whatever its integrity check says. "+
+			"Review it first: sudo mooring settings show %d; then run: sudo mooring settings restore %d --unverified --yes", id, id, id)
+	}
+	accepted := false // a version that fails its check was taken (--unverified)
 	return cliSettingsWrite(ctx, a, w, cliSettingsWriter{
 		verb: "restore", source: settingsstore.SourceRestore, action: settingsstore.AuditRestore, allowTampered: true, guardProxies: true,
 		build: func(ctx context.Context, s *cliSettingsSession, _ []byte) (*cliSettingsChange, error) {
-			v, err := s.store.Get(ctx, id)
+			v, who, err := s.store.GetUnverified(ctx, id, s.prev)
 			if errors.Is(err, settingsstore.ErrNotFound) {
 				return nil, fmt.Errorf("there is no settings version %d (see: sudo mooring settings history)", id)
 			}
 			if err != nil {
 				return nil, err
 			}
-			// Intentional: Get never refuses a version that fails its check; restoring one would sign
-			// what a database writer put there.
-			if !v.Valid {
+			// Intentional: GetUnverified never refuses a version that fails its check; restoring one
+			// would sign what a database writer, or whoever holds a leaked key, put there. Only
+			// --unverified --yes, after a review, does.
+			switch {
+			case v.Valid:
+			case a.unverified:
+				accepted = true
+			case who == settingsstore.SignedByOther:
+				return nil, fmt.Errorf("version %d is signed with encryption_key_previous, which is declared leaked, so it is not restored: review it with sudo mooring settings show %d, then accept it with sudo mooring settings restore %d --unverified --yes", id, id, id)
+			default:
 				other := " or run sudo mooring settings reset"
 				if s.fileRefused {
 					other = ", or set the missing keys in config.yaml" + cliSettingsKeysNote(s.missing)
@@ -1690,8 +1962,16 @@ func cliSettingsRestore(ctx context.Context, a *cliSettingsArgs, w cliSettingsOu
 				return nil, fmt.Errorf("version %d can't be restored: %w", id, err)
 			}
 			note := fmt.Sprintf("restored from version %d", id)
+			if accepted {
+				note += " without verification"
+			}
 			return &cliSettingsChange{doc: v.Doc, note: note, detail: note,
 				nothing: fmt.Sprintf("version %d holds the settings already in force; nothing changed", id)}, nil
+		},
+		after: func(out io.Writer, _ *cliSettingsSession, stored bool) {
+			if stored && accepted {
+				fmt.Fprintf(out, "version %d was taken without verification: the new version is signed with encryption_key\n", id)
+			}
 		},
 	})
 }
