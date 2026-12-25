@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -251,7 +252,7 @@ func (s *Server) githubConnectRepo(w http.ResponseWriter, r *http.Request, owner
 	// Discover mooring files using the OAuth token over HTTPS.
 	repoURL := "https://github.com/" + owner + "/" + name + ".git"
 	files, ok, derr := s.discoverUnderGate(func() ([]discoveredFile, error) {
-		return s.discoverMooringFiles(r.Context(), repoURL, "refs/heads/"+branch, git.Creds{Token: conn.Token})
+		return discoverRepo(s, r.Context(), repoURL, "refs/heads/"+branch, git.Creds{Token: conn.Token})
 	})
 	if !ok {
 		http.Error(w, "a git operation is already in progress; try again shortly", http.StatusConflict)
@@ -262,7 +263,11 @@ func (s *Server) githubConnectRepo(w http.ResponseWriter, r *http.Request, owner
 		return
 	}
 
-	candidates, skipped := s.buildCandidates(files)
+	candidates, skipped, err := s.discoveryCandidates(r.Context(), files)
+	if err != nil {
+		http.Error(w, err.Error(), nameRefusalStatus(err))
+		return
+	}
 
 	switch {
 	case len(candidates) == 1 && len(skipped) == 0:
@@ -290,12 +295,27 @@ func (s *Server) githubConnectRepo(w http.ResponseWriter, r *http.Request, owner
 			http.Error(w, "this repository has no mooring.yaml and its name can't be used as an app slug — add a mooring.yaml with metadata.slug and reconnect", http.StatusUnprocessableEntity)
 			return
 		}
-		if _, exists, _ := s.gitStore.Get(slug); exists {
+		exists, err := s.appNameTaken(r.Context(), slug)
+		if err != nil {
+			http.Error(w, err.Error(), nameRefusalStatus(err))
+			return
+		}
+		if exists {
 			http.Redirect(w, r, "/apps/"+slug+"/git", http.StatusSeeOther)
 			return
 		}
 		s.finishGitHubConnect(w, r, slug, owner, name, branch, "mooring.yaml")
 	}
+}
+
+// nameRefusalStatus is the HTTP status of a GitHub connect that appNameTaken's error err refused: 409 for a name of
+// an app deployed without mooring.yaml, 503 for a failed read.
+func nameRefusalStatus(err error) int {
+	var provisioned *provisionedNameError
+	if errors.As(err, &provisioned) {
+		return http.StatusConflict
+	}
+	return http.StatusServiceUnavailable
 }
 
 // finishGitHubConnect installs a fresh read-only deploy key (named per the slug) on the
@@ -407,7 +427,7 @@ func (s *Server) handleGitHubReconnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "protected project", http.StatusForbidden)
 		return
 	}
-	cfg, ok, err := s.gitStore.Get(project)
+	cfg, ok, err := s.gitStore.Get(r.Context(), project)
 	if err != nil || !ok {
 		http.Error(w, "repository not configured", http.StatusNotFound)
 		return

@@ -151,7 +151,7 @@ func TestAbuse_DeployRefusesVariableInBindAndFreesTheGate(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		e.srv.streamDeploy(rec, "$ deploy shop", func(bg context.Context, emit func(string)) {
+		e.srv.streamDeploy(rec, "shop", "$ deploy shop", func(bg context.Context, emit func(string)) {
 			_, err := e.srv.deployRepoApp(bg, cfg, sha, "manual", "operator", false, false, emit)
 			if err != nil {
 				emit("deploy failed: " + err.Error())
@@ -177,7 +177,7 @@ func TestAbuse_DeployRefusesVariableInBindAndFreesTheGate(t *testing.T) {
 	if strings.Contains(body, "placeholder-tail") || strings.Contains(body, "/srv") {
 		t.Errorf("the env value is shown on the deploy output:\n%s", body)
 	}
-	if c, _, _ := e.srv.gitStore.Get(slug); c.UpdateState != "update_blocked" {
+	if c, _, _ := e.srv.gitStore.Get(context.Background(), slug); c.UpdateState != "update_blocked" {
 		t.Errorf("update state = %q, want update_blocked", c.UpdateState)
 	}
 	if _, err := os.Stat(appComposeFile(e.srv, slug)); !os.IsNotExist(err) {

@@ -60,6 +60,9 @@ type ServiceStatus struct {
 	// service definition it was created from — both from the container list.
 	ImageID    string
 	ConfigHash string
+	// Number is compose's number of the container within its service (container-number label); 0 when
+	// absent. The scaler removes the highest-numbered healthy copies first.
+	Number int
 }
 
 // Running reports whether the service container is running.
@@ -466,6 +469,7 @@ func (m *Monitor) collect(ctx context.Context, c docker.Container, next map[stri
 		Health:      "none",
 		ImageID:     c.ImageID,
 		ConfigHash:  c.ConfigHash(),
+		Number:      c.Number(),
 	}
 	if rec, ok := m.inspect(ctx, c); ok {
 		svc.RestartCount = rec.restartCount

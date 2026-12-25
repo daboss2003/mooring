@@ -85,12 +85,12 @@ func TestGitHubReconnectReinstallsOnlyOwnKey(t *testing.T) {
 	if !created {
 		t.Error("a fresh deploy key must be installed")
 	}
-	cfg, ok, _ := e.srv.gitStore.Get("shop")
+	cfg, ok, _ := e.srv.gitStore.Get(context.Background(), "shop")
 	if !ok || cfg.CredKind != "ssh" || cfg.BuildPolicy != "on_missing" || cfg.RepoURL != "git@github.com:octocat/app.git" {
 		t.Errorf("credential updated but settings must be preserved: %+v", cfg)
 	}
 	// The stored private key must have been replaced (no longer the drifted one).
-	newKey, err := e.srv.gitStore.Creds("shop")
+	newKey, err := e.srv.gitStore.Creds(context.Background(), "shop")
 	if err != nil || newKey.SSHKey == "OLD-DRIFTED-KEY" || newKey.SSHKey == "" {
 		t.Fatalf("stored SSH key must be replaced with the freshly-installed key (err=%v)", err)
 	}
@@ -110,8 +110,8 @@ func TestGitHubReconnectReinstallsOnlyOwnKey(t *testing.T) {
 	if resp2.StatusCode != http.StatusSeeOther {
 		t.Fatalf("second reconnect = %d, want 303", resp2.StatusCode)
 	}
-	base2, _ := e.srv.gitStore.Creds("shop")
-	prev, err := e.srv.gitStore.Creds("shop-pr-7")
+	base2, _ := e.srv.gitStore.Creds(context.Background(), "shop")
+	prev, err := e.srv.gitStore.Creds(context.Background(), "shop-pr-7")
 	if err != nil {
 		t.Fatalf("preview creds: %v", err)
 	}

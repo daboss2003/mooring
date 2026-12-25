@@ -2,9 +2,13 @@ package scale
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +18,7 @@ import (
 	"github.com/daboss2003/mooring/internal/hostmon"
 	"github.com/daboss2003/mooring/internal/monitor"
 	"github.com/daboss2003/mooring/internal/secret"
+	"github.com/daboss2003/mooring/internal/selfheal"
 	"github.com/daboss2003/mooring/internal/store"
 )
 
@@ -123,13 +128,16 @@ func TestWatcherStopReplicaRemovesTargetAndLowersDesired(t *testing.T) {
 	sc := &fakeScaler{}
 	var removed []string
 	w := New(Config{
-		Store:            st,
-		Snap:             func() *monitor.Snapshot { return snap },
-		Sem:              dockerexec.NewSemaphore(),
-		Scaler:           sc,
-		RemoveContainers: func(_ context.Context, _ string, ids []string) error { removed = append(removed, ids...); return nil },
-		Log:              slog.New(slog.NewTextHandler(io.Discard, nil)),
-		WritePlaneOK:     true, HostCPUMilli: 8000,
+		Store:  st,
+		Snap:   func() *monitor.Snapshot { return snap },
+		Sem:    dockerexec.NewSemaphore(),
+		Scaler: sc,
+		RemoveContainers: func(_ context.Context, _, _ string, ids []string) error {
+			removed = append(removed, ids...)
+			return nil
+		},
+		Log:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		WritePlaneOK: true, HostCPUMilli: 8000,
 		Reserves: Reserves{MemReserveBytes: 512 << 20, MemFreeFloor: 256 << 20, PerReplicaMemFloor: 64 << 20, NearOOMFreeBytes: 128 << 20},
 		Now:      func() int64 { return clock },
 	})
@@ -259,7 +267,7 @@ func TestWatcherSkipsHeldService(t *testing.T) {
 	var clock int64 = 1000
 	sc := &fakeScaler{}
 	w := newWatcher(t, st, &snap, &clock, sc, nil)
-	w.cfg.Held = func() map[Key]bool { return map[Key]bool{{App: "shop", Service: "web"}: true} }
+	w.cfg.Held = func() (map[Key]bool, error) { return map[Key]bool{{App: "shop", Service: "web"}: true}, nil }
 	w.states[Key{App: "shop", Service: "web"}] = State{Replicas: 2} // desired 2, but held
 	snap = snapWeb(0, 0, 0, 512<<20, 8*GiBw, 1*GiBw)                // stopped: 0 running
 	for i := 0; i < 4; i++ {
@@ -333,7 +341,7 @@ func TestWatcherDefersToSelfHeal(t *testing.T) {
 
 	// Circuit open → the scaler leaves it alone (no relaunch of the crashed replica).
 	_, _, clk, sc, w := mk()
-	w.cfg.CircuitOpen = func() map[Key]bool { return map[Key]bool{{App: "shop", Service: "web"}: true} }
+	w.cfg.CircuitOpen = func() (map[Key]bool, error) { return map[Key]bool{{App: "shop", Service: "web"}: true}, nil }
 	for i := 0; i < 4; i++ {
 		*clk = 1000 + int64(i)*100
 		w.Tick(context.Background())
@@ -344,7 +352,7 @@ func TestWatcherDefersToSelfHeal(t *testing.T) {
 
 	// Lifecycle action in flight (busy app) → skipped too.
 	_, _, clk2, sc2, w2 := mk()
-	w2.cfg.BusyApps = func() map[string]bool { return map[string]bool{"shop": true} }
+	w2.cfg.BusyApps = func() (map[string]bool, error) { return map[string]bool{"shop": true}, nil }
 	for i := 0; i < 4; i++ {
 		*clk2 = 1000 + int64(i)*100
 		w2.Tick(context.Background())
@@ -601,5 +609,162 @@ func TestRefusalPagesOncePerEpisode(t *testing.T) {
 	run(w2, 10)
 	if len(sent) != 3 || sent[2].Transition != "firing" {
 		t.Fatalf("a new refusal pages again: %+v", sent)
+	}
+}
+
+var errStateRead = errors.New("database is locked")
+
+// The scaler fails closed when self-heal's state can't be read: nothing is removed, added or reconciled that
+// tick, and a pending "Stop this copy" and ±1 wait for a tick that can read it. Without the state, the service
+// below is stepped: a reconcile adds a copy (2 of 3 running) or the "Stop this copy" removes a.
+func TestWatcherFailsClosedWhenSelfHealStateCantBeRead(t *testing.T) {
+	for _, name := range []string{"held", "circuit open", "busy apps", "self-heal busy"} {
+		t.Run(name, func(t *testing.T) {
+			st := testStore(t)
+			minPolicy(t, st, 1, 5)
+			var snap *monitor.Snapshot
+			var clock int64 = 1000
+			sc, rm := &fakeScaler{}, &remover{}
+			w := newWatcher(t, st, &snap, &clock, sc, nil)
+			w.cfg.RemoveContainers = rm.remove
+			var readErr error = errStateRead
+			keys := func() (map[Key]bool, error) { return nil, readErr }
+			switch name {
+			case "held":
+				w.cfg.Held = keys
+			case "circuit open":
+				w.cfg.CircuitOpen = keys
+			case "busy apps":
+				w.cfg.BusyApps = func() (map[string]bool, error) { return nil, readErr }
+			case "self-heal busy":
+				w.cfg.SelfHealBusy = keys
+			}
+			w.states[webKey] = State{Replicas: 3}
+			t0 := time.Now()
+			for i := range 3 {
+				if i == 0 {
+					w.Nudge("shop", "web", -1)
+					w.StopReplica("shop", "web", "a")
+				}
+				clock += 10
+				snap = numbered(t0.Add(time.Duration(i)*10*time.Second), "healthy", "healthy")
+				w.Tick(context.Background())
+			}
+			if sc.count() != 0 || len(rm.ids()) != 0 || w.states[webKey].Replicas != 3 {
+				t.Fatalf("scaled while the state can't be read: scale calls %v removals %v desired %d", sc.calls, rm.ids(), w.states[webKey].Replicas)
+			}
+			w.mu.Lock()
+			nudge, pending := w.pendingNudge[webKey], slices.Clone(w.pendingRemove[webKey])
+			w.mu.Unlock()
+			if nudge != -1 || !slices.Equal(pending, []string{"a"}) {
+				t.Fatalf("pending requests not kept: nudge %d stop %v", nudge, pending)
+			}
+			readErr = nil
+			clock += 10
+			snap = numbered(t0.Add(time.Minute), "healthy", "healthy")
+			w.Tick(context.Background())
+			if got := rm.ids(); len(got) != 1 || !slices.Equal(got[0], []string{"a"}) {
+				t.Fatalf("once readable: removals %v", got)
+			}
+		})
+	}
+}
+
+// The fail-closed warning is logged at most once every 5 minutes while the state stays unreadable, and at
+// once for a new outage after the state was read again.
+func TestWatcherFailClosedWarningIsRateLimited(t *testing.T) {
+	st := testStore(t)
+	minPolicy(t, st, 1, 5)
+	var snap *monitor.Snapshot
+	var clock int64 = 1000
+	w := newWatcher(t, st, &snap, &clock, &fakeScaler{}, nil)
+	var logs strings.Builder
+	w.cfg.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	var readErr error = errStateRead
+	w.cfg.CircuitOpen = func() (map[Key]bool, error) { return nil, readErr }
+	t0 := time.Now()
+	n := 0
+	tick := func(dt int64) int {
+		clock += dt
+		n++
+		snap = numbered(t0.Add(time.Duration(n)*time.Second), "healthy")
+		w.Tick(context.Background())
+		return strings.Count(logs.String(), "level=WARN msg=\"scale: nothing scaled: the self-healing state can't be read\"")
+	}
+	for range 3 {
+		tick(60)
+	}
+	if got := tick(60); got != 1 { // 4 ticks over 3 minutes after the first warning
+		t.Fatalf("%d warnings, want 1:\n%s", got, logs.String())
+	}
+	if got := tick(120); got != 2 { // 5 minutes after the first
+		t.Fatalf("%d warnings 5 minutes after the first, want 2", got)
+	}
+	readErr = nil
+	tick(10)
+	readErr = errStateRead
+	if got := tick(10); got != 3 {
+		t.Fatalf("%d warnings: a new outage after a readable tick is not warned at once", got)
+	}
+}
+
+// The skip sets read from the self-heal store: what each maps, and a read error passed on (the tick then
+// fails closed) rather than read as "nothing held / open / busy".
+func TestSkipSetsFromTheSelfHealStore(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "sh.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	sh := selfheal.NewStore(db)
+	ctx := context.Background()
+	for _, err := range []error{
+		sh.SetHeld(ctx, selfheal.Key{App: "shop", Service: "web"}, "operator", 1),
+		sh.Save(ctx, selfheal.Key{App: "shop", Service: "api"}, selfheal.FSM{Phase: selfheal.CircuitOpen, Open: true}, 1),
+		sh.Save(ctx, selfheal.Key{App: "shop", Service: "worker"}, selfheal.FSM{Phase: selfheal.Remediating}, 1),
+		sh.Save(ctx, selfheal.Key{App: "blog", Service: "web"}, selfheal.FSM{Phase: selfheal.WaitingOnDependency}, 1),
+		sh.Save(ctx, selfheal.Key{App: "blog", Service: "api"}, selfheal.FSM{Phase: selfheal.Unhealthy}, 1),
+		sh.Save(ctx, selfheal.Key{App: "blog", Service: "worker"}, selfheal.FSM{Phase: selfheal.Healthy}, 1),
+		sh.AcquireExpectedDown(ctx, "blog", time.Now().Add(time.Hour).Unix()),
+		sh.AcquireExpectedDown(ctx, "docs", time.Now().Add(-time.Hour).Unix()),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	keys := func(f func() (map[Key]bool, error)) map[Key]bool {
+		t.Helper()
+		m, err := f()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	if got := keys(HeldFrom(sh)); !maps.Equal(got, map[Key]bool{{App: "shop", Service: "web"}: true}) {
+		t.Errorf("held %v", got)
+	}
+	if got := keys(CircuitOpenFrom(sh)); !maps.Equal(got, map[Key]bool{{App: "shop", Service: "api"}: true}) {
+		t.Errorf("circuit open %v", got)
+	}
+	want := map[Key]bool{{App: "shop", Service: "worker"}: true, {App: "blog", Service: "web"}: true, {App: "blog", Service: "api"}: true}
+	if got := keys(SelfHealBusyFrom(sh)); !maps.Equal(got, want) {
+		t.Errorf("self-heal busy %v", got)
+	}
+	if got, err := BusyAppsFrom(sh)(); err != nil || !maps.Equal(got, map[string]bool{"blog": true}) {
+		t.Errorf("busy apps %v %v", got, err)
+	}
+
+	for _, table := range []string{"service_held", "supervisor_state", "expected_down"} {
+		if _, err := db.Exec(`DROP TABLE ` + table); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, f := range map[string]func() (map[Key]bool, error){"held": HeldFrom(sh), "circuit open": CircuitOpenFrom(sh), "self-heal busy": SelfHealBusyFrom(sh)} {
+		if m, err := f(); err == nil {
+			t.Errorf("%s: no error on a read that failed (%v)", name, m)
+		}
+	}
+	if m, err := BusyAppsFrom(sh)(); err == nil {
+		t.Errorf("busy apps: no error on a read that failed (%v)", m)
 	}
 }

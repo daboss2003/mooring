@@ -32,13 +32,19 @@ hr "In-repo gates (always run; fail-closed)"
 # Layer-A SBD invariants (internal/edge), and every other unit/abuse test live.
 run "go vet ./..."            go vet ./...
 run "go build ./..."          go build ./...
-run "go test ./..."           go test ./... -count=1
-# The deploy-log masker runs on several goroutines at once (the deploy's own and docker's output readers): these
-# tests run again under the race detector, which catches unsynchronised access the tests alone can't see. The test
-# names in internal/web/deploylogs_*_test.go match this pattern.
-deploylog_race='Deploy(Log|Mask|Journal|Problems|Audit|SecretValues|Line|Text)|MaskDeployText|PreviewDeployError|PreviewJournal|StoreEnvEntries|ResetDeployMasks'
+# internal/web alone runs for several minutes: past go test's default 10-minute limit per package on a slow machine.
+run "go test ./..."           go test ./... -count=1 -timeout 30m
+# The deploy-log masker runs on several goroutines at once (the deploy's own and docker's output readers), and a
+# streamed response is written by its handler and its keepalive goroutine: these tests run again under the race
+# detector, which catches unsynchronised access the tests alone can't see. The test names in
+# internal/web/deploylogs_*_test.go, stream_test.go and stream_handlers_test.go match this pattern.
+deploylog_race='Deploy(Log|Mask|Journal|Problems|Audit|SecretValues|Line|Text)|MaskDeployText|PreviewDeployError|PreviewJournal|StoreEnvEntries|ResetDeployMasks|StreamWriter|DeployStream|StreamDeployKeepalive|LifecycleKeepaliveWhileWaitingForTheSlot|LifecycleRecordsAfterTheClientLeft|ReclaimDisk(Keepalive|OutlivesTheRequest)|ProvisionDeployKeepaliveAndOutlivesTheRequest|SetupRun(KeepaliveAndOutlivesTheRequest|SlotWaitIsBounded|RecordsWaitAtMostTheirBound)|ProvisionDeployRecordsWaitAtMostTheirBound|LifecycleAuditWrittenForASlowClient|LifecycleRefusedWithTheSlotAuditedForASlowClient|LifecycleStopHeldAndRunWhileTheClientReadsNothing|ReclaimDiskBuildCacheFailureLineNeverDropped|SetupRunNeverWaitsForTheClientWithTheSlot|SetupCaptureWaitsForTheDatabaseAtMostItsBound|ProvisionDeployMountLinesNeverWaitForTheClientWithTheSlot|GitDeployRecords|GitFetchRecords|Fix3|Fix4Setup|Fix4AppDelete|Fix4Restart|Fix4DeletePages|Fix4Paced|SetupCaptureWithTheProductionKeepCount|ServiceLogsPing|Fix5|Fix6|Fix7|Fix8|Fix9|Fix10|Fix11|Fix12'
 run "go test -race (deploy logs)"         go test -race -count=1 ./internal/deploylog/
-run "go test -race (deploy-log masking)"  go test -race -count=1 -run "$deploylog_race" ./internal/web/ ./cmd/mooring/
+run "go test -race (deploy-log masking)"  go test -race -count=1 -timeout 30m -run "$deploylog_race" ./internal/web/ ./cmd/mooring/
+# The edge request history is written by the access-log reader and drained by its store's writer at once; the
+# scaler's tests run a check on another goroutine.
+run "go test -race (edge metrics)"        go test -race -count=1 ./internal/edgemetrics/
+run "go test -race (scaler)"              go test -race -count=1 ./internal/scale/
 
 hr "Phase-3 fuzz smoke (${FUZZTIME} each; zero panics/OOM/hangs)"
 fuzz() { # fuzz <pkg> <FuzzName>
@@ -77,6 +83,8 @@ fuzz internal/edge        FuzzCaddySumsSigned
 fuzz internal/edge        FuzzRenderRedirect
 fuzz internal/edge        FuzzRenderAPIDeploy
 fuzz internal/edge        FuzzRedactWriterWebhookPaths
+fuzz internal/edgemetrics FuzzParseAccessFull
+fuzz internal/edgemetrics FuzzHistogramUnmarshal
 fuzz internal/yamldiag    FuzzExplain
 fuzz internal/settingsstore FuzzVerify
 fuzz internal/config      FuzzEffective

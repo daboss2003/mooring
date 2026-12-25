@@ -3,6 +3,7 @@ package selfheal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sort"
 	"strings"
@@ -120,6 +121,14 @@ type Watcher struct {
 	// pendingClose: each service's close (closeInfra) that couldn't be recorded, retried every tick before
 	// any other alert of the service (retryInfra, raiseInfra).
 	pendingClose map[Key]alert.Outbox
+	// setsWarnAt is when (cfg.Now) the last "held services or leases can't be read" warning was logged; 0 once
+	// a check read them again.
+	setsWarnAt int64
+	// unread: Run's read of the saved FSM state failed, and no check has read it since. Every check retries
+	// the read and does nothing else until it succeeds (readState). stateWarnAt is when (cfg.Now) the last
+	// warning about it was logged.
+	unread      bool
+	stateWarnAt int64
 
 	mu           sync.Mutex   // guards pendingClear only (NOT held during tick I/O)
 	pendingClear map[Key]bool // operator clear-circuit requests, drained at tick start
@@ -169,17 +178,8 @@ func (w *Watcher) drainClears(ctx context.Context, now int64) {
 // Run boots (clearing stale expected_down leases fail-closed, then recovering FSM
 // state from SQLite) and ticks the supervisor until ctx is cancelled.
 func (w *Watcher) Run(ctx context.Context) {
-	// Fail-closed: a deploy that crashed without releasing its lease must not be able
-	// to suppress a crash-loop alert across a restart. If we can't GUARANTEE the
-	// stale leases are cleared, refuse to run rather than risk silent suppression —
-	// the M10 rule-based alert engine still covers crash loops independently.
-	if err := w.cfg.Store.ClearAllExpectedDown(ctx); err != nil {
-		w.cfg.Log.Error("selfheal: refusing to start — could not clear stale expected_down leases on boot",
-			"level", "security", "err", err)
+	if !w.boot(ctx) {
 		return
-	}
-	if all, err := w.cfg.Store.LoadAll(); err == nil {
-		w.fsms = all
 	}
 	t := time.NewTicker(w.cfg.Interval)
 	defer t.Stop()
@@ -193,9 +193,51 @@ func (w *Watcher) Run(ctx context.Context) {
 	}
 }
 
+// boot clears the stale expected_down leases and reads the saved FSM state. false = refuse to start.
+func (w *Watcher) boot(ctx context.Context) bool {
+	// Fail-closed: a deploy that crashed without releasing its lease must not be able
+	// to suppress a crash-loop alert across a restart. If we can't GUARANTEE the
+	// stale leases are cleared, refuse to run rather than risk silent suppression —
+	// the M10 rule-based alert engine still covers crash loops independently.
+	if err := w.cfg.Store.ClearAllExpectedDown(ctx); err != nil {
+		w.cfg.Log.Error("selfheal: refusing to start — could not clear stale expected_down leases on boot",
+			"level", "security", "err", err)
+		return false
+	}
+	w.unread = true
+	w.readState(w.cfg.Now())
+	return true
+}
+
+// readState reads the saved FSM state into w.fsms. A read that fails is logged at most once every
+// setsWarnEvery and reported false; the state stays unread.
+func (w *Watcher) readState(now int64) bool {
+	all, err := w.cfg.Store.LoadAll()
+	if err != nil {
+		if w.stateWarnAt == 0 || now-w.stateWarnAt >= setsWarnEvery {
+			w.stateWarnAt = now
+			w.cfg.Log.Warn("selfheal: nothing checked: the saved self-healing state can't be read", "err", err)
+		}
+		return false
+	}
+	w.fsms = all
+	w.unread = false
+	w.stateWarnAt = 0
+	return true
+}
+
 // Tick runs one supervision pass over the latest snapshot. Exported for tests.
 func (w *Watcher) Tick(ctx context.Context) {
 	now := w.cfg.Now()
+	if w.unread && !w.readState(now) {
+		// Intentional: fail closed until the saved state is read. Without it every service would be taken for
+		// HEALTHY, so one whose circuit is open would be restarted again and its saved row (the open circuit
+		// the scaler reads too) overwritten. Nothing runs, the operator's clears and the alert retries
+		// included: a clear writes the FSM and its saved row, so it waits in pendingClear and is applied by
+		// the first check that reads the state; the alert retries have nothing to send, since every alert is
+		// raised by a check, and no check ran yet.
+		return
+	}
 	// Before the snapshot checks: an operator's clear and an alert waiting for the outbox act on no
 	// observation, so they don't wait for Docker to be listed again.
 	w.drainClears(ctx, now)
@@ -213,8 +255,16 @@ func (w *Watcher) Tick(ctx context.Context) {
 	if w.cfg.Observe != nil {
 		w.cfg.Observe(snap)
 	}
-	leases, _ := w.cfg.Store.ActiveExpectedDown(now)
-	held, _ := w.cfg.Store.ActiveHeld() // operator-held services: suspend remediation (never restart)
+	leases, held, err := w.readSkipSets(now)
+	if err != nil {
+		// Intentional: fail closed for every service, not only the unreadable set's: any service may be held or
+		// mid-deploy without the supervisor knowing. Nothing is decided this check: no FSM moves (no attempt is
+		// used, a pending remediation stays pending), no alert is raised or resolved, nothing is pruned. The next
+		// readable check decides from the state as it was.
+		w.failClosed(now, err)
+		return
+	}
+	w.setsWarnAt = 0
 
 	// Headroom: free host memory this tick. If host metrics are unavailable the
 	// headroom gate is disabled (floor 0) — the §0 gate + semaphore still apply.
@@ -272,6 +322,31 @@ func (w *Watcher) Tick(ctx context.Context) {
 		}
 		w.prune(ctx, seen, leases, listed) // a truncated list may omit services that still exist
 	}
+}
+
+// readSkipSets reads the apps holding the expected_down lease and the operator-held services, failing on
+// the first read that fails.
+func (w *Watcher) readSkipSets(now int64) (leases map[string]bool, held map[Key]bool, err error) {
+	if leases, err = w.cfg.Store.ActiveExpectedDown(now); err != nil {
+		return nil, nil, fmt.Errorf("apps with a running deploy or action: %w", err)
+	}
+	if held, err = w.cfg.Store.ActiveHeld(); err != nil {
+		return nil, nil, fmt.Errorf("held services: %w", err)
+	}
+	return leases, held, nil
+}
+
+// setsWarnEvery spaces the warnings of a check skipped because the skip sets can't be read (seconds).
+const setsWarnEvery = 5 * 60
+
+// failClosed logs, at most once every setsWarnEvery, that a check did nothing because the skip sets can't
+// be read.
+func (w *Watcher) failClosed(now int64, err error) {
+	if w.setsWarnAt != 0 && now-w.setsWarnAt < setsWarnEvery {
+		return
+	}
+	w.setsWarnAt = now
+	w.cfg.Log.Warn("selfheal: nothing checked: the held services or the apps being deployed can't be read", "err", err)
 }
 
 // copyGroup aggregates the containers of one service for a tick.

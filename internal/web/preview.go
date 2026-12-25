@@ -310,11 +310,21 @@ func (s *Server) handlePreviewToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	project := r.PathValue("project")
-	if _, ok, _ := s.gitStore.Get(project); !ok {
+	enabled := r.PostFormValue("enabled") == "on" || r.PostFormValue("enabled") == "1"
+	// A protected project gets no previews (handlePRWebhook, createOrUpdatePreview), so they can't be turned on for
+	// it. Turning them off stays allowed.
+	if enabled && s.cfg.IsProtectedProject(project) {
+		_ = s.audit.Log(r.Context(), audit.Event{
+			Actor: sessionUser(r), IP: ClientIP(r.Context()).String(), Action: "preview_toggle",
+			Target: project, Outcome: audit.Deny, Level: audit.Security, Detail: "protected project",
+		})
+		http.Error(w, "protected project", http.StatusForbidden)
+		return
+	}
+	if _, ok, _ := s.gitStore.Get(r.Context(), project); !ok {
 		notFound(w)
 		return
 	}
-	enabled := r.PostFormValue("enabled") == "on" || r.PostFormValue("enabled") == "1"
 	if err := s.gitStore.SetPreviewEnabled(r.Context(), project, enabled); err != nil {
 		http.Error(w, "could not update", http.StatusInternalServerError)
 		return
@@ -333,7 +343,8 @@ func (s *Server) handlePreviewToggle(w http.ResponseWriter, r *http.Request) {
 // preview of THIS base — so a webhook can never destroy a real app.
 func (s *Server) handlePRWebhook(w http.ResponseWriter, r *http.Request) {
 	// The order is: token form → lookup → previews enabled → body read → signature → (a
-	// pull_request event: freshness, except for "closed" → repository → replay) → per-token budget. The body (capped at
+	// pull_request event: freshness, except for "closed" → repository → replay) → per-token budget → (an opened or
+	// updated pull request) the base is not a protected project. The body (capped at
 	// prWebhookBodyLimit by capBody and again below) is read only for a token that exists on an
 	// app with previews on.
 	// Intentional: the signature is verified BEFORE the per-token budget is charged (see
@@ -344,7 +355,7 @@ func (s *Server) handlePRWebhook(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	cfg, exists, _ := s.gitStore.Get(base)
+	cfg, exists, _ := s.gitStore.Get(r.Context(), base)
 	if !exists || !cfg.PreviewEnabled {
 		s.auditWebhookDeny(r, base, "previews not enabled")
 		notFound(w)
@@ -421,6 +432,18 @@ func (s *Server) handlePRWebhook(w http.ResponseWriter, r *http.Request) {
 	// acquires the same non-reentrant docker semaphore ITSELF, so holding it across teardown
 	// would self-deadlock (45s timeout, nothing deleted).
 	open := prIsOpen(ev.Action)
+	// A protected base gets no new preview (owner's decision, 2026-12-24): a preview copies the base's repository
+	// settings and credentials and its env values, and runs the pull request's code, a fork's included. Checked
+	// after the signature, freshness, repository, replay and budget checks, so only a caller that holds the secret
+	// learns that the base is protected, and the delivery is charged and recorded as an accepted one.
+	// Intentional: a "closed" event of a protected base goes on as for any base (it cancels a queued deploy and
+	// removes the preview): removing a preview is the safe direction.
+	if open && s.cfg.IsProtectedProject(base) {
+		s.log.Warn("preview webhook: not deployed: protected project", "base", base, "pr", ev.Number)
+		s.auditWebhookDeny(r, base, "protected project")
+		http.Error(w, "protected project", http.StatusForbidden)
+		return
+	}
 	if open && !s.gitDeploy.TryAcquire() {
 		// Another git operation holds the gate: queue the preview deploy (one entry per PR) so it runs
 		// once the gate frees, instead of dropping the push.
@@ -436,7 +459,7 @@ func (s *Server) handlePRWebhook(w http.ResponseWriter, r *http.Request) {
 		s.deployQueue.remove(prQueueKey(base, ev.Number))
 	}
 	s.auditWebhook(r, base, audit.OK, "pr #"+fmt.Sprint(ev.Number)+" "+ev.Action)
-	go func() {
+	go func() { // #nosec G118 -- the preview's deploy or teardown outlives the request (the caller has its 202), bounded by repoDeployTimeout
 		if open {
 			defer s.gitDeploy.Release()
 		}
@@ -462,6 +485,11 @@ func (s *Server) handlePRWebhook(w http.ResponseWriter, r *http.Request) {
 // createOrUpdatePreview registers (or refreshes) the ephemeral pr-<n> app, inherits the base
 // app's env/secrets, fetches the PR head, and deploys it. The caller holds the gitDeploy gate.
 func (s *Server) createOrUpdatePreview(ctx context.Context, base string, number int, onLine func(string)) error {
+	// Also here, in the core of every preview deploy (a queued one included): nothing of a protected base is
+	// registered, copied or fetched, whoever calls.
+	if s.cfg.IsProtectedProject(base) {
+		return fmt.Errorf("preview: %q is a protected project", base)
+	}
 	// Write-plane guards, mirroring every other deploy path — a nil runner would otherwise panic
 	// (crashing the process on one webhook), and a write lockout must be honoured.
 	if s.runner == nil {
@@ -483,9 +511,20 @@ func (s *Server) createOrUpdatePreview(ctx context.Context, base string, number 
 			return fmt.Errorf("preview: %q is already a provisioned app, so pull request #%d gets no preview", slug, number)
 		}
 	}
-	// Cap live previews per base (accretion guard); refreshing an EXISTING preview is always fine.
-	if _, exists, _ := s.gitStore.Get(slug); !exists {
-		if n, _ := s.gitStore.CountPreviews(base); n >= maxPreviewsPerBase {
+	// Cap live previews per base (accretion guard); refreshing an EXISTING preview is always fine. The gate is
+	// held: each read waits for the database at most its bound (heldRepo), and one that fails stops the preview.
+	_, exists, err := s.heldRepo(ctx, slug)
+	if err != nil {
+		return fmt.Errorf("preview: can't read %q's repository settings: %w", slug, err)
+	}
+	if !exists {
+		cctx, cancel := afterAction(ctx)
+		n, err := s.gitStore.CountPreviews(cctx, base)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("preview: can't count %q's live previews: %w", base, err)
+		}
+		if n >= maxPreviewsPerBase {
 			return fmt.Errorf("preview: %q is at its limit of %d live previews", base, maxPreviewsPerBase)
 		}
 	}
@@ -511,12 +550,12 @@ const previewKeepVersions = 3
 
 // EnvKeepVersions is, for envstore.Store.SetKeepVersions, how many versions of an app's environment are kept:
 // previewKeepVersions for a pull request preview (gs knows which apps are), envstore.KeepVersions for any
-// other app, or when gs is nil or can't be read. It reads gs, so the store asks it before a save's
-// transaction begins, never inside one.
-func EnvKeepVersions(gs *gitstore.Store) func(project string) int {
-	return func(project string) int {
+// other app, or when gs is nil or can't be read. It reads gs on the save's context, so the store asks it before a
+// save's transaction begins, never inside one, and a save bounded by its context waits at most that long here too.
+func EnvKeepVersions(gs *gitstore.Store) func(ctx context.Context, project string) int {
+	return func(ctx context.Context, project string) int {
 		if gs != nil {
-			if cfg, ok, err := gs.Get(project); err == nil && ok && cfg.PreviewOf != "" {
+			if cfg, ok, err := gs.Get(ctx, project); err == nil && ok && cfg.PreviewOf != "" {
 				return previewKeepVersions
 			}
 		}
@@ -673,7 +712,7 @@ func (s *Server) teardownPreview(ctx context.Context, base string, number int) e
 	if !ok {
 		return nil
 	}
-	cfg, exists, err := s.gitStore.Get(slug)
+	cfg, exists, err := s.gitStore.Get(ctx, slug)
 	if err != nil {
 		return err
 	}
@@ -719,7 +758,7 @@ func (s *Server) reapStalePreviews(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		cfg, exists, err := s.gitStore.Get(slug)
+		cfg, exists, err := s.gitStore.Get(ctx, slug)
 		if err != nil || !exists || cfg.PreviewOf == "" {
 			continue // scope guard: only reap genuine previews
 		}

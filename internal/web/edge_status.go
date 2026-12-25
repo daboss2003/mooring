@@ -27,7 +27,7 @@ const edgeUnroutableAlertAfter = 60 * time.Second
 
 // edgeNotServedKind is the critical alert for a route or cert binding the edge leaves out entirely
 // (edge.RefusedHosts), one per hostname, raised at once.
-const edgeNotServedKind = "edge_route_not_served"
+const edgeNotServedKind = alert.AppKindEdgeRouteNotServed
 
 // edgeServing is what the route alerts, the Edge page and the deploy verification read from the edge
 // reconciler: how each route is served after the last committed reconcile, and the hostnames it left out.
@@ -153,7 +153,7 @@ func (s *Server) CheckEdgeRouteAlerts(ctx context.Context) {
 		switch {
 		case stopped && open:
 			if err := s.alertStore.EnqueueInfra(ctx, alert.Outbox{
-				Target: st.AppID, Kind: "edge_unroutable", Level: alert.LevelWarning, Transition: "resolved",
+				Target: st.AppID, Kind: alert.AppKindEdgeUnroutable, Level: alert.LevelWarning, Transition: "resolved",
 				Summary:   fmt.Sprintf("%s%s: its service was stopped by the operator", st.Hostname, st.PathPrefix),
 				DedupeKey: key,
 			}); err == nil {
@@ -161,7 +161,7 @@ func (s *Server) CheckEdgeRouteAlerts(ctx context.Context) {
 			}
 		case st.State == edge.RouteUnroutable && !open && !stopped && !leased[st.AppID] && now.Sub(st.Since) >= edgeUnroutableAlertAfter:
 			if err := s.alertStore.EnqueueInfra(ctx, alert.Outbox{
-				Target: st.AppID, Kind: "edge_unroutable", Level: alert.LevelWarning, Transition: "firing",
+				Target: st.AppID, Kind: alert.AppKindEdgeUnroutable, Level: alert.LevelWarning, Transition: "firing",
 				Summary:   fmt.Sprintf("%s%s answers 503: %s", st.Hostname, st.PathPrefix, st.Reason),
 				DedupeKey: key,
 			}); err == nil {
@@ -173,7 +173,7 @@ func (s *Server) CheckEdgeRouteAlerts(ctx context.Context) {
 				summary = fmt.Sprintf("%s%s no longer answers 503: the edge leaves it out (%s)", st.Hostname, st.PathPrefix, why)
 			}
 			if err := s.alertStore.EnqueueInfra(ctx, alert.Outbox{
-				Target: st.AppID, Kind: "edge_unroutable", Level: alert.LevelWarning, Transition: "resolved",
+				Target: st.AppID, Kind: alert.AppKindEdgeUnroutable, Level: alert.LevelWarning, Transition: "resolved",
 				Summary:   summary,
 				DedupeKey: key,
 			}); err == nil {
@@ -192,7 +192,7 @@ func (s *Server) CheckEdgeRouteAlerts(ctx context.Context) {
 		if why, out := leftOutReason(host, "", "", refused); out {
 			summary = route + " no longer answers 503: the edge leaves it out (" + why + ")"
 		}
-		_ = s.alertStore.EnqueueInfra(ctx, alert.Outbox{Kind: "edge_unroutable", Level: alert.LevelWarning,
+		_ = s.alertStore.EnqueueInfra(ctx, alert.Outbox{Kind: alert.AppKindEdgeUnroutable, Level: alert.LevelWarning,
 			Transition: "resolved", Summary: summary, DedupeKey: key})
 		delete(s.edgeAlerted, key)
 	}
@@ -200,7 +200,7 @@ func (s *Server) CheckEdgeRouteAlerts(ctx context.Context) {
 }
 
 // edgeAlertKinds are the alert kinds CheckEdgeRouteAlerts raises and re-adopts after a restart.
-var edgeAlertKinds = []string{"edge_unroutable", edgeNotServedKind}
+var edgeAlertKinds = []string{alert.AppKindEdgeUnroutable, edgeNotServedKind}
 
 // adoptEdgeAlerts is the dedupe keys of the edgeAlertKinds alerts open in the outbox (raised before a
 // restart and not resolved since), or the first error reading one kind: then none are adopted.

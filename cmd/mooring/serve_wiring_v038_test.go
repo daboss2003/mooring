@@ -20,7 +20,7 @@ func TestServeWiresAPIDeployRanges(t *testing.T) {
 	}
 	// After the server is built, inside the block that wires the edge to it.
 	built := strings.Index(s, "srv, err := web.New(")
-	pool := strings.Index(s, "edgeRecon.SetPoolDiscoverer(srv.DiscoverEdgePools)")
+	pool := strings.Index(s, "edgeRecon.SetPoolDiscoverer(edgeIdxOnReconcile(refreshEdgeIdx, srv.DiscoverEdgePools))")
 	at := strings.Index(s, wire)
 	if built < 0 || pool < 0 || at < built || at < pool || at-pool > 400 {
 		t.Errorf("%q at %d; want it next to SetPoolDiscoverer (%d), after web.New (%d)", wire, at, pool, built)

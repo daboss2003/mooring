@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -284,10 +285,11 @@ func deploySecretValues(entries []envstore.Entry) []string {
 }
 
 // beginDeployLog starts the log of the deploy m describes and returns it with the onLine the deploy writes
-// through: each line goes to the log (saveDeployLine) and then, as it is, to onLine. A log that can't be started
-// is a warning line on onLine and in Mooring's log, and the deploy runs without one (nil, onLine). With no store
-// (s.deployLogs nil) there is no log and nothing is said. Either way it first drops what the app's previous
-// deploy published (resetDeployMasks).
+// through: each line goes to the log (saveDeployLine) and then, as it is, to onLine. The log is the app's live
+// one (setDeployLogLive) until finishDeployLog has ended it. A log that can't be started is a warning line on
+// onLine and in Mooring's log, and the deploy runs without one (nil, onLine). With no store (s.deployLogs nil)
+// there is no log and nothing is said. Either way it first drops what the app's previous deploy published
+// (resetDeployMasks).
 func (s *Server) beginDeployLog(m deploylog.Meta, onLine func(string)) (*deploylog.Log, func(string)) {
 	s.resetDeployMasks(m.App)
 	if s.deployLogs == nil {
@@ -300,7 +302,13 @@ func (s *Server) beginDeployLog(m deploylog.Meta, onLine func(string)) (*deployl
 		s.log.Warn("deploy log not started; the deploy goes on without it", "project", m.App, "err", err)
 		return nil, onLine
 	}
+	s.setDeployLogLive(m.App, l.ID())
+	var teeMu sync.Mutex
 	return l, func(line string) {
+		// One line at a time through both: lines written at once (docker's output readers) reach onLine in the
+		// order the log has them, so a page that reconnects goes on from the right line (handleDeployLogFollow).
+		teeMu.Lock()
+		defer teeMu.Unlock()
 		s.saveDeployLine(l, mask, m.App, line)
 		onLine(line)
 	}
@@ -335,7 +343,8 @@ func (s *Server) saveDeployLine(l *deploylog.Log, mask *deployMasker, app, line 
 	}
 }
 
-// deployLineStep calls the test seam deployLogSeam, when set, at step of saving a deploy line.
+// deployLineStep calls the test seam deployLogSeam, when set, at step of saving a deploy line ("cut", "line") or
+// of ending the log ("finish", before Finish).
 func (s *Server) deployLineStep(step, line string) {
 	if s.deployLogSeam != nil {
 		s.deployLogSeam(step, line)
@@ -348,6 +357,10 @@ func (s *Server) finishDeployLog(l *deploylog.Log, project string, problems []ro
 	if l == nil {
 		return
 	}
+	// After Finish (deferred, so after a panic in it too): while the log is live a follower waits for its end, and
+	// once it isn't, the sidecar says how the deploy ended.
+	defer s.endDeployLogLive(project, l.ID())
+	s.deployLineStep("finish", "")
 	outcome, errText := deploylog.OutcomeOK, ""
 	switch {
 	case err != nil:
@@ -358,6 +371,80 @@ func (s *Server) finishDeployLog(l *deploylog.Log, project string, problems []ro
 	if ferr := l.Finish(outcome, errText, time.Now()); ferr != nil {
 		s.log.Warn("deploy log not saved in full", "project", project, "id", l.ID(), "err", ferr)
 	}
+}
+
+// --- reconnecting to a running deploy ---
+
+// deployLogHeader carries, on a dashboard deploy or rollback stream and on its 409 while the same app's deploy runs,
+// the path of that deploy's saved log.
+const deployLogHeader = "X-Mooring-Deploy-Log"
+
+// deployLogPath is the dashboard path of log id of app.
+func deployLogPath(app string, id int64) string {
+	return "/apps/" + app + "/git/deploy-logs/" + strconv.FormatInt(id, 10)
+}
+
+type deployLogNoticeKey struct{}
+
+// withDeployLogNotice returns ctx with notice, which deployRepoApp calls once with its log's id (0: no log).
+func withDeployLogNotice(ctx context.Context, notice func(id int64)) context.Context {
+	return context.WithValue(ctx, deployLogNoticeKey{}, notice)
+}
+
+// noticeDeployLog hands the notice in ctx the id of l, 0 when l is nil. No notice in ctx: nothing.
+func (s *Server) noticeDeployLog(ctx context.Context, l *deploylog.Log) {
+	notice, _ := ctx.Value(deployLogNoticeKey{}).(func(int64))
+	if notice == nil {
+		return
+	}
+	var id int64
+	if l != nil {
+		id = l.ID()
+	}
+	notice(id)
+}
+
+// setDeployLogLive records log id as app's live one: the log of its running deploy, from beginDeployLog (after
+// Begin) to finishDeployLog (after Finish).
+// Intentional: in memory only. After a restart no log is live, so a follower of a log Mooring stopped during reads
+// it to its last line and reports it unfinished.
+func (s *Server) setDeployLogLive(app string, id int64) {
+	s.deployLiveMu.Lock()
+	defer s.deployLiveMu.Unlock()
+	if s.deployLive == nil {
+		s.deployLive = map[string]int64{}
+	}
+	s.deployLive[app] = id
+}
+
+// endDeployLogLive ends log id as app's live one, unless another has taken its place.
+func (s *Server) endDeployLogLive(app string, id int64) {
+	s.deployLiveMu.Lock()
+	defer s.deployLiveMu.Unlock()
+	if s.deployLive[app] == id {
+		delete(s.deployLive, app)
+	}
+}
+
+// liveDeployLog is the id of app's live log, 0 when none.
+func (s *Server) liveDeployLog(app string) int64 {
+	s.deployLiveMu.Lock()
+	defer s.deployLiveMu.Unlock()
+	return s.deployLive[app]
+}
+
+// deployLogIsLive reports whether log id is app's live one.
+func (s *Server) deployLogIsLive(app string, id int64) bool {
+	return id > 0 && s.liveDeployLog(app) == id
+}
+
+// deployBusy writes the 409 of handleGitDeploy and handleVersionRollback, with deployLogHeader when a deploy of
+// project itself is running: the page then follows that deploy.
+func (s *Server) deployBusy(w http.ResponseWriter, project string) {
+	if id := s.liveDeployLog(project); id > 0 {
+		w.Header().Set(deployLogHeader, deployLogPath(project, id))
+	}
+	http.Error(w, "a deploy is already in progress — it continues in the background even if you leave this page; refresh the app to see the result", http.StatusConflict)
 }
 
 // deployJournal is the onLine of a deploy whose output goes to Mooring's log (an auto-deploy, an API deploy, a
@@ -472,8 +559,13 @@ func (s *Server) deployLogApp(w http.ResponseWriter, r *http.Request) (project s
 		notFound(w)
 		return "", false
 	}
-	_, found, err := s.gitStore.Get(project)
+	_, found, err := s.gitStore.Get(r.Context(), project)
 	if err != nil {
+		if r.Context().Err() != nil {
+			// The client left (the read ended with its request): not an error of Mooring's, so nothing is logged.
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return "", false
+		}
 		s.log.Error("deploy logs: repository lookup failed", "project", project, "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return "", false
@@ -592,4 +684,139 @@ func (s *Server) handleDeployLogDownload(w http.ResponseWriter, r *http.Request)
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
 	_, _ = io.Copy(w, rc)
+}
+
+var (
+	// deployLogFollowPoll is how often a follow of a running deploy's log looks for new lines.
+	deployLogFollowPoll = 500 * time.Millisecond
+	// deployFollowLimit is the longest one follow runs: the longest a deploy runs, and a minute.
+	deployFollowLimit = func(s *Server) time.Duration { return s.repoDeployTimeout() + time.Minute }
+)
+
+// maxDeployFollows is how many follows of deploy logs run at once.
+const maxDeployFollows = 8
+
+// deployFollowEnd is a follow's last event: "event: end" with this, as JSON, for data.
+type deployFollowEnd struct {
+	Outcome string `json:"outcome"`         // ok | problems | failed | unfinished | running | error
+	Error   string `json:"error,omitempty"` // Meta.Error (masked), for failed
+}
+
+// The ends of a follow other than a deploy's outcome.
+const (
+	followUnfinished = "unfinished" // the log was read to its end and its deploy never finished
+	followRunning    = "running"    // deployFollowLimit passed while the deploy ran
+	followError      = "error"      // the log could not be read
+)
+
+// deployFollowOutcome is the end of a follow that read log m to its end. As on the list page, an outcome other
+// than ok or problems is a failure.
+func deployFollowOutcome(m deploylog.Meta) deployFollowEnd {
+	switch {
+	case m.Unfinished():
+		return deployFollowEnd{Outcome: followUnfinished}
+	case m.Outcome == deploylog.OutcomeOK, m.Outcome == deploylog.OutcomeProblems:
+		return deployFollowEnd{Outcome: m.Outcome}
+	}
+	return deployFollowEnd{Outcome: deploylog.OutcomeFailed, Error: m.Error}
+}
+
+// deployFollowFrom is the request's from: the number of the last line the page has, a decimal from 0 to
+// MaxInt32; 0 when there is none.
+func deployFollowFrom(r *http.Request) (int, bool) {
+	vs, has := r.URL.Query()["from"]
+	if !has {
+		return 0, true
+	}
+	if len(vs) != 1 || vs[0] == "" || strings.Trim(vs[0], "0123456789") != "" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(vs[0], 10, 32)
+	return int(n), err == nil
+}
+
+// handleDeployLogFollow sends log id as it is written, from the line after from, until its deploy's end, as
+// server-sent events: "id: <n>" and "data: <line>" for each line (numbered as the page counts its live output,
+// deploylog.FollowLine), ": ping" after streamKeepalive of silence, and last an "end" event (deployFollowEnd).
+// It sends the saved log: masked.
+func (s *Server) handleDeployLogFollow(w http.ResponseWriter, r *http.Request) {
+	project, ok := s.deployLogApp(w, r)
+	if !ok {
+		return
+	}
+	id, ok := deployLogID(r)
+	if !ok {
+		notFound(w)
+		return
+	}
+	from, ok := deployFollowFrom(r)
+	if !ok {
+		http.Error(w, "invalid from", http.StatusBadRequest)
+		return
+	}
+	select {
+	case s.deployFollows <- struct{}{}:
+		defer func() { <-s.deployFollows }()
+	default:
+		http.Error(w, "too many deploy log follows; try again shortly", http.StatusTooManyRequests)
+		return
+	}
+	f, err := s.deployLogs.Follow(project, id)
+	switch {
+	case errors.Is(err, deploylog.ErrNotFound):
+		notFound(w)
+		return
+	case err != nil:
+		s.log.Error("deploy logs: open failed", "project", project, "id", id, "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	defer f.Close()
+	s.auditDeployLog(r, "deploy_log_follow", project, id)
+	sw := newEventStream(w)
+	defer sw.Close()
+	sw.Flush()
+	end := func(e deployFollowEnd) {
+		b, _ := json.Marshal(e) // two strings: it can't fail
+		sw.Event("end", 0, string(b))
+	}
+	deadline := time.Now().Add(deployFollowLimit(s))
+	for {
+		// Before the read: the entry ends after Finish has written the log's sidecar, so once it has, the read
+		// finds the log finished. Not live and unfinished: Mooring stopped during the deploy.
+		live := s.deployLogIsLive(project, id)
+		lines, m, done, err := f.Read(!live)
+		for _, l := range lines {
+			if l.N <= from {
+				continue
+			}
+			text := l.Text
+			if l.LeftOut > 0 && l.N-l.LeftOut < from {
+				// The page has the first lines it stands for: it stands for the rest.
+				text = deploylog.LeftOutLine(l.N - from)
+			}
+			if !sw.Event("", int64(l.N), text) {
+				return
+			}
+		}
+		switch {
+		case err != nil:
+			s.log.Error("deploy logs: follow read failed", "project", project, "id", id, "err", err)
+			end(deployFollowEnd{Outcome: followError})
+			return
+		case done:
+			end(deployFollowOutcome(m))
+			return
+		case !time.Now().Before(deadline):
+			end(deployFollowEnd{Outcome: followRunning})
+			return
+		case len(lines) > 0:
+			continue // the log may hold more already
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(min(deployLogFollowPoll, time.Until(deadline))):
+		}
+	}
 }

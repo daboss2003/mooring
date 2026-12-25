@@ -30,7 +30,7 @@ func TestDeployRefusedDefinitionNamesFileAndLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.srv.gitStore.SetFetchResult(ctx, slug, sha, 1, "update_available")
-	cfg, ok, err := e.srv.gitStore.Get(slug)
+	cfg, ok, err := e.srv.gitStore.Get(context.Background(), slug)
 	if err != nil || !ok {
 		t.Fatalf("get repo cfg: %v ok=%v", err, ok)
 	}
@@ -56,7 +56,7 @@ func TestDeployRefusedDefinitionNamesFileAndLine(t *testing.T) {
 			t.Errorf("detail lacks %q:\n%s", want, detail)
 		}
 	}
-	if got, _, _ := e.srv.gitStore.Get(slug); got.UpdateState != "update_blocked" {
+	if got, _, _ := e.srv.gitStore.Get(context.Background(), slug); got.UpdateState != "update_blocked" {
 		t.Errorf("state = %q, want update_blocked", got.UpdateState)
 	}
 }

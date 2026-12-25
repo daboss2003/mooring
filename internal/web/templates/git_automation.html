@@ -47,7 +47,10 @@ curl -sS -X POST "$MOORING_WEBHOOK_URL" \
   <section class="panel">
     <h2>Preview environments <span class="muted">(a deploy per pull request)</span></h2>
     <p class="muted">When on, a signed GitHub <code>pull_request</code> webhook spins up a throwaway copy of this app for each PR — its own subdomain, HTTPS from your <code>base_domain</code> wildcard — and tears it down when the PR closes. A preview gets a copy of this app's env values that are not secrets; secrets are not copied, and those with <code>generate</code> get new values. It runs isolated, and can never affect production.</p>
-    {{if $.CanAdmin}}
+    {{if .Protected}}<p class="muted">{{.Project}} is a protected project (one of Mooring's own, or listed in <code>protected_projects</code>): its pull requests get no previews.</p>{{end}}
+    {{if and .Protected (not .PreviewEnabled)}}
+    <p class="muted">Currently <strong>disabled</strong>.</p>
+    {{else if $.CanAdmin}}
     <form method="post" action="/apps/{{pathEscape .Project}}/preview" class="inline" data-confirm="{{if .PreviewEnabled}}Turn OFF preview environments?{{else}}Turn ON preview environments? A signed GitHub webhook will then create and destroy preview apps unattended.{{end}}">
       <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
       <input type="hidden" name="enabled" value="{{if .PreviewEnabled}}0{{else}}1{{end}}">
@@ -57,7 +60,7 @@ curl -sS -X POST "$MOORING_WEBHOOK_URL" \
     {{else}}
     <p class="muted">Currently <strong>{{if .PreviewEnabled}}enabled{{else}}disabled{{end}}</strong>. An owner can turn previews on or off.</p>
     {{end}}
-    {{if .PreviewEnabled}}
+    {{if and .PreviewEnabled (not .Protected)}}
     <p class="muted mt1">Add a webhook in the GitHub repository (Settings → Webhooks → Add webhook) with the URL and signing secret of the webhook above:</p>
     <div class="table-scroll"><pre class="mono">Payload URL:  {{.WebhookBase}}/webhook/pr/&lt;token&gt;
 Content type: application/json

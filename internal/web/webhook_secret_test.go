@@ -395,7 +395,7 @@ func TestWebhookSecretNeverRenderedToNonOwnerRole(t *testing.T) {
 			if resp := whRotate(t, e, "shop", sess, csrf); resp.StatusCode != http.StatusForbidden {
 				t.Fatalf("%s rotate: status %d, want 403", user, resp.StatusCode)
 			}
-			if cfg, _, _ := e.srv.gitStore.Get("shop"); cfg.HasWebhook {
+			if cfg, _, _ := e.srv.gitStore.Get(context.Background(), "shop"); cfg.HasWebhook {
 				t.Fatalf("%s created a webhook", user)
 			}
 

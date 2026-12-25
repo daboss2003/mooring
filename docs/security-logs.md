@@ -489,7 +489,7 @@ bytes, and fields past the 64th, are left out.
 | `su.session` | `host` | `success` / `failure` | `user`, `target_user`, `tty`, `reason` |
 | `host.user_change` | `host` | | `program`, `user` or `group`, `detail` |
 | `fail2ban.ban`, `fail2ban.unban` | `host` | | `jail`; `restore: true` on a ban Fail2Ban restores at its start |
-| `mooring.<action>` | `mooring` | `success` / `failure` | The audit event: `target`, `ua` (the client's User-Agent). |
+| `mooring.<action>` | `mooring` | `success` / `failure` | The audit event: `target`, `ua` (the client's User-Agent); `unavailable: true` on a refusal whose `msg` is `lockout unavailable`. |
 | `siem.dropped` | `siem` | | `source`, `count`, `reason`; `segment` for a removed segment. |
 | `siem.archive_failed` | `siem` | | `segment`, `error` |
 | `siem.detection` | `siem` | | See [Detections as security events](./security-detections.md#detections-as-security-events). |
@@ -512,9 +512,14 @@ bytes, and fields past the 64th, are left out.
   directory, when the line's fields are out of sudo's order (TTY, PWD, USER, GROUP, ENV, COMMAND),
   repeated or unknown, as with a directory named `/tmp/COMMAND=x`.
 - `mooring.<action>` examples: `mooring.login` (`msg`: `invalid password`, `invalid TOTP code`,
-  `unknown user`, …), `mooring.login_lockout`, `mooring.api_token_use`, `mooring.api_token_mint`,
+  `unknown user`, `locked out`, `lockout unavailable`, …), `mooring.login_lockout`, `mooring.api_token_use`, `mooring.api_token_mint`,
   `mooring.user_added`, `mooring.user_role_changed`, `mooring.env_set_secret`,
   `mooring.security_logs_export`.
+- A `mooring.<action>` refusal with `msg` `lockout unavailable` (a sign-in, or the password check
+  of a sensitive action) was refused because of a database error: Mooring could not read the
+  sign-in lockout or count the attempt, and checked no password, or the password and 2FA code were
+  right and Mooring could not record the use of the code. It has `f.unavailable: true`. The
+  [sign-in rules](./security-detections.md#built-in-rules) do not count it.
 - `siem.dropped` reasons include `disk` (the disk-pressure threshold), `disk cap`, `error` and
   `not archived within the retention + 7 days`.
 

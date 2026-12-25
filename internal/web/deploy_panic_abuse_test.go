@@ -43,7 +43,7 @@ func TestAbuse_StreamDeployPanicIsRecovered(t *testing.T) {
 		t.Fatal("could not take the git gate")
 	}
 	rec := httptest.NewRecorder()
-	e.srv.streamDeploy(rec, "$ deploy shop", func(_ context.Context, emit func(string)) {
+	e.srv.streamDeploy(rec, "shop", "$ deploy shop", func(_ context.Context, emit func(string)) {
 		emit("before")
 		panic("value-from-the-env-store")
 	})
@@ -81,7 +81,7 @@ func TestAbuse_DeployPanicIsAFailedDeploy(t *testing.T) {
 	if strings.Contains(err.Error(), "boom") {
 		t.Errorf("the panic value is in the error: %v", err)
 	}
-	if c, _, _ := e.srv.gitStore.Get(slug); c.UpdateState != "update_blocked" {
+	if c, _, _ := e.srv.gitStore.Get(context.Background(), slug); c.UpdateState != "update_blocked" {
 		t.Errorf("update state = %q, want update_blocked", c.UpdateState)
 	}
 	if n := e.srv.foreground.Load(); n != 0 {

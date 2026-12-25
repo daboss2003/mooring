@@ -204,18 +204,30 @@ Custom signals:
 `source: edge`:
 
 - Needs `edge.mode: managed`. With an external edge the signal is ignored.
-- Requests served through a [catch-all route](./edge-certificates.md#catch-all-routes) are counted.
+- Requests served through a [catch-all route](./edge-certificates.md#catch-all-routes) count for its
+  service: any one-label name under the apex that no exact route, cert binding or the dashboard host
+  claims.
+- WebSocket (status `101`, or `CONNECT` with a 2xx status over HTTP/2 and HTTP/3) and event-stream
+  (`text/event-stream`) responses count toward `req_per_sec` when the connection closes, and are left
+  out of `p95_latency_ms`. A service that only serves streams reads a p95 of `0`.
 - A service with no requests in the last 30 seconds reads as `0` while the edge is serving other
   requests. While the edge has logged no request at all in that time, the signal adds no copy and
   blocks scale-down.
 - `http://` requests the edge answers with the redirect to `https://` are not counted.
+- The signal is read from the edge's access log, which is on while an enabled policy uses
+  `source: edge`. While Mooring can't read the policies from its database, the access log keeps its
+  last setting. The log has
+  `scale: the scaling policies can't be read; the edge access log keeps its last setting`, at most
+  once every 5 minutes.
 
 ## What the scaler does on each check
 
 The scaler runs every `monitor.poll_interval` (10 seconds). For each service with an enabled
 policy it:
 
-1. Skips the service when it is [skipped](#when-the-scaler-skips-a-service).
+1. Skips the service when it is [skipped](#when-the-scaler-skips-a-service). A service that
+   self-healing gave up on only has copies removed: see
+   [Services self-healing gave up on](#services-self-healing-gave-up-on).
 2. Checks the two [rules it can check](#which-services-can-be-auto-scaled). A service that fails
    one is scaled back to `min`.
 3. Removes a copy that was stopped with **Stop this copy**.
@@ -238,7 +250,23 @@ Adding copies:
 - A scale call that fails is tried again after 1 minute, then 2, 4 and 8, then every 10 minutes.
   A start that [the start check](./security.md#the-start-check) refuses (`not started: …`) is a
   failed call.
-- Removing copies is not delayed. A copy is taken out of the edge before it is removed.
+- Removing copies does not wait for these checks. A copy is taken out of the edge before it is
+  removed.
+- After the scaler or self-healing removes copies of a service, the scaler's next removal of copies
+  of that service by id (**Stop this copy**, a scale-down while a copy is stopped, the copies above
+  `max` of a service self-healing gave up on) waits for a container list taken after the previous
+  removal ended. A scale-down through `docker compose up --scale` does not wait.
+- While a copy is stopped, a scale-down removes copies by id, in the order given in
+  [Services self-healing gave up on](#services-self-healing-gave-up-on), with `docker rm -f`. A
+  healthy copy removed this way gets no stop grace period. This scale-down waits while the
+  container list is incomplete (more than 500 containers).
+- A **Stop this copy** clicked before the container list became incomplete (more than 500
+  containers) waits: nothing is removed, and the copy is removed once a complete list shows it
+  running. A **+1 replica** or **−1 replica** clicked before the list became incomplete is kept as
+  well, and applied once the list is complete. A click while the list is incomplete is refused
+  ([Change the number of copies by hand](#change-the-number-of-copies-by-hand)).
+- When a check applies a **Stop this copy**, or waits for a newer container list to apply it, a
+  **+1 replica** or **−1 replica** clicked at the same time is applied on a later check.
 
 When every container of an auto-scaled service is gone while the rest of its app runs, the service
 is started again one copy at a time. This happens only when the deployed `mooring.yaml` still
@@ -271,13 +299,58 @@ It resolves when the service scales up or no longer needs to. See [alerts](./ale
 | Self-healing gave up on the service | The [gave-up state](#when-self-healing-gives-up) ends |
 | A deploy or a start, stop, restart or redeploy of its app is running | The action ends |
 | Mooring cannot run Docker commands, or the container list and the `docker` CLI reach different daemons | The condition ends |
+| Mooring cannot read from its database the scaling policies, which services are held, which ones self-healing gave up on, or which apps run a deploy or action | The database can be read again |
 
-A skipped service is not scaled, and no memory or CPU is reserved for it.
+A skipped service is not scaled. A held service, or a service whose app is busy, has no memory or
+CPU reserved. A service self-healing gave up on keeps a reservation for its running copies. On an
+incomplete container list (more than 500 containers), it keeps a reservation for at least its
+wanted count.
+
+While the database cannot be read, no service is scaled and no copy is removed. The log has
+`scale: nothing scaled: the scaling policies can't be read` or
+`scale: nothing scaled: the self-healing state can't be read`, at most once every 5 minutes.
+
+- A **Stop this copy** click waits until the database can be read.
+- **+1 replica** and **−1 replica** answer `503` (`the scaling policy can't be read; try again later`)
+  while the service's policy can't be read, and change nothing.
+- A **−1 replica** clicked while the policy can be read, but the self-healing state can't, waits
+  until the state can be read.
+
+While the container list is incomplete (more than 500 containers), no service is scaled and no copy
+is removed, and the log has
+`scale: nothing scaled: the host runs more containers than one poll lists (500), so copies can be missing from the list`,
+at most once every 5 minutes. **Stop this copy**, **+1 replica** and **−1 replica** answer `409` meanwhile
+and change nothing.
 
 The scaler checks for a deploy or action of the app again when it is about to run its `docker`
 command. A deploy that began in between stops the call: the log has
-`scale: not run: the app is being deployed or restarted`, and the call counts as failed (tried
-again after 1 minute).
+`scale: not run (the app is being deployed or restarted)`, and the call is tried again on the next
+check. This applies to removals too: a waiting **Stop this copy** or **−1 replica** is kept. When the
+database can't be read at that moment, the call is not run either; the log first has
+`scale: not run: the app's expected_down lease can't be read`.
+
+### Services self-healing gave up on
+
+When self-healing [gave up](#when-self-healing-gives-up) on a service that is not held and whose app
+is not busy:
+
+- No copy is started, and `min`, `effective_max` and the signals are not applied.
+- Copies above `max` are removed, in this order: not running, failing the healthcheck, starting,
+  then healthy copies, newest first.
+- **Stop this copy** and **−1 replica** are applied. **+1 replica** is refused.
+- At most one removal runs per check. Copies are taken out of the edge, then removed with
+  `docker rm -f`.
+- Nothing is removed while the container list is incomplete (more than 500 containers). A
+  **Stop this copy** clicked before the list became incomplete waits for a complete list.
+- Nothing is removed while Mooring cannot run Docker commands, or while a deploy or action of the
+  app runs.
+- A failed removal of the copies above `max` is tried again after 1 minute, then 2, 4 and 8, then
+  every 10 minutes. A **Stop this copy** or **−1 replica** whose removal fails is not tried again.
+- Log lines on **Activity**: `scale: removed copies of a service self-healing gave up on`,
+  `scale: removing copies of a service self-healing gave up on failed`.
+- Its running copies stay reserved in memory and CPU.
+
+Once the circuit closes, the scaler applies `min` and starts missing copies again.
 
 ## Change the number of copies by hand
 
@@ -285,15 +358,26 @@ The service's page shows these controls for an auto-scaled service:
 
 | Control | What it does |
 |---|---|
-| **+1 replica** | Adds one copy. Never above `max` or `effective_max`. |
-| **−1 replica** | Removes one copy. Never below `min`. |
-| **Stop this copy** | Removes the selected copy and lowers the wanted count by one. Shown when the service has more than one copy. |
+| **+1 replica** | Adds one copy. Never above `max` or `effective_max`. Refused while self-healing has given up on the service, while the container list is incomplete (more than 500 containers), and while Mooring cannot read the service's scaling policy or the self-healing state from its database. |
+| **−1 replica** | Removes one copy. Never below `min`. Refused while the container list is incomplete (more than 500 containers), and while Mooring cannot read the service's scaling policy from its database. |
+| **Stop this copy** | Removes the selected copy and lowers the wanted count by one. Shown when the service has more than one copy. On the last running copy it stops the service as **Stop service** does, which holds the service. Refused when the selected copy is not running, and while the container list is incomplete (more than 500 containers). |
 | **Restart this copy** | Restarts the selected copy. The other copies keep running. |
 | **Restart service**, **Stop service** | Act on every copy. **Stop service** holds the service. |
+
+These refusals answer `409` and change nothing:
+
+| Answer | When |
+|---|---|
+| `this copy is no longer running; reload the page` | **Stop this copy** on a copy that has stopped, or is no longer listed, since the page was loaded. |
+| `this host runs more containers than Mooring lists (500), so the copies of this service can't all be seen; nothing was changed` | **Stop this copy**, **+1 replica** or **−1 replica** while the container list is incomplete. |
 
 A count changed by hand is not fixed: after `cooldown_down_secs` the scaler removes a copy again
 when every signal is below its down threshold, and adds one under load. **Stop this copy** at `min`
 is followed by a new copy.
+
+A **Stop this copy** or **−1 replica** whose `docker` command fails is not tried again. The log has
+`scale: per-replica stop failed` or
+`scale: manual scale-down dropped after its scale call failed`.
 
 ## Fixed copies
 
@@ -364,7 +448,19 @@ Limits on every step:
 - Nothing is restarted while a deploy or a start, stop, restart or redeploy of the app runs.
   Self-healing checks this again when it is about to run its `docker` command. A step that a
   deploy began just before is not run and does not count towards `attempt_cap`; the log has
-  `selfheal: remediation not run (the app is being deployed or restarted)`.
+  `selfheal: remediation not run (the app is being deployed or restarted)`. The same applies when
+  the database can't be read at that moment; the log first has
+  `selfheal: not run: the app's expected_down lease can't be read`.
+- While Mooring can't read from its database which services are held or which apps run a deploy
+  or an action, self-healing skips the whole check: nothing is restarted, no alert is raised or
+  resolved, and no step counts towards `attempt_cap`. The log has
+  `selfheal: nothing checked: the held services or the apps being deployed can't be read`, at most
+  once every 5 minutes. The next check that can read them continues from the state each service had.
+- When Mooring starts and can't read its saved self-healing state from the database, self-healing
+  checks nothing until it can: nothing is restarted, no alert is raised or resolved, and a
+  **clear & retry** or **Clear self-heal circuit** waits. Every check tries the read again; the log has
+  `selfheal: nothing checked: the saved self-healing state can't be read`, at most once every 5
+  minutes. The first check that reads it continues from the state each service had.
 - The recreate step, the restore of missing copies and a restart of a whole service need the
   app's compose file. For an app Mooring can't start they are refused; the restart of one copy
   (`docker restart` by id) still runs. See
@@ -378,7 +474,8 @@ After `attempt_cap` steps in one window, or when no step is left, Mooring stops 
   **Self-healing gave up** on the **Incidents** page.
 - A `critical` alert is raised: `crashloop_capped`, `unhealthy_capped`, `copies_missing` or
   `oom_killed_repeated`. See [alerts](./alerting.md).
-- The scaler skips the service.
+- The scaler only removes copies of the service (see
+  [Services self-healing gave up on](#services-self-healing-gave-up-on)).
 
 Fix the cause, then click **clear & retry** on the **Incidents** page or **Clear self-heal
 circuit** on the service's page. The state also ends when the service becomes healthy by itself,

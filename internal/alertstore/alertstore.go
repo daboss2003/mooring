@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -461,21 +462,59 @@ func (s *Store) DeleteRule(ctx context.Context, id int64) error {
 	return nil
 }
 
-// DeleteApp removes everything alerting holds for one app: rules scoped to the app
-// (and their live state/outbox), plus any per-target state/outbox for the app's
-// containers under GLOBAL rules (target is "<slug>" or "<slug>/<service>"). Global
-// channels and all-app rules are left untouched. Used by the app-delete teardown.
-// Each statement runs on its own; the subqueries resolve before the rules are dropped.
+// appAlertKinds are the kinds of Mooring's own alerts about one app raised under the app's name (see
+// alert.AppKindDeployProblems): DeleteApp removes them with the app.
+var appAlertKinds = []string{
+	alert.AppKindDeployProblems, alert.AppKindScheduledTask, alert.AppKindScheduledTaskSkipped,
+	alert.AppKindEdgeUnroutable, alert.AppKindEdgeRouteNotServed, alert.AppKindCertBindingNotCopied,
+	alert.AppKindImageVulnerabilities,
+}
+
+// opsDetectionKeys are the dedupe key forms of the alerts of an app's /ops detections whose rule is
+// "ops:<app>/<service or ->/<name>" (internal/web opsDetection): the detection's own alert, its rule's
+// roll-up and its rule's hourly summary (internal/siem/detect dedupeKey and sendCaps). %s is the app's
+// name, LIKE-escaped.
+var opsDetectionKeys = []string{`siem:ops:%s/%%`, `siem-rollup:ops:%s/%%`, `siem-cap:ops:%s/%%`}
+
+// likeEscape escapes LIKE's wildcards (and its escape character) in s, for ESCAPE '\'.
+func likeEscape(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+// DeleteApp removes everything alerting holds for one app: the rules scoped to the app with their state and
+// alerts; the state and alerts of any rule on the app's targets ("<slug>/<service>"; a rule's target is
+// never the bare name: the host-level rules' is "host", a valid app name); and Mooring's own alerts about the
+// app raised under its name: those of appAlertKinds and its /ops detections' (opsDetectionKeys). Mooring's
+// other alerts are kept, also when their target is the app's name. Channels and the rules for every app are
+// left untouched. Used by the app-delete teardown. Each statement runs on its own; the subqueries resolve
+// before the rules are dropped.
 func (s *Store) DeleteApp(ctx context.Context, slug string) error {
-	like := slug + "/%"
+	// A discovered compose project's name can hold '_', which LIKE would take as any one character.
+	esc := likeEscape(slug)
+	like := esc + "/%"
+	own := []any{slug}
+	for _, k := range appAlertKinds {
+		own = append(own, k)
+	}
+	own = append(own, alert.KindSecurityDetection)
+	for _, f := range opsDetectionKeys {
+		own = append(own, fmt.Sprintf(f, esc))
+	}
+	kinds := strings.TrimSuffix(strings.Repeat("?,", len(appAlertKinds)), ",")
+	keys := strings.TrimSuffix(strings.Repeat(`dedupe_key LIKE ? ESCAPE '\' OR `, len(opsDetectionKeys)), " OR ")
 	stmts := []struct {
 		sql  string
 		args []any
 	}{
 		{`DELETE FROM alert_state WHERE rule_id IN (SELECT id FROM alert_rules WHERE scope=?)`, []any{slug}},
 		{`DELETE FROM alert_outbox WHERE rule_id IN (SELECT id FROM alert_rules WHERE scope=?)`, []any{slug}},
-		{`DELETE FROM alert_state WHERE target=? OR target LIKE ?`, []any{slug, like}},
-		{`DELETE FROM alert_outbox WHERE target=? OR target LIKE ?`, []any{slug, like}},
+		{`DELETE FROM alert_state WHERE target LIKE ? ESCAPE '\'`, []any{like}},
+		{`DELETE FROM alert_outbox WHERE target LIKE ? ESCAPE '\'`, []any{like}},
+		// Intentional: a target equal to the app's name is the app's only for its own kinds. Mooring raises
+		// its own alerts under names an app can have too ("backups", "settings", "security-logs", "caddy",
+		// "host", …); a security_detection under "security-logs" is the rules', so for that kind only a key
+		// of an /ops rule of the app tells it apart.
+		{`DELETE FROM alert_outbox WHERE target=? AND (kind IN (` + kinds + `) OR (kind=? AND (` + keys + `)))`, own},
 		{`DELETE FROM alert_rules WHERE scope=?`, []any{slug}},
 	}
 	for _, st := range stmts {

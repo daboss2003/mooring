@@ -56,7 +56,7 @@ func TestAppDeleteFullTeardown(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("wrong password = %d, want 403", resp.StatusCode)
 	}
-	if _, ok, _ := e.srv.gitStore.Get(slug); !ok {
+	if _, ok, _ := e.srv.gitStore.Get(context.Background(), slug); !ok {
 		t.Fatal("a wrong password must NOT delete the app")
 	}
 
@@ -66,7 +66,7 @@ func TestAppDeleteFullTeardown(t *testing.T) {
 	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/" {
 		t.Fatalf("delete = %d loc=%q, want 303 /", resp.StatusCode, resp.Header.Get("Location"))
 	}
-	if _, ok, _ := e.srv.gitStore.Get(slug); ok {
+	if _, ok, _ := e.srv.gitStore.Get(context.Background(), slug); ok {
 		t.Error("git config not deleted")
 	}
 	if cur, _, _ := e.srv.envStore.Current(slug); len(cur) != 0 {
@@ -132,7 +132,7 @@ func TestAppDeleteGateAbortsWhenLockHeld(t *testing.T) {
 	if len(errs) != 0 {
 		t.Errorf("a gate abort must not run any destructive step, got errs=%v", errs)
 	}
-	if _, ok, _ := e.srv.gitStore.Get(slug); !ok {
+	if _, ok, _ := e.srv.gitStore.Get(context.Background(), slug); !ok {
 		t.Error("the app must remain intact when the teardown gate aborts")
 	}
 }
@@ -322,7 +322,7 @@ func TestAppDeleteRequiresTOTPWhenEnabled(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("delete without TOTP = %d, want 403", resp.StatusCode)
 	}
-	if _, ok, _ := e.srv.gitStore.Get("shop"); !ok {
+	if _, ok, _ := e.srv.gitStore.Get(context.Background(), "shop"); !ok {
 		t.Error("app must survive a delete that lacked the required TOTP code")
 	}
 }

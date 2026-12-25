@@ -438,7 +438,7 @@ func TestDeployMountStopEdges(t *testing.T) {
 		if _, statErr := os.Lstat(filepath.Join(m.rd, "mooring.yaml")); statErr == nil {
 			t.Fatal("nothing may be extracted when the containers can't be read")
 		}
-		if cfg, _, _ := m.e.srv.gitStore.Get("shop"); cfg.UpdateState != "update_blocked" {
+		if cfg, _, _ := m.e.srv.gitStore.Get(context.Background(), "shop"); cfg.UpdateState != "update_blocked" {
 			t.Fatalf("state %q", cfg.UpdateState)
 		}
 	})

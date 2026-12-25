@@ -146,7 +146,7 @@ func TestDeployRefusesADotEnvComposeReadsBeforeItStopsOrWrites(t *testing.T) {
 			if after, _ := os.ReadFile(appComposeFile(m.e.srv, "shop")); !bytes.Equal(before, after) {
 				t.Fatal("the compose file was written")
 			}
-			if cfg, _, err := m.e.srv.gitStore.Get("shop"); err != nil || cfg.UpdateState != "update_blocked" {
+			if cfg, _, err := m.e.srv.gitStore.Get(context.Background(), "shop"); err != nil || cfg.UpdateState != "update_blocked" {
 				t.Fatalf("state = %q %v, want update_blocked", cfg.UpdateState, err)
 			}
 		})

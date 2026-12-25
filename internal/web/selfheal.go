@@ -127,7 +127,7 @@ func (s *Server) Remediate(ctx context.Context, app monitor.App, service string,
 			if s.edgeRecon != nil {
 				_ = s.edgeRecon.DrainContainers(ctx, t.Remove) // stop dialing them before they go
 			}
-			if err := s.runner.RemoveContainersHeld(ctx, t.Remove, logLine); err != nil {
+			if err := s.removeCopiesHeld(ctx, app.Project, service, t.Remove, logLine); err != nil {
 				if s.edgeRecon != nil {
 					_ = s.edgeRecon.UndrainContainers(ctx, t.Remove)
 				}
@@ -149,7 +149,7 @@ func (s *Server) Remediate(ctx context.Context, app monitor.App, service string,
 		if s.edgeRecon != nil {
 			_ = s.edgeRecon.DrainContainers(ctx, t.Remove) // stop dialing them before they go
 		}
-		if err := s.runner.RemoveContainersHeld(ctx, t.Remove, logLine); err != nil {
+		if err := s.removeCopiesHeld(ctx, app.Project, service, t.Remove, logLine); err != nil {
 			if s.edgeRecon != nil {
 				_ = s.edgeRecon.UndrainContainers(ctx, t.Remove)
 			}
@@ -200,18 +200,30 @@ func (s *Server) Remediate(ctx context.Context, app monitor.App, service string,
 	return s.runner.RunHeld(ctx, job, nil)
 }
 
+// removeCopiesHeld removes copies of project's service by id (docker rm -f), with the docker slot held by the
+// caller, and then tells the scaler (SetRemovalNoter) before the slot is given back.
+func (s *Server) removeCopiesHeld(ctx context.Context, project, service string, ids []string, logLine func(string)) error {
+	err := s.runner.RemoveContainersHeld(ctx, ids, logLine)
+	// Intentional: told after a failed call too: docker rm -f may have removed some of the copies before it failed.
+	if f := s.removalNoter.Load(); f != nil {
+		(*f)(project, service)
+	}
+	return err
+}
+
 // leaseRecheck refuses a self-heal or autoscaler action while project holds the expected_down lease. Those
 // loops read the lease when they decide, before they take the docker slot; a deploy's mount stop step
 // (stopMountConflicts) takes the lease with the slot held, so a decision taken just before it could restart or
 // add a copy of a container the deploy has just stopped. Called with the slot held, every such step is seen.
-// A lease that can't be read counts as held (fail closed), as for scheduled tasks. A held lease is
-// selfheal.ErrLeased, so the self-heal watcher uses no attempt on it.
+// A lease that can't be read counts as held (fail closed), as for scheduled tasks. Either is
+// selfheal.ErrLeased: the self-heal watcher uses no attempt on it, and the scaler defers the step and keeps a
+// pending "Stop this copy" or −1.
 func (s *Server) leaseRecheck(loop, project, service string) error {
 	leased, err := s.appLeased(project)
 	switch {
 	case err != nil:
 		s.log.Warn(loop+": not run: the app's expected_down lease can't be read", "app", project, "service", service, "err", err)
-		return fmt.Errorf("%s/%s: not run: the app's expected_down lease can't be read: %w", project, service, err)
+		return fmt.Errorf("%s/%s: not run: the app's expected_down lease can't be read: %w (%w)", project, service, err, selfheal.ErrLeased)
 	case leased:
 		s.log.Info(loop+": not run: the app is being deployed or restarted", "app", project, "service", service)
 		return fmt.Errorf("%s/%s: not run: the app is being deployed or restarted (%w)", project, service, selfheal.ErrLeased)
@@ -312,20 +324,30 @@ func (s *Server) heldServices(project string) map[string]bool {
 	return out
 }
 
-// supervisorStates returns the persisted FSM states for a project (read-only view).
+// supervisorStates returns the persisted FSM states for a project (read-only view; empty when they can't be
+// read).
 func (s *Server) supervisorStates(project string) map[string]string {
+	out, err := s.readSupervisorStates(project)
+	if err != nil {
+		return map[string]string{}
+	}
+	return out
+}
+
+// readSupervisorStates is supervisorStates with the read error, for a check that must fail closed.
+func (s *Server) readSupervisorStates(project string) (map[string]string, error) {
 	out := map[string]string{}
 	if s.selfHeal == nil {
-		return out
+		return out, nil
 	}
 	all, err := s.selfHeal.LoadAll()
 	if err != nil {
-		return out
+		return nil, err
 	}
 	for k, f := range all {
 		if k.App == project {
 			out[k.Service] = string(f.Phase)
 		}
 	}
-	return out
+	return out, nil
 }

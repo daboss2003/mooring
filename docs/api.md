@@ -42,6 +42,10 @@ The request waits for the fetch (up to 90 seconds), then answers. The deploy run
 background: the response does not wait for it to finish. Follow it on the app's **Repository**
 page and its **Deploy history**, on the **Activity** page (failures), or in the audit log.
 
+When Mooring's database is slow to answer, the request waits for it, and the answer can come
+several minutes after the request. Mooring keeps the connection open for the answer for up to 9
+minutes. A client timeout shorter than that can end the request before the answer.
+
 ### Responses
 
 | Status | Body | Meaning |
@@ -57,9 +61,10 @@ page and its **Deploy history**, on the **Activity** page (failures), or in the 
 | `409` | `{"error":"previews deploy from pull requests"}` | The app is a pull-request preview. |
 | `409` | `{"error":"this app is not deployed from a git repository — deploy it from the dashboard"}` | The app is a legacy provisioned app. |
 | `429` | `error` | More than 6 deploy requests in a minute from this token. The response has the header `Retry-After: 60`. |
-| `500` | `{"error":"internal error"}` | Mooring could not read the app's repository settings, or the request failed for another reason. See the log. |
+| `500` | `{"error":"internal error"}` | Mooring could not read the app's repository settings or whether it is a legacy provisioned app (also when the database did not answer within a minute), or the request failed for another reason. See the log. |
 | `502` | `{"error":"git fetch failed: <reason>"}` | The fetch failed. `<reason>` is the same message the Repository page shows, for example `git: authentication failed`. |
 | `503` | `error` | The write plane is disabled on this host (the message says why). |
+| `503` | `{"error":"Mooring's database did not answer in time; try again"}` | Mooring's database did not answer within a minute when the fetch read the app's repository settings or credentials. Nothing was fetched or deployed. Send the request again. |
 | `503` | `{"error":"the API is busy; retry shortly"}` | Too many tokens are being verified at once. The response has the header `Retry-After: 2`. Nothing ran; send the request again. Every endpoint can answer this. |
 
 ### Queued requests
@@ -93,6 +98,9 @@ A rollback turns auto-deploy off for the app. From then on, API deploys of the a
 | `git_deploy` | `api:<token id>` | When a deploy the API started finishes: `ok`, or `error` with the failure. |
 | `api_token_use` | `api:<token id>` | For a request accepted with a token, at most once per token and client address every 5 minutes. |
 | `api_request` | `api:<token id>` | For a request refused for the token's scopes or CIDR ranges, at most once per token and kind (scope, CIDR) every 5 minutes. |
+
+An `api_deploy` entry waits at most a minute for Mooring's database. Past that it is not written, and
+Mooring's log has `audit write failed` with the entry's action and target.
 
 Read them with `GET /api/v1/audit`.
 

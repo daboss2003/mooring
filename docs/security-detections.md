@@ -241,6 +241,12 @@ Each attempt is counted once:
 - A failed `su` or `sudo` logs a PAM line (`f.reason` `authentication failure`) and su's or sudo's
   own line. `sudo.failures` counts only the second. `sudo -n` without a cached password
   (`a password is required`) is not counted.
+- A Mooring sign-in refused because of a database error (`msg` `lockout unavailable`,
+  `f.unavailable: true`) is not a guess: either Mooring could not read the sign-in lockout or
+  count the attempt, and checked no password, or the password and 2FA code were right and
+  Mooring could not record the use of the code. `mooring.login_bruteforce`, `mooring.login_spray` and
+  `mooring.login_success_after_failures` do not count it. A sign-in refused while the address or
+  the user is locked out (`msg` `locked out`) is counted.
 
 Threat-intelligence lists:
 
@@ -265,9 +271,9 @@ Threat-intelligence lists:
 | `host.user_change` | `src:host kind:host.user_change -f.sender_mismatch:true` |  |
 | `host.forged_log_line` | `src:host f.sender_mismatch:true` |  |
 | `fail2ban.ban_burst` | `src:host kind:fail2ban.ban -f.restore:true` |  |
-| `mooring.login_bruteforce` | `src:mooring kind:mooring.login out:failure` |  |
-| `mooring.login_spray` | `src:mooring kind:mooring.login out:failure` |  |
-| `mooring.login_success_after_failures` | `src:mooring kind:mooring.login out:failure` | `src:mooring kind:mooring.login out:success` |
+| `mooring.login_bruteforce` | `src:mooring kind:mooring.login out:failure -f.unavailable:true` |  |
+| `mooring.login_spray` | `src:mooring kind:mooring.login out:failure -f.unavailable:true` |  |
+| `mooring.login_success_after_failures` | `src:mooring kind:mooring.login out:failure -f.unavailable:true` | `src:mooring kind:mooring.login out:success` |
 | `mooring.login_new_country` | `src:mooring kind:mooring.login out:success` |  |
 | `mooring.login_tor` | `src:mooring kind:mooring.login out:success list:tor-exit` |  |
 | `mooring.login_travel` | `src:mooring kind:mooring.login out:success` |  |

@@ -154,8 +154,15 @@ Every key has a tier, `owner` or `security` ([Keys](#keys)).
 - A save of a security key with an empty password field prints
   `Changing a security setting needs your password and 2FA code. Nothing was saved.`
 - A wrong password or code prints `The password or 2FA code is incorrect. Nothing was saved.` and
-  counts toward the sign-in lockout. When the lockout holds:
-  `Too many attempts. Try again later. Nothing was saved.`
+  counts toward the sign-in lockout. When the lockout holds, or the attempt is counted past its
+  limit: `Too many attempts. Try again later. Nothing was saved.`
+- When Mooring's database refuses the read of the sign-in lockout or the write of the attempt, the
+  save answers `503` with `Mooring could not check the sign-in lockout. Try again in a moment. Nothing was saved.`
+  and checks neither the password nor the code. The same answer comes when the password and code
+  are right and the use of the code can't be recorded; that attempt is not counted.
+- When two password checks are already running and the save waits 2 seconds for one of them to
+  end, it answers `503` with `The server is busy. Try again in a moment. Nothing was saved.` It
+  checks neither the password nor the code, and the attempt is not counted toward the lockout.
 - A form sent again with the 2FA code the same session just used, after a refusal that came after
   the password check, prints `This 2FA code was already used. Enter the next code. Nothing was saved.` It does not count
   toward the lockout, and is in the audit log as `deny` with `2FA code already used by this session`.
@@ -203,8 +210,8 @@ lockout.
 | Check | Refusal |
 |---|---|
 | Two-factor sign-in is set up. | The panel shows `Set up two-factor sign-in to restart Mooring from the dashboard, or run sudo systemctl restart mooring on the server.` A request without it: `Set up two-factor sign-in to restart Mooring from the dashboard. Mooring was not restarted.` |
-| No work runs that a restart would cut short: a deploy, an app delete, a git fetch, a rollback, a start, restart or rollout of an app, a certificate change, a settings save or restore, or another operation started from the dashboard. Checked before and after the password check. | `Mooring was not restarted: a deploy of my-app is running. Try again when it ends.` |
-| The password and code are right. | `The password or 2FA code is incorrect. Mooring was not restarted.` During the sign-in lockout: `Too many attempts. Try again later. Mooring was not restarted.` The same form sent again with the 2FA code the session just used, after a refusal past this check: `This 2FA code was already used. Enter the next code. Mooring was not restarted.` (not counted toward the lockout). |
+| No work runs that a restart would cut short: a deploy, an app delete, a [setup run](./security.md#setup-scripts) (its script and its save of what the script produced), a git fetch, a rollback, a start, restart or rollout of an app, a certificate change, a settings save or restore, or another operation started from the dashboard. Checked before and after the password check. | `Mooring was not restarted: a deploy of my-app is running. Try again when it ends.` For a setup run: `Mooring was not restarted: a setup run of my-app is running. Try again when it ends.` |
+| The password and code are right. | `The password or 2FA code is incorrect. Mooring was not restarted.` During the sign-in lockout, or for an attempt counted past its limit: `Too many attempts. Try again later. Mooring was not restarted.` The same form sent again with the 2FA code the session just used, after a refusal past this check: `This 2FA code was already used. Enter the next code. Mooring was not restarted.` (not counted toward the lockout). When Mooring's database refuses the read of the sign-in lockout or the write of the attempt (`503`, nothing checked): `Mooring could not check the sign-in lockout. Try again in a moment. Mooring was not restarted.` When two password checks are already running and the request waits 2 seconds for one of them to end (`503`, nothing checked, not counted toward the lockout): `The server is busy. Try again in a moment. Mooring was not restarted.` |
 | The service would start with `config.yaml`, the database and the newest stored settings as they are now. A dashboard value `config.yaml` overrides that breaks a rule does not stop it: the start runs and logs an error. | See below. |
 
 The start check refuses with `Mooring was not restarted: ` and one of:

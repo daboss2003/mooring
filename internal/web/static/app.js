@@ -171,11 +171,15 @@
   }
   // pushStreamChunk buffers a raw text chunk that may contain partial lines, holding the
   // trailing partial until its newline arrives (for byte-stream sources like deploy output).
-  function pushStreamChunk(pre, text) {
+  // onLine, when given, sees each complete line once it is shown.
+  function pushStreamChunk(pre, text, onLine) {
     var buf = (pre._pending || "") + text;
     var parts = buf.split("\n");
     pre._pending = parts.pop();
-    for (var i = 0; i < parts.length; i++) pushStreamLine(pre, parts[i]);
+    for (var i = 0; i < parts.length; i++) {
+      pushStreamLine(pre, parts[i]);
+      if (onLine) onLine(parts[i]);
+    }
   }
   // flushStream emits any trailing partial line when the stream ends.
   function flushStream(pre) {
@@ -214,6 +218,115 @@
       closeBtn.remove(); // drop the button entirely; showStream recreates it next open
     });
     pre.parentNode.insertBefore(closeBtn, pre);
+  }
+
+  // ---- deploy output: reconnect to the saved deploy log ----
+  // A dashboard deploy or rollback response names its saved log (X-Mooring-Deploy-Log). When the
+  // connection drops, the page follows that log (GET <log>/follow?from=<n>, server-sent events)
+  // from the line it reached. It counts lines as the server numbers the log's: a keepalive line is
+  // none, a "… n lines not shown here …" line is n, any other line is one. A Go test reads these
+  // three literals (TestDeployStreamPageCountMatchesTheServer).
+  var deployKeepaliveRe = /^… still working \((\d+h)?(\d+m)?\d+s\)$/;
+  var deploySkippedRe = /^… (\d+) lines? not shown here( \(the deploy log has them\))? …$/;
+  var deployLogPathRe = /^\/apps\/[a-z][a-z0-9-]{1,30}\/git\/deploy-logs\/[1-9][0-9]*$/;
+  var deployVerdictRe = /^\[(done|failed)/; // the line a deploy's output ends with, after an empty one
+  var deployURLRe = /\/git\/deploy(\?|$)|\/versions\/[0-9]+\/rollback(\?|$)/;
+  var deployRetryDelays = [1, 2, 4, 8, 16]; // seconds between attempts; 30 after these
+  var deployRetryMax = 20; // attempts in a row without a line
+  function deployLogLines(line) {
+    if (deployKeepaliveRe.test(line)) return 0;
+    var m = deploySkippedRe.exec(line);
+    return m ? parseInt(m[1], 10) : 1;
+  }
+  // deployEndLine is the line a follow's end event ({"outcome": …, "error": …}) shows.
+  function deployEndLine(end) {
+    switch (end && end.outcome) {
+      case "ok": return "[done]";
+      case "problems": return "[done — deployed with problems]";
+      case "failed": return "[failed" + (end.error ? ": " + end.error : "") + "]";
+      case "unfinished": return "[this deploy did not finish: Mooring stopped during it, or its end could not be saved — open the app to see its state]";
+      case "running": return "[still running — open the deploy log to see more]";
+      default: return "[the deploy log could not be read — open Deploy logs]";
+    }
+  }
+  // followDeployLog shows note, then the lines of the saved log at logPath after line from, until
+  // the log's end. alive reports whether the pane still shows this run (not closed, not started
+  // again); done is called once when the following stops.
+  function followDeployLog(out, logPath, from, note, alive, done) {
+    var seen = from, tries = 0, reconnected = false, stopped = false;
+    pushStreamLine(out, note);
+    function stop(line) {
+      if (stopped) return;
+      stopped = true;
+      if (line && alive()) pushStreamLine(out, line);
+      done();
+    }
+    function retry() {
+      if (stopped) return;
+      if (!alive()) { stop(); return; }
+      if (tries >= deployRetryMax) { stop("[could not reconnect — open Deploy logs to see this deploy]"); return; }
+      var wait = tries < deployRetryDelays.length ? deployRetryDelays[tries] : 30;
+      tries++;
+      setTimeout(attempt, wait * 1000);
+    }
+    function attempt() {
+      if (stopped) return;
+      if (!alive()) { stop(); return; }
+      fetch(logPath + "/follow?from=" + seen, { credentials: "same-origin", redirect: "manual", cache: "no-store" })
+        .then(function (resp) {
+          if (resp.type === "opaqueredirect" || resp.status === 401) { stop("[signed out — sign in and open Deploy logs to see this deploy]"); return; }
+          if (resp.status === 403 || resp.status === 404 || resp.status === 503) { stop("[can't follow this deploy (HTTP " + resp.status + ") — open Deploy logs]"); return; }
+          if (!resp.ok || !resp.body) { retry(); return; } // 429 (too many follows) and the like
+          if (!reconnected) {
+            reconnected = true;
+            if (alive()) pushStreamLine(out, "[reconnected — the lines below come from the saved deploy log, with secrets masked]");
+          }
+          var reader = resp.body.getReader(), dec = new TextDecoder(), buf = "", ended = false;
+          var ev = { id: "", name: "", data: [] };
+          function dispatch() {
+            if (ev.name === "end") {
+              ended = true;
+              var end = null;
+              try { end = JSON.parse(ev.data.join("\n")); } catch (_) { end = null; }
+              stop(deployEndLine(end));
+            } else if (ev.data.length && alive()) {
+              pushStreamLine(out, ev.data.join("\n"));
+              var n = parseInt(ev.id, 10);
+              if (n > 0) seen = n;
+              tries = 0;
+            }
+            ev = { id: "", name: "", data: [] };
+          }
+          function field(line) {
+            if (line === "") { dispatch(); return; }
+            if (line.charAt(0) === ":") return; // a comment: the server's ping
+            var i = line.indexOf(":");
+            var name = i < 0 ? line : line.slice(0, i), val = i < 0 ? "" : line.slice(i + 1);
+            if (val.charAt(0) === " ") val = val.slice(1);
+            if (name === "id") ev.id = val;
+            else if (name === "event") ev.name = val;
+            else if (name === "data") ev.data.push(val);
+          }
+          function pump() {
+            return reader.read().then(function (r) {
+              if (r.done) { if (!ended) retry(); return; } // broke off before its end
+              buf += dec.decode(r.value, { stream: true });
+              var parts = buf.split("\n");
+              buf = parts.pop();
+              for (var i = 0; i < parts.length && !ended; i++) field(parts[i].replace(/\r$/, ""));
+              if (ended || !alive()) {
+                reader.cancel().catch(function () {});
+                stop();
+                return;
+              }
+              return pump();
+            });
+          }
+          return pump().catch(function () { if (!ended) retry(); });
+        })
+        .catch(function () { retry(); });
+    }
+    retry();
   }
 
   document.addEventListener("click", function (evt) {
@@ -287,21 +400,61 @@
     var out = document.getElementById("deploy-output");
     if (out) { showStream(out); startStream(out); pushStreamLine(out, "$ " + lcURL); } // filterable build/deploy log
     btn.disabled = true;
+    // This run of the pane: Close, or another action started in it, ends what this one shows.
+    var run = {};
+    if (out) out._run = run;
+    var alive = function () { return !!out && out._run === run && !out.hidden; };
+    var release = function () { btn.disabled = false; };
+    // Deploy lines so far (the page-made "$ <url>" line above is not one), the last line, and
+    // whether the verdict ("[done…" or "[failed…" after an empty line) has come.
+    var seen = 0, last = "", prev = null, verdict = false;
+    var count = function (line) {
+      seen += deployLogLines(line);
+      if (prev === "" && deployVerdictRe.test(line)) verdict = true;
+      prev = line;
+      last = line;
+    };
     fetch(lcURL, {
       method: "POST",
       credentials: "same-origin",
       headers: token ? { "X-CSRF-Token": token } : {},
     }).then(function (resp) {
+      var hdr = resp.headers.get("X-Mooring-Deploy-Log");
+      var logPath = (resp.status === 200 || resp.status === 409) && hdr && deployLogPathRe.test(hdr) ? hdr : "";
       var reader = resp.body.getReader();
       var dec = new TextDecoder();
+      // ended: the response is over; clean is false when it broke off.
+      function ended(clean) {
+        if (!alive()) { release(); return; }
+        if (logPath && resp.status === 409) { // the same app's deploy runs: follow it from its start
+          flushStream(out);
+          followDeployLog(out, logPath, 0, "[following the running deploy of this app]", alive, release);
+          return;
+        }
+        // A clean end is the server's: the verdict came, unless the deploy stopped before it. A broken
+        // one may come after the verdict, which the follow's end would repeat.
+        var over = clean ? verdict : deployVerdictRe.test(last);
+        if (logPath && !over) {
+          out._pending = ""; // part of a line: the follow sends it whole
+          followDeployLog(out, logPath, seen, "[connection lost — reconnecting…]", alive, release);
+          return;
+        }
+        flushStream(out);
+        if (!clean && !over) {
+          pushStreamLine(out, deployURLRe.test(lcURL)
+            ? "[connection lost — the deploy keeps running on the server; reload the app to see its result]"
+            : "[connection lost — reload the page to see the result]");
+        }
+        release();
+      }
       function pump() {
         return reader.read().then(function (r) {
-          if (r.done) { if (out) flushStream(out); btn.disabled = false; return; }
-          if (out) pushStreamChunk(out, dec.decode(r.value, { stream: true }));
+          if (r.done) { ended(true); return; }
+          if (alive()) pushStreamChunk(out, dec.decode(r.value, { stream: true }), resp.status === 200 ? count : null);
           return pump();
         });
       }
-      return pump();
+      return pump().catch(function () { ended(false); });
     }).catch(function (e) {
       if (out) { flushStream(out); pushStreamLine(out, "[request failed: " + e + "]"); }
       btn.disabled = false;
@@ -615,9 +768,11 @@
     return n;
   }
   // drawArea renders a series into an <svg> as a grid + gradient area + line. The y-axis spans
-  // 0..max (max defaults to 100 for the % charts; the per-service memory/error charts pass the
-  // window peak so a ms/count series scales sensibly). The line uses non-scaling-stroke so it stays
-  // crisp under the stretched viewBox. Returns true when it drew real data, false when empty.
+  // 0..max (max defaults to 100 for the % charts; the per-service charts pass the series peak so a
+  // ms/count series scales sensibly). A null value is a gap: the line and area stop and start again
+  // at the next value, and a value with a gap on both sides is drawn as a short level mark so it
+  // stays visible. The line uses non-scaling-stroke so it stays crisp under the stretched viewBox.
+  // Returns true when it drew at least one value, false when empty.
   function drawArea(svg, values, max) {
     while (svg.firstChild) svg.removeChild(svg.firstChild);
     var W = 300, H = 140;
@@ -632,6 +787,13 @@
     var n = values.length;
     function x(i) { return (i / (n - 1)) * W; }
     function y(v) { var c = v < 0 ? 0 : (v > top ? top : v); return H - (c / top) * H; }
+    var runs = [], from = -1;
+    for (var i = 0; i <= n; i++) {
+      var has = i < n && values[i] !== null && values[i] !== undefined;
+      if (has && from < 0) from = i;
+      if (!has && from >= 0) { runs.push([from, i - 1]); from = -1; }
+    }
+    if (!runs.length) return false;
     // A vertical gradient for the area fill (its own id per chart).
     var gid = "grad-" + (svg.getAttribute("data-chart") || "x");
     var defs = el("defs");
@@ -640,18 +802,43 @@
     lg.appendChild(el("stop", { offset: "100%", "stop-color": "currentColor", "stop-opacity": "0.02" }));
     defs.appendChild(lg);
     svg.appendChild(defs);
-    var line = "M" + x(0) + " " + y(values[0]);
-    for (var i = 1; i < n; i++) line += " L" + x(i) + " " + y(values[i]);
-    var area = line + " L" + W + " " + H + " L0 " + H + " Z";
-    svg.appendChild(el("path", { d: area, fill: "url(#" + gid + ")", stroke: "none" }));
-    svg.appendChild(el("path", { d: line, class: "line", stroke: "currentColor", "vector-effect": "non-scaling-stroke" }));
+    var half = Math.max(W / (n - 1) / 2, 2);
+    var lines = [], areas = [];
+    runs.forEach(function (r) {
+      var a = r[0], b = r[1], x0 = x(a), x1 = x(b), seg;
+      if (a === b) {
+        x0 = Math.max(x0 - half, 0);
+        x1 = Math.min(x1 + half, W);
+        seg = "M" + x0 + " " + y(values[a]) + " L" + x1 + " " + y(values[a]);
+      } else {
+        seg = "M" + x0 + " " + y(values[a]);
+        for (var j = a + 1; j <= b; j++) seg += " L" + x(j) + " " + y(values[j]);
+      }
+      lines.push(seg);
+      areas.push(seg + " L" + x1 + " " + H + " L" + x0 + " " + H + " Z");
+    });
+    svg.appendChild(el("path", { d: areas.join(" "), fill: "url(#" + gid + ")", stroke: "none" }));
+    svg.appendChild(el("path", { d: lines.join(" "), class: "line", stroke: "currentColor", "vector-effect": "non-scaling-stroke" }));
     return true;
   }
   function pct(used, total) { return total > 0 ? (used / total) * 100 : 0; }
+  // setReading puts a reading into a chart's header: {v: text, note: true when it is words rather
+  // than a number (shown smaller), at: the point's time, shown small after it}. textContent only.
+  function setReading(nowEl, r) {
+    nowEl.textContent = r.v;
+    if (nowEl.classList) nowEl.classList.toggle("chart-now-note", !!r.note);
+    if (r.at) {
+      var at = document.createElement("small");
+      at.className = "chart-at";
+      at.textContent = r.at;
+      nowEl.appendChild(at);
+    }
+  }
   // Hover read-out: a vertical guide line follows the cursor and the chart's header
   // number shows the exact value at that point (like a real chart's tooltip). Built
   // from SVG attributes only (CSP-safe); the guide uses non-scaling-stroke so it stays
-  // crisp under the stretched viewBox.
+  // crisp under the stretched viewBox. A chart that sets svg.__read (index → reading) and
+  // svg.__rest (the reading when the cursor leaves) shows readings; the host charts show "%".
   function setupChartHover(svg) {
     var W = 300, H = 140;
     var key = svg.getAttribute("data-chart");
@@ -660,8 +847,9 @@
       var g = svg.querySelector(".hover-guide");
       if (g) svg.removeChild(g);
       svg.__hovering = false;
+      if (nowEl && svg.__rest) { setReading(nowEl, svg.__rest); return; }
       var vals = svg.__vals;
-      if (nowEl) nowEl.textContent = (vals && vals.length) ? (svg.__fmt ? svg.__fmt(vals[vals.length - 1]) : Math.round(vals[vals.length - 1]) + "%") : "—";
+      if (nowEl) nowEl.textContent = (vals && vals.length) ? Math.round(vals[vals.length - 1]) + "%" : "—";
     };
     svg.addEventListener("mousemove", function (e) {
       var vals = svg.__vals;
@@ -676,7 +864,8 @@
       if (!g) { g = el("line", { class: "hover-guide", "vector-effect": "non-scaling-stroke" }); svg.appendChild(g); }
       g.setAttribute("x1", gx); g.setAttribute("y1", 0); g.setAttribute("x2", gx); g.setAttribute("y2", H);
       svg.__hovering = true;
-      if (nowEl) nowEl.textContent = svg.__fmt ? svg.__fmt(vals[idx]) : vals[idx].toFixed(1) + "%";
+      if (nowEl && svg.__read) setReading(nowEl, svg.__read(idx));
+      else if (nowEl) nowEl.textContent = vals[idx].toFixed(1) + "%";
     });
     svg.addEventListener("mouseleave", restore);
   }
@@ -717,55 +906,166 @@
   }
 
   // ---- per-service trend charts (service page) ----
-  // CPU% + memory + edge error-rate over time, fetched from the service's own metrics endpoint.
-  // Self-contained (its own URL + peak-scaling), so it never collides with the host charts above.
+  // CPU, memory, requests/s, p95 latency and edge errors over the chosen range (1h, 24h or 7d),
+  // fetched from the service's own metrics endpoint. Self-contained (its own URL, peak scaling and
+  // refresh timer), so it never collides with the host charts above. A null value is a gap.
+  // svcOpenTail drops the newest point when it has no value. Intentional: the newest bucket always
+  // holds the current moment, and its data is written only once it ends (an edge minute, a monitor
+  // poll), so a null there means "not written yet" rather than a gap. Older null points stay gaps.
+  function svcOpenTail(points, value) {
+    var n = points.length;
+    return (n && value(points[n - 1]) === null) ? points.slice(0, n - 1) : points;
+  }
   var svcWrap = document.querySelector("[data-service-metrics]");
   if (svcWrap) {
     var svcUrl = svcWrap.getAttribute("data-metrics-url");
+    var svcRefresh = { "1h": 10000, "24h": 60000, "7d": 300000 }; // until a response says refreshMs
+    var svcKnown = function (rng) { return Object.prototype.hasOwnProperty.call(svcRefresh, rng); };
+    var svcRange = svcWrap.getAttribute("data-metrics-range-value");
+    if (!svcKnown(svcRange)) svcRange = "1h";
+    var svcSel = document.querySelector("select[data-metrics-range]");
+    if (svcSel) svcSel.value = svcRange; // a restored form value must not disagree with the charts
     var svcCharts = svcWrap.querySelectorAll("[data-chart]");
     svcCharts.forEach(setupChartHover);
+    var svcSeq = 0, svcTimer = null;
+
     var fmtMiB = function (mib) { return mib >= 1024 ? (mib / 1024).toFixed(2) + " GiB" : Math.round(mib) + " MiB"; };
-    var svcFmt = {
-      "svc-cpu": function (v) { return Math.round(v) + "%"; },
-      "svc-mem": function (v) { return fmtMiB(v); },
-      "svc-err": function (v) { return Math.round(v) + (Math.round(v) === 1 ? " error" : " errors"); },
+    // fmtSmall prints a value under 10: two decimals, or two significant digits under 0.01 (one request
+    // in a 42-minute point is 0.00040/s, not 0.00/s).
+    var fmtSmall = function (v) { return v >= 0.01 ? v.toFixed(2) : v.toPrecision(2); };
+    var fmtRate = function (v) { return (v === 0 ? "0" : v >= 100 ? String(Math.round(v)) : v >= 10 ? v.toFixed(1) : fmtSmall(v)) + "/s"; };
+    var fmtPerMin = function (v) { return (v === 0 ? "0" : v >= 100 ? String(Math.round(v)) : v >= 1 ? v.toFixed(1) : fmtSmall(v)) + "/min"; };
+    var fmtMs = function (v) { return v >= 1000 ? (v / 1000).toFixed(2) + " s" : (v < 10 ? v.toFixed(1) : String(Math.round(v))) + " ms"; };
+    var svcAt = function (t, rng) {
+      var d = new Date(t * 1000);
+      var hm = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      return rng === "7d" ? d.toLocaleDateString([], { weekday: "short" }) + " " + hm : hm;
     };
-    svcCharts.forEach(function (svg) {
-      var f = svcFmt[svg.getAttribute("data-chart")];
-      if (f) svg.__fmt = f;
-    });
+    var noData = function () { return { v: "no data", note: true, empty: true }; };
+    // One entry per chart: which points it reads, its value at a point (null = gap) and its reading.
+    var svcSpecs = {
+      "svc-cpu": { edge: false, floor: 100, // a busy multi-core copy can go above 100%
+        val: function (p) { return p.cpu; },
+        read: function (p) { return p.cpu === null ? noData() : { v: Math.round(p.cpu) + "%" }; } },
+      "svc-mem": { edge: false,
+        val: function (p) { return p.memBytes === null ? null : p.memBytes / 1048576; },
+        read: function (p) { return p.memBytes === null ? noData() : { v: fmtMiB(p.memBytes / 1048576) }; } },
+      "svc-rps": { edge: true,
+        val: function (p) { return p.rps; },
+        read: function (p) { return p.rps === null ? noData() : { v: fmtRate(p.rps) }; } },
+      "svc-p95": { edge: true,
+        val: function (p) { return p.rps === null ? null : p.p95; },
+        read: function (p) {
+          if (p.rps === null) return noData();
+          if (p.p95 !== null) return { v: fmtMs(p.p95) };
+          // A measured point with requests but no p95 had only WebSocket or event-stream requests.
+          return p.requests > 0 ? { v: "counted, not timed", note: true } : { v: "no requests", note: true, empty: true };
+        } },
+      // 4xx + 5xx per measured minute, so a partly measured point (the newest one) reads like a whole one.
+      "svc-err": { edge: true,
+        val: function (p) { return p.errPerMin; },
+        read: function (p) { return p.errPerMin === null ? noData() : { v: fmtPerMin(p.errPerMin) }; } },
+    };
+
+    var drawSvc = function (data) {
+      var rng = data.range;
+      var res = svcOpenTail((data.resources && data.resources.points) || [], function (p) { return p.cpu; });
+      var edge = data.edge || {};
+      var ep = svcOpenTail(edge.points || [], function (p) { return p.rps; });
+      var measured = false, reqs = 0;
+      ep.forEach(function (p) { if (p.rps !== null) { measured = true; reqs += p.requests; } });
+      svcCharts.forEach(function (svg) {
+        var key = svg.getAttribute("data-chart");
+        var s = svcSpecs[key];
+        if (!s) return;
+        var pts = s.edge ? ep : res;
+        // A range without a request draws no request chart, only "No requests in this range".
+        var vals = (s.edge && measured && reqs === 0) ? [] : pts.map(s.val);
+        var mx = s.floor || 0;
+        vals.forEach(function (v) { if (v !== null && v > mx) mx = v; });
+        var drew = drawArea(svg, vals, mx > 0 ? mx : 1);
+        svg.__vals = drew ? vals : null;
+        svg.__read = drew ? function (i) { var r = s.read(pts[i]); r.at = svcAt(pts[i].t, rng); return r; } : null;
+        var li = pts.length - 1;
+        // Intentional: a request chart whose newest point isn't measured reads the point before it. The
+        // minute that just ended is written 2 s after it and a response is cached for up to 5 s, so for a
+        // few seconds after each minute the two newest 1h points are null (svcOpenTail drops only the
+        // newest). One point only: further back, an old reading would pass for the current one while
+        // the history is stopped (access log off, no managed edge).
+        if (s.edge && li > 0 && pts[li].rps === null && pts[li - 1].rps !== null) li--;
+        var last = li >= 0 ? s.read(pts[li]) : noData();
+        svg.__rest = last.empty ? { v: "—" } : last;
+        var empty = svcWrap.querySelector('[data-chart-empty="' + key + '"]');
+        if (empty) {
+          var why = "No data in this range";
+          if (s.edge && !measured && edge.state !== "ok") why = "No request history";
+          else if (s.edge && measured && reqs === 0) why = "No requests in this range";
+          else if (key === "svc-p95" && reqs > 0) why = "Requests counted, not timed (WebSocket or event stream only)";
+          empty.textContent = why;
+          empty.style.display = drew ? "none" : "";
+        }
+        var now = svcWrap.querySelector('[data-chart-now="' + key + '"]');
+        if (now && !svg.__hovering) setReading(now, svg.__rest);
+      });
+      var stateEl = document.querySelector("[data-edge-state]");
+      if (stateEl) {
+        var off = edge.state !== "ok" && !!edge.message;
+        stateEl.textContent = off ? edge.message : "";
+        stateEl.hidden = !off;
+      }
+    };
+
+    var svcSchedule = function (ms) {
+      if (svcTimer) clearTimeout(svcTimer);
+      svcTimer = setTimeout(refreshSvc, ms);
+    };
     var refreshSvc = function () {
+      if (svcTimer) { clearTimeout(svcTimer); svcTimer = null; }
+      // Intentional: a hidden or unfocused tab neither fetches nor re-arms the timer; onFocusedNow
+      // fetches again when the page comes back.
       if (!dashFocused()) return;
-      fetch(svcUrl, { credentials: "same-origin", redirect: "error", headers: { "X-Requested-With": "fetch" } })
-        .then(function (r) { return r.ok ? r.json() : null; })
-        .then(function (data) {
-          if (!data) return;
-          var pts = data.points || [], errs = data.errors || [];
-          var series = {
-            "svc-cpu": { vals: pts.map(function (p) { return p.cpu; }), max: 100 },
-            "svc-mem": { vals: pts.map(function (p) { return p.memBytes / 1048576; }), max: 0 },
-            "svc-err": { vals: errs.map(function (b) { return b.count; }), max: 0 },
-          };
-          svcCharts.forEach(function (svg) {
-            var key = svg.getAttribute("data-chart");
-            var s = series[key];
-            if (!s) return;
-            var mx = s.max;
-            if (mx === 0) { mx = 1; for (var i = 0; i < s.vals.length; i++) if (s.vals[i] > mx) mx = s.vals[i]; }
-            var drew = drawArea(svg, s.vals, mx);
-            svg.__vals = drew ? s.vals : null;
-            var empty = svcWrap.querySelector('[data-chart-empty="' + key + '"]');
-            if (empty) empty.style.display = drew ? "none" : "";
-            var now = svcWrap.querySelector('[data-chart-now="' + key + '"]');
-            if (now && !svg.__hovering) {
-              now.textContent = (drew && s.vals.length && svg.__fmt) ? svg.__fmt(s.vals[s.vals.length - 1]) : "—";
-            }
-          });
+      var seq = ++svcSeq, rng = svcRange;
+      fetch(svcUrl + "?range=" + encodeURIComponent(rng), { credentials: "same-origin", redirect: "error", headers: { "X-Requested-With": "fetch" } })
+        .then(function (r) {
+          if (seq !== svcSeq) return null;
+          if (!r.ok) { svcSchedule(r.status === 503 ? 5000 : svcRefresh[rng]); return null; }
+          return r.json();
         })
-        .catch(function () { /* transient */ });
+        .then(function (data) {
+          // A response to an earlier request (the range changed, or a newer refresh started) is dropped.
+          if (!data || seq !== svcSeq) return;
+          if (data.range === rng) drawSvc(data);
+          var ms = data.refreshMs;
+          svcSchedule((typeof ms === "number" && ms >= 5000 && ms <= 3600000) ? ms : svcRefresh[rng]);
+        })
+        .catch(function () { if (seq === svcSeq) svcSchedule(svcRefresh[rng]); });
     };
+
+    // The range lives in the address (?range=), so a reload or a copied link keeps it; the copy
+    // switcher's links carry it too.
+    var svcSetRange = function (rng) {
+      if (!svcKnown(rng) || rng === svcRange) return;
+      svcRange = rng;
+      svcWrap.setAttribute("data-metrics-range-value", rng);
+      if (window.history && history.replaceState) {
+        try {
+          var u = new URL(location.href);
+          u.searchParams.set("range", rng);
+          history.replaceState(history.state, "", u.pathname + u.search + u.hash);
+        } catch (_) { /* the charts still change; a reload shows the old range */ }
+      }
+      document.querySelectorAll("a[data-keep-range]").forEach(function (a) {
+        try {
+          var h = new URL(a.getAttribute("href"), location.href);
+          if (h.origin !== location.origin) return;
+          h.searchParams.set("range", rng);
+          a.setAttribute("href", h.pathname + h.search + h.hash);
+        } catch (_) { /* leave the link as rendered */ }
+      });
+      refreshSvc();
+    };
+    if (svcSel) svcSel.addEventListener("change", function () { svcSetRange(svcSel.value); });
     onFocusedNow(refreshSvc);
-    setInterval(refreshSvc, 5000);
   }
 
   // ---- per-route error-log filter (Errors tab) ----

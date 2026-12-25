@@ -4,6 +4,9 @@
 // app can't fabricate them — but, like any latency/rate signal, they reflect whatever traffic
 // reaches the edge, so a client shaping traffic still influences them (see the scaler's use of them).
 //
+// A WebSocket or event-stream request (AccessRecord.Stream) counts toward the rate but not toward
+// p95: its log line is written when the connection closes, so its duration is the connection's life.
+//
 // Memory is bounded two ways: samples older than the window are pruned on every access, and each
 // service keeps at most maxSamples recent requests (a busy service degrades to a rolling sample,
 // never unbounded growth). Everything is O(window) and lock-guarded — the recorder is called from
@@ -24,8 +27,9 @@ type Key struct{ App, Service string }
 const maxSamples = 20000
 
 type sample struct {
-	tNano int64
-	durMs float64
+	tNano  int64
+	durMs  float64
+	stream bool // a WebSocket or event stream: counted, not timed
 }
 
 // Aggregator holds a bounded sliding window of request durations per service.
@@ -53,7 +57,13 @@ func New(window time.Duration) *Aggregator {
 
 // Record adds one completed request's latency (milliseconds) for a service. Called from the edge
 // log reader; host→Key resolution is the caller's job (an unresolved host is simply not recorded).
-func (a *Aggregator) Record(k Key, durMs float64) {
+func (a *Aggregator) Record(k Key, durMs float64) { a.record(k, durMs, false) }
+
+// RecordStream adds one WebSocket or event-stream request for a service: it counts toward the request
+// rate and Live, never toward p95.
+func (a *Aggregator) RecordStream(k Key) { a.record(k, 0, true) }
+
+func (a *Aggregator) record(k Key, durMs float64, stream bool) {
 	if durMs < 0 {
 		durMs = 0
 	}
@@ -61,7 +71,7 @@ func (a *Aggregator) Record(k Key, durMs float64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	s := a.prune(k, now)
-	s = append(s, sample{tNano: now, durMs: durMs})
+	s = append(s, sample{tNano: now, durMs: durMs, stream: stream})
 	if len(s) > maxSamples {
 		s = s[len(s)-maxSamples:] // keep the newest maxSamples
 	}
@@ -84,9 +94,10 @@ func (a *Aggregator) Live() bool {
 }
 
 // Stats returns the p95 latency (ms) and request rate (req/s) for a service over the window, and
-// present=false when there is NO data in the window. The rate is accurate even above the sample cap:
-// once the per-service reservoir saturates (maxSamples), it is divided by the ACTUAL retained span,
-// not the nominal window (see below), so it never pins at maxSamples/window.
+// present=false when there is NO data in the window. p95 is over the timed requests only (0 when the
+// window holds only streams); the rate counts every request. The rate is accurate even above the
+// sample cap: once the per-service reservoir saturates (maxSamples), it is divided by the ACTUAL
+// retained span, not the nominal window (see below), so it never pins at maxSamples/window.
 func (a *Aggregator) Stats(k Key) (p95Ms, reqPerSec float64, present bool) {
 	now := a.now().UnixNano()
 	a.mu.Lock()
@@ -96,20 +107,26 @@ func (a *Aggregator) Stats(k Key) (p95Ms, reqPerSec float64, present bool) {
 	if len(s) == 0 {
 		return 0, 0, false
 	}
-	durs := make([]float64, len(s))
-	for i, x := range s {
-		durs[i] = x.durMs
+	durs := make([]float64, 0, len(s))
+	for _, x := range s {
+		if !x.stream {
+			durs = append(durs, x.durMs)
+		}
 	}
-	sort.Float64s(durs)
-	// Nearest-rank p95: index ceil(0.95*n)-1, clamped.
-	idx := int(0.95*float64(len(durs)) + 0.9999)
-	if idx > len(durs) {
-		idx = len(durs)
+	// Intentional: a window of streams only reads p95 0 with present=true. The service is measured (its
+	// traffic is in the rate); it has no request latency, and a connection's life is none.
+	if len(durs) > 0 {
+		sort.Float64s(durs)
+		// Nearest-rank p95: index ceil(0.95*n)-1, clamped.
+		idx := int(0.95*float64(len(durs)) + 0.9999)
+		if idx > len(durs) {
+			idx = len(durs)
+		}
+		if idx < 1 {
+			idx = 1
+		}
+		p95Ms = durs[idx-1]
 	}
-	if idx < 1 {
-		idx = 1
-	}
-	p95Ms = durs[idx-1]
 	// Rate = requests ÷ time. Normally that time is the whole window. But when the reservoir is at
 	// the cap the OLDEST retained request is newer than one window ago (we dropped older ones to
 	// bound memory), so those maxSamples arrived in a SHORTER span — dividing by the full window

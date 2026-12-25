@@ -4,15 +4,23 @@ package edgemetrics
 // between the edge supervisor (which hands it each captured stdout line) and the aggregator the
 // autoscaler reads: parse → attribute (host,path → service) → record. A line that doesn't parse, or
 // whose host isn't a known route, is silently dropped — so garbage, Caddy's own logs, and hostile
-// Host headers never record a sample.
+// Host headers never record a sample. With a History attached, every attributed request is also
+// counted into the per-minute request history.
 type Collector struct {
-	agg *Aggregator
-	idx *HostIndex
+	agg  *Aggregator
+	idx  *HostIndex
+	hist *History
 }
 
 // NewCollector wires the aggregator (the rolling sample store) to the host index (host→service).
 func NewCollector(agg *Aggregator, idx *HostIndex) *Collector {
 	return &Collector{agg: agg, idx: idx}
+}
+
+// WithHistory also records every attributed request into h (nil: none). Returns c.
+func (c *Collector) WithHistory(h *History) *Collector {
+	c.hist = h
+	return c
 }
 
 // Ingest processes ONE access-log line. It never retains the slice (ParseAccess copies out what it
@@ -25,9 +33,10 @@ func (c *Collector) Ingest(line []byte) {
 }
 
 // IngestRecord records an ALREADY-PARSED access record — so a caller that also feeds another consumer
-// (the per-route error log) can json-parse each line only once. Unattributable records are no-ops.
+// (the per-route error log) can json-parse each line only once. Unattributable records are no-ops. A
+// WebSocket or event stream (rec.Stream) is counted but not timed.
 func (c *Collector) IngestRecord(rec AccessRecord) {
-	if c == nil || c.agg == nil || c.idx == nil {
+	if c == nil || c.idx == nil {
 		return
 	}
 	if rec.EdgeRedirect() {
@@ -36,7 +45,17 @@ func (c *Collector) IngestRecord(rec AccessRecord) {
 		// double the request rate and pull p95 down, so the redirect is no sample of the service.
 		return
 	}
-	if key, ok := c.idx.Lookup(rec.Host, rec.Path); ok {
-		c.agg.Record(key, rec.DurMs)
+	key, ok := c.idx.Lookup(rec.Host, rec.Path)
+	if !ok {
+		return
 	}
+	stream := rec.Stream()
+	if c.agg != nil {
+		if stream {
+			c.agg.RecordStream(key)
+		} else {
+			c.agg.Record(key, rec.DurMs)
+		}
+	}
+	c.hist.Record(key, rec.Status, rec.DurMs, stream) // nil-safe
 }

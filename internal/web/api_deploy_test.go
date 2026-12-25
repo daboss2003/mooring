@@ -157,7 +157,7 @@ func deployAudit(t *testing.T, s *Server) []apiEvent {
 // ref, classified against the deployed commit as doFetch does. With nothing staged it fails like an
 // unreachable remote.
 func stagedHeadFetch(s *Server, ctx context.Context, project string) (gitstore.Config, string, error) {
-	cfg, ok, err := s.gitStore.Get(project)
+	cfg, ok, err := s.gitStore.Get(context.Background(), project)
 	if err != nil || !ok {
 		return gitstore.Config{}, "", errors.New("repository not configured")
 	}
@@ -258,7 +258,7 @@ func TestAPIDeployAcceptedRunsTheDeploy(t *testing.T) {
 	if !up {
 		t.Errorf("the deploy never ran docker compose up: %v", a.dockerCalls())
 	}
-	if cfg, _, _ := a.e.srv.gitStore.Get("shop"); cfg.DeployedCommit != sha || cfg.UpdateState != "up_to_date" {
+	if cfg, _, _ := a.e.srv.gitStore.Get(context.Background(), "shop"); cfg.DeployedCommit != sha || cfg.UpdateState != "up_to_date" {
 		t.Errorf("after the deploy: deployed=%q state=%q, want %s up_to_date", cfg.DeployedCommit, cfg.UpdateState, sha)
 	}
 	ev := deployAudit(t, a.e.srv)
@@ -326,12 +326,12 @@ func TestAPIDeployPausedAfterRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.e.srv.gitStore.SetFetchResult(ctx, "shop", newer, 1, "update_available")
-	cfg, _, _ := a.e.srv.gitStore.Get("shop")
+	cfg, _, _ := a.e.srv.gitStore.Get(context.Background(), "shop")
 	// The operator rolls back to the older commit (the real rollback path).
 	if _, err := a.e.srv.deployRepoApp(ctx, cfg, older, "rollback", "operator", true, false, func(string) {}); err != nil {
 		t.Fatalf("rollback: %v", err)
 	}
-	if cfg, _, _ := a.e.srv.gitStore.Get("shop"); cfg.AutoDeploy {
+	if cfg, _, _ := a.e.srv.gitStore.Get(context.Background(), "shop"); cfg.AutoDeploy {
 		t.Fatal("the rollback must pause auto-deploy")
 	}
 	tok, id := a.mint(t, "deploy:write:shop")
@@ -485,6 +485,7 @@ func TestQueuedAPIDeployRunsWithTheNewestToken(t *testing.T) {
 func TestAppDeleteRemovesTheDeployScopeFromTokens(t *testing.T) {
 	a := newAPIDeployEnv(t)
 	s := a.e.srv
+	s.docker = newFakeEngine(t).client() // the app has no run dir: the delete reads its containers' mounts
 	sha := gitObjStoreFixture(t, s.gitObjectDir("shop"), repoMooringYAML)
 	configureRepo(t, a.e, "shop", sha)
 	single, _ := a.mint(t, "deploy:write:shop")
@@ -497,7 +498,7 @@ func TestAppDeleteRemovesTheDeployScopeFromTokens(t *testing.T) {
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("delete = %d, want 303", resp.StatusCode)
 	}
-	if _, ok, _ := s.gitStore.Get("shop"); ok {
+	if _, ok, _ := s.gitStore.Get(context.Background(), "shop"); ok {
 		t.Fatal("the app was not deleted")
 	}
 

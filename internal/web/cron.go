@@ -20,7 +20,7 @@ const cronBaseInterval = time.Minute
 // cronSkippedKind is the infra alert raised once a task has been skipped for longer than its interval because
 // Mooring can't read its app's containers (alertSkippedTask). It resolves when the task runs again, or when the
 // start check, having read the containers, refuses the run for a conflict or a link (resolveSkippedTask).
-const cronSkippedKind = "scheduled_task_skipped"
+const cronSkippedKind = alert.AppKindScheduledTaskSkipped
 
 // cronSkippedPrefix starts the dedupe key of a task's cronSkippedKind alert (cronSkippedKey).
 const cronSkippedPrefix = "cron-skipped:"
@@ -243,8 +243,16 @@ func (s *Server) runScheduledTask(ctx context.Context, slug string, task definit
 		return true
 	}
 	if _, err := s.readComposeFile(slug); err != nil {
-		if errors.Is(err, errNoComposeFile) && !s.appDeployed(slug) {
-			return true // app not deployed yet — nothing to run
+		if errors.Is(err, errNoComposeFile) {
+			switch deployed, derr := s.appDeployed(ctx, slug); {
+			case derr != nil:
+				// Fail closed, as for the lease: an app whose repository can't be read may be deployed. The task
+				// stays due.
+				s.log.Warn("scheduled task not started: the app's repository settings can't be read", "app", slug, "task", task.Name, "err", derr)
+				return false
+			case !deployed:
+				return true // app not deployed yet — nothing to run
+			}
 		}
 		s.refuseScheduledTask(bg, slug, task, now, err.Error())
 		return true
@@ -321,7 +329,7 @@ func (s *Server) runScheduledTask(ctx context.Context, slug string, task definit
 		s.log.Warn("scheduled task failed", "app", slug, "task", task.Name, "err", runErr)
 		if s.alertStore != nil {
 			_ = s.alertStore.EnqueueInfra(bg, alert.Outbox{
-				Target: slug, Kind: "scheduled_task", Level: alert.LevelWarning, Transition: "firing",
+				Target: slug, Kind: alert.AppKindScheduledTask, Level: alert.LevelWarning, Transition: "firing",
 				Summary:   fmt.Sprintf("scheduled task %q for %s failed: %s", task.Name, slug, lastLine),
 				DedupeKey: "cron:" + slug + ":" + task.Name,
 			})
@@ -350,7 +358,7 @@ func (s *Server) recordRefusedRun(bg context.Context, runID int64, slug string, 
 	s.log.Warn("scheduled task not run", "app", slug, "task", task.Name, "reason", why)
 	if s.alertStore != nil {
 		_ = s.alertStore.EnqueueInfra(bg, alert.Outbox{
-			Target: slug, Kind: "scheduled_task", Level: alert.LevelWarning, Transition: "firing",
+			Target: slug, Kind: alert.AppKindScheduledTask, Level: alert.LevelWarning, Transition: "firing",
 			Summary:   fmt.Sprintf("scheduled task %q for %s was not run: %s", task.Name, slug, cronFailReason(why, nil, 0)),
 			DedupeKey: "cron:" + slug + ":" + task.Name,
 		})
@@ -448,13 +456,19 @@ func (s *Server) appLeased(slug string) (bool, error) {
 	return leased[slug], nil
 }
 
-// appDeployed reports whether the git app slug has a deployed release.
-func (s *Server) appDeployed(slug string) bool {
+// appDeployed reports whether the git app slug has a deployed release. The caller holds the docker slot: the
+// read waits for the database at most lifecycleAfterWait, and one that runs out of time is an error.
+func (s *Server) appDeployed(ctx context.Context, slug string) (bool, error) {
 	if s.gitStore == nil {
-		return false
+		return false, nil
 	}
-	cfg, ok, err := s.gitStore.Get(slug)
-	return err == nil && ok && cfg.DeployedCommit != ""
+	rctx, cancel := context.WithTimeout(ctx, lifecycleAfterWait)
+	defer cancel()
+	cfg, ok, err := s.gitStore.Get(rctx, slug)
+	if err != nil {
+		return false, err
+	}
+	return ok && cfg.DeployedCommit != "", nil
 }
 
 // cronFailReason builds a concise, single-line reason for a failed scheduled task: the task's last

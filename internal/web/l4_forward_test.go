@@ -157,7 +157,7 @@ func TestDeployL4CollisionRefusedBeforeDocker(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("want %q, got %v\n%s", tc.want, err, p.output())
 			}
-			if got, _, _ := p.e.srv.gitStore.Get("shop"); got.UpdateState != "update_blocked" {
+			if got, _, _ := p.e.srv.gitStore.Get(context.Background(), "shop"); got.UpdateState != "update_blocked" {
 				t.Errorf("state = %q, want update_blocked", got.UpdateState)
 			}
 			if _, serr := os.Stat(appComposeFile(p.e.srv, "shop")); serr == nil {
@@ -417,7 +417,7 @@ func TestKernelSwitchTimeoutRefusesBeforeAnyUp(t *testing.T) {
 	if n := e.upCalls(); n != 0 {
 		t.Errorf("no up may run, got %d:\n%s", n, strings.Join(e.docker.calls(), "\n"))
 	}
-	if got, _, _ := e.e.srv.gitStore.Get("shop"); got.UpdateState != "update_blocked" {
+	if got, _, _ := e.e.srv.gitStore.Get(context.Background(), "shop"); got.UpdateState != "update_blocked" {
 		t.Errorf("state = %q, want update_blocked", got.UpdateState)
 	}
 	if n := e.storedKernel(); n != 0 {
@@ -577,7 +577,7 @@ func TestL4RouteOnAnotherAppsPublishedPortRefused(t *testing.T) {
 			if calls := p.docker.calls(); len(calls) != 0 {
 				t.Errorf("no docker call may run before the refusal: %v", calls)
 			}
-			if got, _, _ := p.e.srv.gitStore.Get("shop"); got.UpdateState != "update_blocked" {
+			if got, _, _ := p.e.srv.gitStore.Get(context.Background(), "shop"); got.UpdateState != "update_blocked" {
 				t.Errorf("state = %q, want update_blocked", got.UpdateState)
 			}
 			after, _ := p.e.srv.defStore.List("alpha")

@@ -130,9 +130,12 @@ Success: the app's **Repository** page shows the fetched commit under **Staged c
   more. When the second fetch finds a lock too, the fetch fails with
   `git: a previous git operation was interrupted and left a stale lock in the local clone (Mooring clears it and retries automatically)`.
   ssh's own log is not read for this; git's output also carries the server's messages.
-- When a fetch fails, the **Repository** page shows the reason under **Last fetch error**. The
-  log's `git_stderr` field holds git's own output; over SSH, ssh's messages follow it. For a
-  GitHub connection, **Reinstall deploy key** replaces the key when the fetch fails with
+- When a fetch fails, the **Repository** page shows the reason under **Last fetch error**, and
+  Mooring's log has `git fetch failed` (**Fetch now**, a webhook or a queued fetch),
+  `git poll fetch failed` or `git api fetch failed` with the reason in `err`. A fetch that stopped
+  because Mooring's database did not answer leaves **Last fetch error** unchanged; only the log has
+  the reason. The log's `git_stderr` field holds git's own output; over SSH, ssh's messages follow
+  it. For a GitHub connection, **Reinstall deploy key** replaces the key when the fetch fails with
   `repository or ref not found` although the repository and branch exist. It is offered for a repo
   URL on `github.com`; a trailing `.git` in the URL, in any case, is ignored.
 
@@ -146,7 +149,23 @@ A repository can hold several mooring files: `mooring.yaml` and variants such as
 3. Connect the repository again to add the next file.
 
 A file whose slug is already connected shows **Open** and opens that app; it is never overwritten.
-Files without a valid, distinct slug are listed under **Skipped**.
+When Mooring can't read whether the slug is already an app, the connect saves nothing and shows
+`could not check whether "shop" is already an app (Mooring's database could not be read); nothing was saved — try again`
+(HTTP `503` from **Connect with GitHub** before **Choose a configuration**). With several mooring
+files, one failed read refuses the whole connect. The same applies to the app name entered for a
+repository without a mooring file, to **Add as app**, and to the **Repository** page of an app
+(HTTP `503`).
+A file whose slug is already an app deployed without `mooring.yaml` is listed under **Skipped** with
+`"shop" is already an app deployed without mooring.yaml — delete it first, or give this file another metadata.slug`,
+and the other files are offered. When no file is left to offer (the repository's only mooring file,
+or every file is skipped), the connect is refused: nothing is saved, no deploy key is installed, and
+the page shows, for the first such file,
+`"shop" is already an app deployed without mooring.yaml; nothing was saved — delete it first, or connect the repository under another name`
+(HTTP `409` from **Connect with GitHub** before **Choose a configuration**). The same refusal applies
+to the app name entered for a repository without a mooring file, the name **Connect with GitHub**
+takes from the repository, **Add as app**, and **Connect repository** on the **Repository** page of
+an app deployed without `mooring.yaml` (HTTP `409`).
+Files without a valid, distinct slug are also listed under **Skipped**.
 
 ### A repository without a mooring file
 
@@ -185,6 +204,74 @@ to set them. A deploy fails when no language can be detected.
 Success: the log ends with `deployed <commit>` and **Deployed commit** shows that commit. A deploy
 in which some services did not become healthy ends with `[done — deployed with problems]`.
 The output stays readable after the page is closed, in the app's [deploy logs](#deploy-logs).
+
+These records of a fetch or a deploy each wait at most a minute for Mooring's database: the app's
+state, the fetch result or the fetch error, the `git_fetch` audit entry of **Fetch now**, the start
+and end of the deploy in Mooring's record of deploys, the extensions of the time self-healing, the
+scaler and scheduled tasks leave the app alone made before the build, after the build and after
+the release job, the deployed commit, and after a rollback the pause of auto-deploy and its
+`auto_deploy_paused` audit entry. Past that the record is not written and the fetch or deploy goes
+on. A deploy's other writes wait as follows:
+
+- The stored `mooring.yaml`, generated secrets, cert bindings, routes, and the start of the time
+  self-healing, the scaler and scheduled tasks leave the app alone: as long as the deploy may run.
+- The extension of that time every 5 minutes, its end, and the `git_deploy` audit entry: at most 5
+  seconds.
+
+The reads of the app's repository settings and credentials during a fetch or a deploy wait at most
+a minute too. Past that the fetch or deploy stops with an error. A fetch stopped this way leaves
+**Last fetch error** unchanged, and Mooring's log has `git fetch failed` (or `git poll fetch failed`,
+`git api fetch failed`) with
+`err="could not read the repository settings: Mooring's database did not answer in time (…)"`, or the
+same with `could not read the credentials`.
+
+When the deployed commit is not written, the log has this line once the new version runs, before
+the edge check and its route lines:
+
+```
+warning: could not record the deployed commit: Mooring's database did not answer in time; the repository page shows the previous one until the next deploy
+```
+
+`deployed <commit>` follows when the edge check passes. When it fails, the log ends with
+`[failed: edge verification failed: …]` and has no `deployed` line. A write the database refuses at
+once (database locked, disk full) gives the same warning, with the database's error in place of
+`Mooring's database did not answer in time`. Until a deploy records a commit:
+
+- **Deployed commit** on the repository page shows the previous commit, or
+  `— (never deployed)`.
+- The app's state stays `deploying` until the next fetch or deploy. After a failed edge check it is
+  `update_blocked`, unless the database did not take that write either.
+- Certificate renewal recreates the app's services with the `.env` file of the previous commit. An
+  app with no recorded commit is skipped: renewed certificates are not copied into it.
+- At Mooring's next start, the ignore files of the app's builds are rewritten from the previous
+  commit, or not at all when there is none.
+- An app with no recorded commit has no
+  [can't-start record](./installation.md#apps-mooring-cant-start-or-deploy-again).
+
+The output streams into the page:
+
+- After 20 seconds without output it shows `… still working (<time>)`.
+- When the page can't keep up, the output shows `… <n> lines not shown here (the deploy log has them) …`
+  in place of the lines it missed.
+- If the connection drops, the page shows `[connection lost — reconnecting…]` and follows the
+  deploy's saved log from the line it reached until the result. Lines after `[reconnected …]` come
+  from the saved log, with secrets masked ([what is masked](#what-is-masked)). Reconnecting needs the
+  `deploy` permission. The page waits 1, 2, 4, 8 and 16 seconds before its first five attempts and
+  30 seconds before each later one; a line that arrives starts the count again. After 20 attempts in
+  a row without a line it shows `[could not reconnect — open Deploy logs to see this deploy]`.
+- After a reconnect, a few lines can be repeated or missing where the saved log has a different number
+  of lines than the output: a masked value of several lines (a private key), and a message of several
+  lines longer than 64 KiB. The result line is always the deploy's.
+- While the deploy runs, the saved log can be followed only to the end of its first 2 MiB
+  ([files](#files)). A page that reconnects after the deploy wrote more than that shows
+  `[reconnected …]` and then nothing until the deploy ends, then the rest of the saved log and the
+  result.
+- **Deploy** clicked while a deploy of the same app runs shows `a deploy is already in progress — …`,
+  then `[following the running deploy of this app]` and that deploy's saved log from its first line.
+- A deploy whose log could not be started can't be followed. When its connection drops, the page shows
+  `[connection lost — the deploy keeps running on the server; reload the app to see its result]`.
+
+The deploy goes on when the page is closed or the connection drops.
 
 The deploy uses the commit shown as **Staged commit**. The log lines of each step are listed in
 [What happens on a deploy](./app-guide.md#what-happens-on-a-deploy).
@@ -487,9 +574,11 @@ Success: the call answers `202` with `accepted`, and the deploy appears in **Dep
 | `202 accepted` | The fetch started. |
 | `202 queued` | Another fetch, deploy or certificate renewal is running. The call runs when it finishes. |
 | `401` | The signature is wrong, the timestamp is more than 5 minutes old or more than 60 seconds ahead, or the call was signed before Mooring last started. |
+| `403 protected project` | The app's name is a protected project (one of Mooring's own, or listed in [`protected_projects`](./host-file.md)). Nothing is fetched or queued. Mooring's log has `webhook: not fetched: protected project`. |
 | `404` | Unknown token, a method other than `POST`, or a path that is not exactly `/webhook/<token>` in lowercase: a query string, a trailing slash, a further segment or a percent-encoded character. |
 | `409` | This nonce was already used. |
 | `429` | More than 30 correctly signed calls in a minute for this token, or more than 300 requests in a minute from the sender's address (an IPv6 sender outside `ip_allowlist` is counted by its `/48`). |
+| `500 internal error` | Mooring could not read the app's repository settings. Mooring's log has `webhook: the repository settings could not be read`. Nothing was fetched or queued, and the nonce is used. Mooring does not retry the call: sign and send a new one. |
 
 - The signature is the lowercase hex HMAC-SHA256 of `<timestamp>.<nonce>` under the signing secret,
   with no prefix. The timestamp is Unix seconds. The
@@ -523,6 +612,7 @@ To deploy from CI with a token instead, see [Deploying from CI](./api.md#deployi
 
 Success: the log ends with `deployed <commit>` and that entry is marked **(current)**.
 
+- A rollback's output reconnects the same way as a deploy's ([deploy a commit](#deploy-a-commit)).
 - A rollback runs the same steps as a deploy, for the older commit, the
   [stop of conflicting containers](#what-a-deploy-does) included. Build services are built again
   from that commit; image services reuse their image.
@@ -531,7 +621,10 @@ Success: the log ends with `deployed <commit>` and that entry is marked **(curre
 - Only git deploys can be rolled back to. A dashboard change such as a scaling edit is listed but
   has no commit.
 - A rollback turns auto-deploy off for the app and pauses API deploys; see
-  [After a rollback](./api.md#after-a-rollback).
+  [After a rollback](./api.md#after-a-rollback). When the log says
+  `warning: could not pause auto-deploy: Mooring's database did not answer in time — turn it off on the repo page`,
+  or the same line with the database's error (a write refused at once: database locked, disk full),
+  auto-deploy is still on: untick **Auto-deploy on webhook**.
 - A rollback does not restore data volumes. See [backup and recovery](./backup-and-recovery.md).
 
 ## Delete a deploy from the history
@@ -570,6 +663,39 @@ when Mooring stopped during it, and when the end of the deploy could not be reco
   `<app>#<id>`.
 - On the server, `sudo mooring deploy-logs <app>` lists the logs and
   `sudo mooring deploy-logs <app> <id>` prints one ([`mooring deploy-logs`](./cli.md#mooring-deploy-logs)).
+
+### Follow a deploy log
+
+The page uses this to reconnect to a deploy ([deploy a commit](#deploy-a-commit)).
+
+`GET /apps/<app>/git/deploy-logs/<id>/follow?from=<n>` sends the log as server-sent events
+(`text/event-stream`) from line `n+1`, as it is written, until the deploy ends. `from` is a number
+from `0` to `2147483647`, `0` by default.
+
+| Event | Form |
+|---|---|
+| A line | `id: <n>` and `data: <line>`. Line 1 is the log's first line, which stands for the page's `$ deploy …` line; line 2 is the deploy's first line. The `… <n> lines left out …` line has the number of the last line it stands for. When `from` is inside those lines, it is sent as `… <k> lines left out …` for the `<k>` lines after `from`. |
+| Keepalive | `: ping`, after 20 seconds without a line. |
+| End | `event: end` and `data: {"outcome":"<outcome>"}`, last. The log's `result:` line is not sent. |
+
+| Outcome | Meaning |
+|---|---|
+| `ok` | Deployed. |
+| `problems` | Deployed with problems. |
+| `failed` | Failed. The data has `"error":"<error>"`, masked. |
+| `unfinished` | The log ends and its deploy doesn't run: Mooring stopped during it, or the end of the deploy could not be recorded ([files](#files)). |
+| `running` | The deploy still runs when the follow has run for the [whole-deploy limit](#time-limits) plus 1 minute. The time counts from the start of the follow, not of the deploy. |
+| `error` | The log could not be read. |
+
+- Needs the `deploy` permission: roles `owner` and `deployer`. A `viewer` gets `403`.
+- `404` for an unknown app or log, `400` (`invalid from`) for a bad `from`, `503` when deploy logs are
+  unavailable.
+- At most 8 follows run at once; another gets `429`.
+- Each follow that starts is an audit event: `deploy_log_follow`, target `<app>#<id>`. A refused
+  follow (`400`, `404`, `429`) is not.
+- Dashboard deploy and rollback responses, and their `409` while a deploy of the same app runs, carry
+  the log's path in the `X-Mooring-Deploy-Log` header: `/apps/<app>/git/deploy-logs/<id>`. A `409`
+  while another app's deploy or a fetch runs has no header.
 
 ### Files
 
@@ -630,7 +756,8 @@ deploy logs.
   keeps its start in the log.
 - The error on the result line is masked the same way. The first line is not masked.
 - The output the **Repository** page shows while a deploy runs is not masked, except the release
-  command's lines (below).
+  command's lines (below). The lines it shows after `[reconnected …]` come from the saved log and are
+  masked.
 - The lines that webhook, API and PR preview deploys write to Mooring's log
   (`sudo journalctl -u mooring`), and the error of a failed PR preview deploy there, are masked the
   same way.
@@ -658,6 +785,11 @@ page has **Start**, **Stop** and **Restart** for that service.
 - Start, Restart and Redeploy are paced like a deploy: one service at a time in dependency order,
   and one copy at a time for a service with several copies. Tick **all at once** to run the action
   in one `docker compose` call.
+- Waits for another docker action show `… still working (<time>)`. Closing the page doesn't stop the
+  action.
+- When the page can't keep up with the output, it shows `… <n> lines not shown here …` in place of
+  the lines it missed. The result (`[done]`, `[done — with problems]` and its `⚠` lines,
+  `[failed: …]`) comes after all of it and is never left out.
 - A git deploy also releases the holds.
 - A service that stops by itself is not held; self-healing restarts it. See
   [scaling and self-healing](./scaling-and-self-healing.md#stopped-services).
@@ -755,6 +887,7 @@ What a preview gets:
   | `pull_request.updated_at` is at most 5 minutes old, at most 60 seconds ahead of the server's clock, and after Mooring last started. Not checked for `closed`. | `401` | `stale: the pull request was last updated more than 5 minutes ago (a redelivery of an old event)`, `stale: the pull request's updated_at is more than 60 seconds ahead of this server's clock`, `stale: the pull request was last updated before this Mooring process started`, or `stale: the event has no readable pull_request.updated_at` |
   | `repository.full_name` and the pull request's base repository are the `owner/name` of the app's repo URL (case and a trailing `.git` in the URL are ignored; a pull request from a fork is accepted) | `422` `the pull request is not for this app's repository — if the repository was renamed or transferred, update the app's repo URL in Mooring`, or `the app's repo URL has no GitHub owner/name — update it in Mooring` when the repo URL has no `owner/name` | `event for repository "<repo>" (base "<base>"), not the app's repository <owner>/<name> — if the repository was renamed or transferred, update the app's repo URL in Mooring`, or `the app's repo URL has no owner/name to compare the event's repository with` |
   | The same signed body was not accepted before | `409` `replay rejected` | `replayed delivery (the same signed body again)` |
+  | The base app is not a [protected project](./host-file.md#top-level-keys). Checked for `opened`, `reopened`, `synchronize` and `ready_for_review`. | `403` `protected project` | `protected project` |
 
 - For actions other than `closed`, GitHub's **Redeliver** button works only within 5 minutes of
   the pull request's last update, and not for an event from before Mooring last started. A push to
@@ -764,11 +897,18 @@ What a preview gets:
 - After the repository is renamed or moved to another owner, previews stop with `422` until the
   app's repo URL is changed to the new name.
 - A preview is deployed on the `pull_request` actions `opened`, `reopened`, `synchronize` and
-  `ready_for_review`, and removed on `closed`. These and every other action answer `202`.
+  `ready_for_review`, and removed on `closed`. These and every other action answer `202` when the
+  checks above pass.
 - An unknown token, previews turned off, or a path that is not exactly `/webhook/pr/<token>`
   answers `404`. More than 30 correctly signed calls in a minute for the token answer `429`. A
   wrong signature answers `401` before the limit is counted.
 - The webhook removes only apps that are previews of its own base app.
+- A protected project (one of Mooring's own, or listed in `protected_projects`) gets no previews. An
+  opened or updated pull request answers `403 protected project`, and Mooring's log has
+  `preview webhook: not deployed: protected project`. Its **Automation** page offers no
+  **Enable previews**, and a request to turn previews on answers `403 protected project`;
+  **Disable previews** still works. A closed pull request still removes its
+  preview.
 - An app has at most 10 previews. A preview with no deploy for 14 days is removed.
 - At each push, the preview's secrets that the pull request's `mooring.yaml` neither declares nor
   uses are removed, and the log has
@@ -796,27 +936,127 @@ What is removed:
 - The app's containers, networks and data volumes (`docker compose down --volumes`).
 - Its run directory, its compose file (`<data_dir>/compose/<slug>/`) and Mooring's local copy of
   the repository.
-- Its stored settings: env values and secrets, config files, cert bindings, routes, scaling,
-  self-healing and ops settings, deploy history.
+- Its stored settings and records: env values and secrets, config files, cert bindings, setup
+  scripts and their runs, stored `mooring.yaml` versions, routes, scaling, held services,
+  self-healing and ops settings, scheduled-task records, alert rules for the app and its alerts ([When an app is deleted](./alerting.md#when-an-app-is-deleted)), vulnerability scan
+  and image-update records, deploy history, and its monitor and request history.
 - Its [deploy logs](#deploy-logs) (`<data_dir>/deploy-logs/<slug>/`).
 - The scope `deploy:write:<app>` from every API token. A token left without scopes is revoked.
 
-What is kept: the repository at its remote, the GitHub connection, and Mooring's backups. A backup
-holds the whole of Mooring's state, not one app.
+What is kept: the repository at its remote, the GitHub connection, Mooring's backups, the audit log,
+and security incidents and detections. A backup holds the whole of Mooring's state, not one app.
 
 - A wrong password or code answers `password or 2FA code incorrect — app not deleted` and counts
-  towards the sign-in lockout. A 2FA code this session just used in a re-authentication refused
+  towards the sign-in lockout. While the lockout holds, or for an attempt counted past its limit, delete answers `429` with
+  `too many attempts — try again later`. A 2FA code this session just used in a re-authentication refused
   after the check answers `This 2FA code was already used. Enter the next code. App not deleted.`
   and is not counted.
+- The check that the app exists and the password check each have a minute. Past it, delete
+  answers `503` and deletes nothing. The records the password check writes after the check (the
+  sign-in lockout, its audit entry) wait up to a minute each before that answer:
+  - `could not check whether "shop" is an app (Mooring's database could not be read) — nothing was deleted; try again`
+    when the existence check got no answer in that minute, or the database refused it, and the
+    app has no containers. An app with containers goes on to the password check.
+  - `Mooring's database did not answer in time — app not deleted; try again` when the password
+    check did not end in that minute.
+- When Mooring's database refuses the read of the sign-in lockout or the write of the attempt,
+  delete answers `503` with `Mooring's database could not be read or written — app not deleted; try again`
+  without checking the password. It gives the same answer, without counting the attempt, when the
+  password and 2FA code are right and the use of the code can't be recorded.
+- When two password checks are already running and delete waits 2 seconds for one of them to end,
+  it answers `503` with `server busy — app not deleted; try again` without checking the password,
+  and the attempt is not counted toward the lockout.
 - Delete is unavailable while Mooring cannot run Docker commands; the page says why.
 - Delete waits up to 45 seconds for a fetch, deploy or certificate renewal that is running. Then
   it answers `409` with
   `another git/deploy operation is in progress, so "shop"'s containers could not be stopped — nothing was deleted; try again in a moment`.
   A failed `docker compose down` answers `409` with
   `could not stop and remove "shop"'s containers/volumes — nothing was deleted: …`.
+- A [setup run](./security.md#setup-scripts) of the app that is saving what its script produced
+  finishes first; delete waits up to 2 minutes for it. If it is still saving after that, delete
+  answers `409` with
+  `a setup run of "shop" is still saving what its script produced — nothing was deleted; try again in a moment`.
+  What a setup run captures never outlives the delete: a run that reaches that step after the
+  delete has begun stopping the app saves nothing, a run that was waiting for another docker
+  action when the delete began runs nothing (`[refused: the app is being deleted; nothing was run]`),
+  and a new setup run of the app, or an upload of its setup script, answers `409` until the delete
+  ends. An upload that is saving the setup script when the delete begins finishes first.
 - While the delete runs, **Start**, **Restart** and **Redeploy** of the app answer `409` with
   `<action> blocked: this app is being deleted`. An action already waiting for Docker does not
   start ([start, stop and restart services](#start-stop-and-restart-services)). **Stop** works.
 - Mooring's own projects cannot be deleted.
-- An app with no compose file is removed by project name. Delete, and the removal of a PR
-  preview, do not read the `.env` file in the app's directory.
+- An app with no compose file is removed by project name. Delete, and the removal of a PR preview,
+  do not read the `.env` file in the app's directory.
+- An app whose run directory does not exist is removed by project name only when none of its
+  containers, running or stopped, mounts a file or folder from that directory. Otherwise delete
+  answers `409` and removes nothing:
+  - `the app's run folder is missing (/var/lib/mooring-apps/shop), but its containers mount files from it — nothing was deleted; check that the disk holding /var/lib/mooring-apps is mounted, then delete again`
+  - `the app's run folder is missing (/var/lib/mooring-apps/shop), and its containers can't be checked for files they mount from it (…) — nothing was deleted; delete again once Mooring can read the app's containers`
+    when Mooring can't read the app's containers.
+
+  The removal of a PR preview follows the same rule. A refused removal keeps the preview, and the
+  log has `preview teardown failed` or `preview reap: could not tear down` with the message.
+
+### Apps deployed without `mooring.yaml`
+
+Apps created with the retired **New app** form are listed under **Provisioned apps** on the home
+page. Deleting one needs the `owner` role and cannot be undone.
+
+1. Click **delete** in the app's row.
+2. Enter your password. With two-factor sign-in set up for your account, also enter the
+   **2FA code**.
+3. Click **Delete `<app>`** and confirm.
+
+What is removed: everything [Delete an app](#delete-an-app) removes, except the data volumes.
+
+- The app's containers and networks (`docker compose down --remove-orphans`). Its data volumes are
+  kept.
+- Its run directory and its compose file (`<data_dir>/compose/<slug>/`).
+- Its stored settings and records, as for [Delete an app](#delete-an-app): env values and secrets,
+  config files, cert bindings, setup scripts and their runs, scaling, held services, self-healing
+  and ops settings, alert rules for the app and its alerts ([When an app is deleted](./alerting.md#when-an-app-is-deleted)), deploy history, and its monitor history.
+- The scope `deploy:write:<app>` from every API token. A token left without scopes is revoked.
+- Its registry entry.
+
+A later app with the same name that declares a volume of the same name mounts the kept volume.
+
+- The password check is the one of [Delete an app](#delete-an-app). A wrong password or code
+  answers `403` with `password or 2FA code incorrect — app not deleted` and counts towards the
+  sign-in lockout. While the lockout holds, or for an attempt counted past its limit, delete answers `429` with
+  `too many attempts — try again later`. A 2FA code this session just used in a re-authentication
+  refused after the check answers `422` with
+  `This 2FA code was already used. Enter the next code. App not deleted.` and is not counted.
+- The password check has a minute. Past it, delete answers `503` with
+  `Mooring's database did not answer in time — app not deleted; try again` and deletes nothing;
+  the records the check writes after the password (the sign-in lockout, its audit entry) wait up
+  to a minute each before that answer. When the database refuses the read of the sign-in lockout or the write of the attempt,
+  or the use of a right 2FA code can't be recorded, delete answers `503` with
+  `Mooring's database could not be read or written — app not deleted; try again`.
+- When two password checks are already running and delete waits 2 seconds for one of them to end,
+  it answers `503` with `server busy — app not deleted; try again` without checking the password,
+  and the attempt is not counted toward the lockout.
+- Nothing is removed unless `docker compose down` succeeds. A failed `down`, or one that waited 5
+  minutes for another Docker command, answers `409` with
+  `could not stop and remove "shop"'s containers — nothing was deleted: …`.
+- When a repository app has the same name (older versions could connect a repository under the
+  name of an app deployed without `mooring.yaml`), delete answers `409` with
+  `"shop" is also a repository app — nothing was deleted; delete it from its app page`.
+  [Delete an app](#delete-an-app) on the app's page removes both, data volumes included.
+- While a fetch, deploy or certificate renewal runs, delete answers `409` with
+  `a deploy is in progress; delete the app when it has finished`.
+- A setup run of the app that is saving what its script produced finishes first, as for
+  [Delete an app](#delete-an-app).
+- Delete is unavailable while Mooring cannot run Docker commands: it answers `403` with the reason.
+- The check that the app exists and the check that it is not also a repository app each wait at
+  most a minute for Mooring's database. Past that, or when the database refuses the read, delete
+  answers `503` with
+  `could not check whether "shop" is an app (Mooring's database could not be read) — nothing was deleted; try again`.
+- A protected project (one of Mooring's own, or listed in `protected_projects`) answers `403` with
+  `protected project` and has a `provision_delete` audit entry (`deny`, with `protected project`).
+- Each `409` has a `provision_delete` audit entry (`deny`, with `aborted before teardown: <message>`).
+  A delete in which a removal after the `down` failed has an `error` entry that names the first
+  one.
+- An app with no compose file is stopped by project name. An app whose run directory does not
+  exist is stopped by project name only when none of its containers mounts a file or folder from
+  that directory; otherwise delete answers `409` with
+  `the app's run folder is missing (…), …`, as for [Delete an app](#delete-an-app).

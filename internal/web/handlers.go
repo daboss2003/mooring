@@ -193,6 +193,7 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		OrderedApps: s.orderedApps(snap),
 		SystemApps:  s.systemApps(snap),
 		Provisioned: s.provisionedApps(),
+		TOTPEnabled: s.security().totpEnabled(sessionUser(r)),
 	})
 }
 

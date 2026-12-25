@@ -140,7 +140,7 @@ func TestDeployRefusesDashboardHostnameBeforeBuild(t *testing.T) {
 	if err == nil || err.Error() != want {
 		t.Fatalf("deploy = %v, want %q", err, want)
 	}
-	if got, _, _ := e.srv.gitStore.Get(slug); got.UpdateState != "update_blocked" {
+	if got, _, _ := e.srv.gitStore.Get(context.Background(), slug); got.UpdateState != "update_blocked" {
 		t.Errorf("state = %q, want update_blocked", got.UpdateState)
 	}
 	if _, serr := os.Stat(appComposeFile(e.srv, slug)); serr == nil {

@@ -268,7 +268,7 @@ Without `admin.hostname` and `admin.subdomain` the dashboard is reached through 
 | Key | Type | Default | Allowed values | Meaning | Applies on |
 |---|---|---|---|---|---|
 | `monitor.poll_interval` | duration | `10s` | Positive, at most `10m`. | How often host and container metrics are read. | restart |
-| `monitor.metrics_retention` | duration | `168h` | `1h`–`365d` | How long metrics are kept. | restart |
+| `monitor.metrics_retention` | duration | `168h` | `1h`–`365d` | How long container metrics and edge request history are kept. | restart |
 
 ## Git
 
@@ -302,7 +302,7 @@ checked only with `setup.enabled: true`.
 |---|---|---|---|---|---|
 | `setup.enabled` | bool | `false` | `true` needs a working sandbox on the host, or the service does not start. | Turns setup scripts on. | restart |
 | `setup.image` | string | none | `name@sha256:…`. Required with `setup.enabled`. | Image the scripts run in. | restart |
-| `setup.wall_clock` | duration | `5m` | `1s`–`1h` | Longest run of one script. | restart |
+| `setup.wall_clock` | duration | `5m` | `1s`–`1h` | Longest run of one script. The self-test and the script together are limited to this plus 2 minutes. | restart |
 | `setup.cpus` | string | `1.0` | A CPU count. | CPU limit of the sandbox. | restart |
 | `setup.memory_mb` | int | `512` | `16`–`8192` | Memory limit in MiB. | restart |
 | `setup.pids_limit` | int | `256` | `1`–`4096` | Process limit. | restart |
@@ -315,7 +315,7 @@ Retention of the audit log.
 
 | Key | Type | Default | Allowed values | Meaning | Applies on |
 |---|---|---|---|---|---|
-| `retention.interval` | duration | `6h` | `1m`–`7d` | How often old audit rows are removed. | reload |
+| `retention.interval` | duration | `6h` | `1m`–`7d` | How often old audit rows, and sign-in lockout records whose window and lock have ended, are removed. | reload |
 | `retention.events_max_age` | duration | `8760h` | `24h` or more | Audit rows older than this are removed. | reload |
 | `retention.events_max_rows` | int | `200000` | `1000` or more | Most audit rows kept; the oldest go first. | reload |
 | `retention.archive_max_mb` | int | `64` | `1` or more | Size at which the archive file of removed security rows is rotated, in MiB. | reload |

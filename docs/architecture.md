@@ -184,7 +184,8 @@ All loops run inside `mooring serve`. Intervals are defaults.
 | Self-healing | every monitor poll | Restarts, then recreates, a service that stays down or unhealthy. Stops after 3 attempts in 30 minutes and raises an alert. | yes |
 | Scaler | every monitor poll | Adds or removes one copy of a service with a scaling policy. | idle without policies |
 | Start gate observer | every monitor poll | Tracks which recent starts have settled. | yes |
-| Edge reconcile | 15s | Renders the edge config with current container addresses and loads it when it changed. | with a managed edge |
+| Edge reconcile | 15s | Renders the edge config with current container addresses and loads it when it changed. Rebuilds the table that attributes access-log requests to services. | with a managed edge |
+| Edge request history | 1m | Writes the previous minute's per-service request counts and latency histograms to `edge_metrics`, prunes by `monitor.metrics_retention`, writes the current minute at shutdown. | yes; records with a managed edge |
 | L4 reconcile | 15s | Same for the L4 load balancer. | with `edge.l4_enabled` |
 | Git poller | `git.poll_interval`, 2m | Fetches connected repositories while a dashboard tab is focused. | yes |
 | Queued deploys | 5s | Runs webhook and API deploys that waited for the git lock. | yes |
@@ -201,7 +202,7 @@ All loops run inside `mooring serve`. Intervals are defaults.
 | Image update check | `server.image_update_interval`, 24h | Compares pulled image digests with the registry. | yes |
 | Update check | `server.version_check_interval`, 6h | Looks for new Mooring releases and advisories. | yes |
 | Disk reclaim | 15m | Above `server.disk_gc_threshold` (75%), prunes dangling images and build cache. | yes |
-| Audit retention | `retention.interval`, 6h | Prunes the `events` table. Paused after a start on dashboard settings that fail their integrity check. | yes |
+| Audit retention | `retention.interval`, 6h | Prunes the `events` table. Paused after a start on dashboard settings that fail their integrity check. Also removes sign-in lockout records whose window and lock have ended, paused or not. | yes |
 | Service log capture | 15s re-attach | Follows each container's output and keeps it for search. | `server.service_log_enabled` |
 | Security logs | continuous; prune every 5m | Collects, redacts and stores security events, runs detection, archives to S3 when set. After a start on dashboard settings that fail their integrity check, removes nothing for its age; the disk cap still applies. | `security_logs.enabled` |
 | Block list | on change and expiry | Publishes blocked addresses to the edge. | with a managed edge |
@@ -218,7 +219,7 @@ Everything is under the state dir (`/var/lib/mooring`), owned by `mooring`, mode
 
 | Path | Format | Contents |
 |---|---|---|
-| `mooring.db` | SQLite (WAL) | Apps, git settings, stored definitions, deploys, routes, scaling and self-healing state, sessions, audit events, API tokens, alert channels and rules, backup catalog, metrics history, block list, dashboard settings versions. Secret columns are encrypted. |
+| `mooring.db` | SQLite (WAL) | Apps, git settings, stored definitions, deploys, routes, scaling and self-healing state, sessions, audit events, API tokens, alert channels and rules, backup catalog, metrics history, edge request history, block list, dashboard settings versions. Secret columns are encrypted. |
 | `security-logs/security.db` | SQLite | Index of security events. |
 | `security-logs/detect.db` | SQLite | Detection state: baselines and incidents. |
 | `security-logs/` segments | gzip NDJSON, one file per hour | Security events. `feeds/` holds GeoIP and threat lists. |
@@ -304,7 +305,7 @@ Code is under `internal/`. `cmd/mooring` holds the CLI and `serve`.
 | `edge` | Caddy: route store, config renderer, admin API client, process supervisor, DNS plugin install. |
 | `l4` | L4 load balancer: route store, `nginx` config renderer, supervisor. |
 | `blocklist` | Addresses the edge refuses. |
-| `edgemetrics` | Latency and request rate per service from the edge access log. |
+| `edgemetrics` | Latency and request rate per service from the edge access log, and the per-minute request history. |
 | `edgeerr` | 4xx and 5xx log per route. |
 
 ### Health, scaling and alerts

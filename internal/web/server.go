@@ -36,6 +36,7 @@ import (
 	"github.com/daboss2003/mooring/internal/dockerexec"
 	"github.com/daboss2003/mooring/internal/edge"
 	"github.com/daboss2003/mooring/internal/edgeerr"
+	"github.com/daboss2003/mooring/internal/edgemetrics"
 	"github.com/daboss2003/mooring/internal/envstore"
 	"github.com/daboss2003/mooring/internal/eventlog"
 	"github.com/daboss2003/mooring/internal/github"
@@ -154,6 +155,11 @@ type Deps struct {
 	// (the security-log redactor's Text; nil: only the app's stored secrets are masked).
 	DeployLogText func(string) string
 
+	// EdgeHistory is the per-minute edge request history the service page charts (never nil from serve).
+	EdgeHistory *edgemetrics.HistoryStore
+	// EdgeAccessLogOn reports whether the reconciler asks Caddy for its access log (nil when the edge isn't owned).
+	EdgeAccessLogOn func() bool
+
 	// EdgeDNSPlugins is the per-provider Caddy DNS plugin state (nil when no namespace uses dns01 or the
 	// edge isn't owned). The catch-all deploy gate, the catch-all watch and the Edge page read it.
 	EdgeDNSPlugins *edge.DNSPlugins
@@ -262,6 +268,9 @@ type Server struct {
 	snapFn         func() *monitor.Snapshot               // test seam: replaces the monitor as snapshot()'s source
 	containersFn   containerLister                        // test seam: replaces the read plane's list of every container (appServiceContainers)
 	edgeReason     string                                 // why the edge isn't owned (banner)
+	edgeHistory    *edgemetrics.HistoryStore              // per-minute edge request history (nil-safe)
+	accessLogOn    func() bool                            // the reconciler's access-log rule (nil: edge not owned)
+	svcMetrics     *serviceMetricsCache                   // service-page metrics responses, per (app, service, range)
 	l4Routes       *l4.RouteStore                         // managed L4 (TCP/UDP) routes (nil when L4 LB disabled)
 	l4Reconcile    func(context.Context) error            // push the L4 route set to the LB (nil when disabled)
 	defStore       *definition.Store                      // canonical mooring.yaml (source of truth; may be nil)
@@ -298,7 +307,7 @@ type Server struct {
 
 	deployLogs    *deploylog.Store        // per-app deploy logs (nil: deploys keep none)
 	deployLogText func(string) string     // credential-pattern masking of deploy lines (nil: stored secrets only)
-	deployLogSeam func(step, line string) // test seam: called at every deployMasker build ("build"; the log's, the journal's and the text maskers'), at the steps of saving a deploy line ("cut", "line") and in publishDeployMasks between the values and the epoch ("publish"); a test makes one panic or holds the database there
+	deployLogSeam func(step, line string) // test seam: called at every deployMasker build ("build"; the log's, the journal's and the text maskers'), at the steps of saving a deploy line ("cut", "line"), in finishDeployLog before Finish ("finish") and in publishDeployMasks between the values and the epoch ("publish"); a test makes one panic or holds the database there
 	// deployMaskEpoch moves each time a deploy publishes the values of the env it has read (publishDeployMasks):
 	// every deploy masker then takes them in on its next line.
 	deployMaskEpoch atomic.Uint64
@@ -310,6 +319,16 @@ type Server struct {
 	// masked with it. beginDeployLog drops a leftover when a deploy begins.
 	deployMaskMu  sync.Mutex
 	deployMaskPub map[string][]string
+	// deployLiveMu guards deployLive: per app, the id of the deploy log its running deploy writes
+	// (setDeployLogLive, endDeployLogLive).
+	deployLiveMu  sync.Mutex
+	deployLive    map[string]int64
+	deployFollows chan struct{} // concurrency cap on deploy-log follows (maxDeployFollows)
+
+	// removalNoter is the scaler's record of copies removed by id outside it (SetRemovalNoter).
+	// Intentional: atomic, unlike the post-construction setters above: serve sets it after the self-heal loop,
+	// which calls it, has started.
+	removalNoter atomic.Pointer[func(app, service string)]
 
 	securityLogs    SecurityLogs                      // security-log search/export/status (nil when off)
 	detections      siem.DetectionService             // Detections/Rules pages (nil when detection is off)
@@ -380,6 +399,9 @@ func New(cfg *config.Config, d Deps) (*Server, error) {
 		l4Reconcile:    d.L4Reconcile,
 		defStore:       d.DefStore,
 		edgeReason:     d.EdgeReason,
+		edgeHistory:    d.EdgeHistory,
+		accessLogOn:    d.EdgeAccessLogOn,
+		svcMetrics:     newServiceMetricsCache(),
 		selfHeal:       d.SelfHeal,
 		scaling:        d.Scaling,
 		apiTokens:      d.APITokens,
@@ -395,6 +417,8 @@ func New(cfg *config.Config, d Deps) (*Server, error) {
 		gitDeploy:      dockerexec.NewSemaphore(),
 		deployQueue:    newDeployQueue(),
 		logStreams:     make(chan struct{}, maxConcurrentLogStreams),
+		deployLive:     map[string]int64{},
+		deployFollows:  make(chan struct{}, maxDeployFollows),
 	}
 	s.edgeDNSPlugins = d.EdgeDNSPlugins
 	s.deployLogs, s.deployLogText = d.DeployLogs, d.DeployLogText
@@ -872,6 +896,7 @@ func (s *Server) fullMux() *http.ServeMux {
 	mux.HandleFunc("GET /apps/{project}/git/deploy-logs", s.requirePerm("deploy", s.withCSRFToken(s.handleDeployLogs)))
 	mux.HandleFunc("GET /apps/{project}/git/deploy-logs/{id}", s.requirePerm("deploy", s.withCSRFToken(s.handleDeployLog)))
 	mux.HandleFunc("GET /apps/{project}/git/deploy-logs/{id}/download", s.requirePerm("deploy", s.handleDeployLogDownload))
+	mux.HandleFunc("GET /apps/{project}/git/deploy-logs/{id}/follow", s.requirePerm("deploy", s.handleDeployLogFollow))
 	mux.HandleFunc("GET /apps/{project}/git/connection", s.requireAuth(s.withCSRFToken(s.handleGitConnection)))
 	mux.HandleFunc("GET /apps/{project}/git/automation", s.requireAuth(s.withCSRFToken(s.handleGitAutomation)))
 	mux.HandleFunc("POST /apps/{project}/git", capBody(64<<10, s.requirePerm("admin", s.requireCSRF(s.handleGitSave))))

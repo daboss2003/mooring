@@ -176,6 +176,9 @@ section.panel > h2 .pill { font-weight: 600; }
 .chart-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 0.5rem; }
 .chart-head .chart-label { color: var(--muted); font-size: 0.78rem; font-weight: 500; text-transform: uppercase; letter-spacing: 0.05em; }
 .chart-head .chart-now { font-weight: 650; font-size: 1.3rem; letter-spacing: -0.02em; }
+/* service charts: a read-out in words (no data, counted, not timed) is smaller; a hovered point's time follows the value */
+.chart-head .chart-now.chart-now-note { font-size: 0.85rem; font-weight: 500; color: var(--muted); letter-spacing: 0; }
+.chart-head .chart-now .chart-at { margin-left: 0.45rem; font-size: 0.72rem; font-weight: 500; color: var(--muted); letter-spacing: 0; }
 .chart { width: 100%; height: 140px; display: block; cursor: crosshair; }
 .chart .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .chart .grid-line { stroke: var(--border-2); stroke-width: 1; opacity: 0.4; }
@@ -188,6 +191,11 @@ section.panel > h2 .pill { font-weight: 600; }
 .c-cpu { color: var(--primary); }
 .c-mem { color: #c084fc; }
 .c-disk { color: var(--warn); }
+.c-rps { color: #2dd4bf; } /* teal-400: 9.4:1 on --surface */
+.c-p95 { color: #f472b6; } /* pink-400: 6.6:1 on --surface */
+/* The service page's chart range: the label and its select on one line, beside the Trends heading. */
+.range-field { display: flex; align-items: center; gap: 0.5rem; margin: 0; font-size: 0.82rem; }
+.range-field select { width: auto; padding: 0.35rem 0.6rem; }
 
 /* ============================= pills / badges ============================= */
 .pill {

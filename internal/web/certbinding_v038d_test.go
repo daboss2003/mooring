@@ -423,7 +423,7 @@ func TestDeployCatchAllOwnRouteEndToEnd(t *testing.T) {
 		if err := deploy(t, e, shopXYAML); errString(err) != `cert_binding "x.example.com"`+catchAllMsg {
 			t.Fatalf("deploy = %v", err)
 		}
-		if got, _, _ := e.srv.gitStore.Get("shop"); got.UpdateState != "update_blocked" {
+		if got, _, _ := e.srv.gitStore.Get(context.Background(), "shop"); got.UpdateState != "update_blocked" {
 			t.Errorf("state = %q, want update_blocked", got.UpdateState)
 		}
 		if _, serr := os.Stat(e.srv.appRunDir("shop")); serr == nil {
@@ -488,7 +488,7 @@ func TestDeployRefusesScalingAndOpsBeforeBuild(t *testing.T) {
 			if errString(err) != tc.want {
 				t.Fatalf("deploy = %v, want %q", err, tc.want)
 			}
-			if got, _, _ := e.srv.gitStore.Get("shop"); got.UpdateState != "update_blocked" {
+			if got, _, _ := e.srv.gitStore.Get(context.Background(), "shop"); got.UpdateState != "update_blocked" {
 				t.Errorf("state = %q, want update_blocked", got.UpdateState)
 			}
 			if _, serr := os.Stat(e.srv.appRunDir("shop")); serr == nil {

@@ -46,6 +46,7 @@ const (
 	apiDeployRewritten                           // history was rewritten (force-push)
 	apiDeployPaused                              // auto-deploy is paused after a rollback
 	apiDeployFetchFailed                         // the fetch failed
+	apiDeployDBLate                              // the fetch did not run: Mooring's database did not answer in time
 	apiDeployInternal                            // an internal error (never shown to the client)
 )
 
@@ -69,6 +70,8 @@ func (p apiDeployPlan) refusal() (status int, msg string, outcome audit.Outcome,
 		return http.StatusConflict, "deploys are paused after a rollback — resume auto-deploy or deploy from the dashboard", audit.Deny, "auto-deploy paused after a rollback"
 	case apiDeployFetchFailed:
 		return http.StatusBadGateway, "git fetch failed: " + p.reason, audit.Error, "fetch failed: " + p.reason
+	case apiDeployDBLate:
+		return http.StatusServiceUnavailable, "Mooring's database did not answer in time; try again", audit.Error, "fetch not run: " + recordLate
 	default:
 		return http.StatusInternalServerError, "internal error", audit.Error, p.reason
 	}
@@ -76,8 +79,11 @@ func (p apiDeployPlan) refusal() (status int, msg string, outcome audit.Outcome,
 
 // handleAPIDeploy serves POST /api/v1/apps/{project}/deploy. Answers: 200 up_to_date, 202 accepted (the
 // deploy runs in the background), 202 queued (another git operation holds the gate), 403/404/409/429/
-// 502/503 errors.
+// 500/502/503 errors.
 func (s *Server) handleAPIDeploy(w http.ResponseWriter, r *http.Request) {
+	// First: before it has the gate, the request waits for the database for the app's lookups (lifecycleAfterWait in
+	// all), then for a refusal's or the queued answer's audit entry (lifecycleAfterWait).
+	extendAPIDeployDeadline(w, 2*lifecycleAfterWait)
 	project := r.PathValue("project")
 	tokenID := TokenID(r.Context())
 	actor, ip := "api:"+tokenID, ClientIP(r.Context()).String()
@@ -106,13 +112,21 @@ func (s *Server) handleAPIDeploy(w http.ResponseWriter, r *http.Request) {
 		refuse(http.StatusServiceUnavailable, project, audit.Error, "write plane disabled", reason)
 		return
 	}
-	cfg, ok, err := s.gitStore.Get(project)
+	// The gate is not held yet: the reads wait for the database at most lifecycleAfterWait in all, as each of the
+	// gate's reads does.
+	gctx, gcancel := afterAction(ctx)
+	cfg, ok, err := s.gitStore.Get(gctx, project)
+	provisioned := false
+	if err == nil && !ok {
+		provisioned, err = s.provisionedLookup(gctx, project)
+	}
+	gcancel()
 	switch {
 	case err != nil:
 		s.log.Error("api deploy: repository lookup failed", "project", project, "err", err)
 		refuse(http.StatusInternalServerError, project, audit.Error, "repository lookup failed", "internal error")
 		return
-	case !ok && s.isProvisionedApp(project):
+	case provisioned:
 		refuse(http.StatusConflict, project, audit.Deny, "not a git app",
 			"this app is not deployed from a git repository — deploy it from the dashboard")
 		return
@@ -139,11 +153,13 @@ func (s *Server) handleAPIDeploy(w http.ResponseWriter, r *http.Request) {
 			s.gitDeploy.Release()
 		}
 	}()
-	// Intentional: extend, not clear, the server's 60s WriteTimeout — the fetch may take gitFetchTimeout,
-	// and the answer after it is one small JSON object, so a bounded deadline keeps the slow-client guard.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(gitFetchTimeout + time.Minute))
+	// Again, from here: the plan's work under its bound (apiPlanTimeout: the fetch, the local git reads, the rollback
+	// lookup), plus its reads and records of the database, which are detached from that bound and wait at most
+	// lifecycleAfterWait each (the fetch's settings and credentials reads, its fetch-result or fetch-error record, then
+	// the read after the fetch or the failure's reason), then the audit entry (lifecycleAfterWait).
+	extendAPIDeployDeadline(w, apiPlanTimeout+5*lifecycleAfterWait)
 
-	pctx, pcancel := context.WithTimeout(ctx, gitFetchTimeout+30*time.Second)
+	pctx, pcancel := context.WithTimeout(ctx, apiPlanTimeout)
 	plan := s.planAPIDeploy(pctx, project, actor)
 	pcancel()
 	target := project
@@ -185,7 +201,7 @@ func (s *Server) handleAPIDeploy(w http.ResponseWriter, r *http.Request) {
 func (s *Server) runQueuedAPIDeploy(ctx context.Context, d pendingDeploy) {
 	actor := "api:" + d.tokenID
 	note := func(target string, outcome audit.Outcome, detail string) {
-		s.auditAPIDeploy(context.Background(), actor, d.ip, target, outcome, "queued request: "+detail)
+		s.auditAPIDeploy(ctx, actor, d.ip, target, outcome, "queued request: "+detail)
 	}
 	if !s.tokenStillGrants(ctx, d.tokenID, "deploy:write:"+d.project) {
 		note(d.project, audit.Deny, "the token was revoked, expired or lost the scope while the request waited")
@@ -199,7 +215,12 @@ func (s *Server) runQueuedAPIDeploy(ctx context.Context, d pendingDeploy) {
 		note(d.project, audit.Error, "write plane disabled")
 		return
 	}
-	if cfg, ok, err := s.gitStore.Get(d.project); err != nil || !ok || cfg.PreviewOf != "" {
+	switch cfg, ok, err := s.heldRepo(ctx, d.project); {
+	case err != nil:
+		s.log.Warn("queued api deploy: the repository settings could not be read", "project", d.project, "via", actor, "err", err)
+		note(d.project, audit.Error, "the app's repository settings could not be read")
+		return
+	case !ok || cfg.PreviewOf != "":
 		note(d.project, audit.Error, "the app is no longer a git app")
 		return
 	}
@@ -234,7 +255,12 @@ func (s *Server) planAPIDeploy(ctx context.Context, project, actor string) apiDe
 	fetched, sha, err := apiFetch(s, ctx, project)
 	if err != nil {
 		s.log.Warn("git api fetch failed", "project", project, "via", actor, "err", err.Error(), "git_stderr", git.RawStderr(err))
-		return apiDeployPlan{verdict: apiDeployFetchFailed, reason: s.fetchFailureReason(project, started)}
+		if dbLate(err) {
+			// The fetch stopped at a read the database did not answer within its bound: no fetch ran, and the
+			// recorded reason would be another read of the same database.
+			return apiDeployPlan{verdict: apiDeployDBLate}
+		}
+		return apiDeployPlan{verdict: apiDeployFetchFailed, reason: s.fetchFailureReason(ctx, project, started)}
 	}
 	switch fetched.UpdateState {
 	case "up_to_date":
@@ -248,8 +274,12 @@ func (s *Server) planAPIDeploy(ctx context.Context, project, actor string) apiDe
 	// Re-read after the fetch, as fetchAndMaybeDeploy does: an auto-deploy toggle made while the fetch ran
 	// counts. Its staged commit is the one just fetched (the gate keeps any other fetch out), which the
 	// deploy's sha pin requires.
-	fresh, ok, gerr := s.gitStore.Get(project)
-	if gerr != nil || !ok || fresh.StagedCommit != sha {
+	fresh, ok, gerr := s.heldRepo(ctx, project)
+	if gerr != nil {
+		s.log.Warn("api deploy: the repository settings could not be read after the fetch", "project", project, "via", actor, "err", gerr)
+		return apiDeployPlan{verdict: apiDeployInternal, sha: sha, reason: "the app's repository settings could not be read"}
+	}
+	if !ok || fresh.StagedCommit != sha {
 		return apiDeployPlan{verdict: apiDeployInternal, sha: sha, reason: "the app changed during the fetch"}
 	}
 	paused, perr := s.pausedAfterRollback(ctx, fresh)
@@ -323,24 +353,37 @@ func (s *Server) pausedAfterRollback(ctx context.Context, cfg gitstore.Config) (
 }
 
 // fetchFailureReason is the classified error a fetch that started at `since` recorded for the app (what
-// its repository page shows), or a generic one. Raw git output and local paths never reach the client.
-func (s *Server) fetchFailureReason(project string, since int64) string {
-	if cfg, ok, err := s.gitStore.Get(project); err == nil && ok && cfg.LastFetchAt >= since && cfg.LastFetchError != "" {
+// its repository page shows), or a generic one. Raw git output and local paths never reach the client. The
+// caller holds the gitDeploy gate (heldRepo).
+func (s *Server) fetchFailureReason(ctx context.Context, project string, since int64) string {
+	if cfg, ok, err := s.heldRepo(ctx, project); err == nil && ok && cfg.LastFetchAt >= since && cfg.LastFetchError != "" {
 		return cfg.LastFetchError
 	}
 	return "see the app's repository page"
 }
 
-// isProvisionedApp reports whether project is a legacy provisioned (non-git) app.
-func (s *Server) isProvisionedApp(project string) bool {
-	if s.provStore == nil {
-		return false
-	}
-	_, ok, _ := s.provStore.Get(project)
-	return ok
+// apiPlanTimeout bounds an API deploy's plan (planAPIDeploy) on the request's path: the fetch and what is decided
+// after it. Its reads and records of the database wait for it on contexts of their own (heldRepo, recordWrite).
+const apiPlanTimeout = gitFetchTimeout + 30*time.Second
+
+// apiAnswerSlack is what an API deploy's answer has after its own waits: as long as the server's WriteTimeout gives
+// any other answer.
+const apiAnswerSlack = time.Minute
+
+// extendAPIDeployDeadline moves the write deadline of an API deploy's answer past waits, the longest the request can
+// still take before it answers, plus apiAnswerSlack. The server's WriteTimeout (60 s) would otherwise end the
+// connection first, and the caller would get an empty reply instead of the answer.
+// Intentional: extend, not clear: the answer is one small JSON object, so a bounded deadline keeps the slow-client
+// guard. An error is ignored: a writer that takes no deadline has none to extend.
+func extendAPIDeployDeadline(w http.ResponseWriter, waits time.Duration) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(waits + apiAnswerSlack))
 }
 
-// auditAPIDeploy records one API deploy decision (token id as actor, never the secret).
+// auditAPIDeploy records one API deploy decision (token id as actor, never the secret). The entry is written on a
+// context of its own (afterAction): detached from ctx, and waiting for the database at most lifecycleAfterWait. Most
+// entries are written with the gitDeploy gate held, and past the bound the entry is not written; audit.Log logs that.
 func (s *Server) auditAPIDeploy(ctx context.Context, actor, ip, target string, outcome audit.Outcome, detail string) {
-	_ = s.audit.Log(ctx, audit.Event{Actor: actor, IP: ip, Action: "api_deploy", Target: target, Outcome: outcome, Level: audit.Security, Detail: detail})
+	actx, cancel := afterAction(ctx)
+	defer cancel()
+	_ = s.audit.Log(actx, audit.Event{Actor: actor, IP: ip, Action: "api_deploy", Target: target, Outcome: outcome, Level: audit.Security, Detail: detail})
 }

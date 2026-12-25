@@ -186,7 +186,7 @@ func TestTeardownPassesTheEmptyEnvFile(t *testing.T) {
 	}
 	sess, csrf := e.authed(t)
 	resp := e.req(t, "POST", "/apps/shop/provision-delete", "127.0.0.1:1", map[string]string{"Origin": "https://example.com"},
-		[]*http.Cookie{sess, csrf}, url.Values{"csrf_token": {csrf.Value}})
+		[]*http.Cookie{sess, csrf}, url.Values{"csrf_token": {csrf.Value}, "password": {testPassword}})
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("provision delete: %d %s", resp.StatusCode, readBody(resp))
 	}

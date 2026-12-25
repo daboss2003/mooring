@@ -2,6 +2,8 @@ package web
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -150,6 +152,9 @@ func (s *Server) discoverUnderGate(discover func() ([]discoveredFile, error)) (f
 	return files, true, err
 }
 
+// discoverRepo is how a connect reads a repository's mooring files (discoverMooringFiles); a test seam.
+var discoverRepo = (*Server).discoverMooringFiles
+
 func (s *Server) discoverMooringFiles(ctx context.Context, repoURL, ref string, creds git.Creds) ([]discoveredFile, error) {
 	dir := filepath.Join(s.cfg.DataDir, "git-discovery", crypto.RandomToken(12))
 	// Create + schedule cleanup BEFORE git.Open so the scratch dir is removed even if
@@ -277,7 +282,7 @@ func (s *Server) handleGitConnect(w http.ResponseWriter, r *http.Request) {
 
 	// Serialize the discovery fetch with any in-flight deploy/fetch (shared git lock).
 	files, ok, derr := s.discoverUnderGate(func() ([]discoveredFile, error) {
-		return s.discoverMooringFiles(r.Context(), repoURL, ref, gc)
+		return discoverRepo(s, r.Context(), repoURL, ref, gc)
 	})
 	if !ok {
 		http.Error(w, "a git operation is already in progress; try again shortly", http.StatusConflict)
@@ -298,7 +303,11 @@ func (s *Server) handleGitConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	candidates, skipped := s.buildCandidates(files)
+	candidates, skipped, err := s.discoveryCandidates(r.Context(), files)
+	if err != nil {
+		s.renderConnectError(w, r, err.Error())
+		return
+	}
 
 	switch {
 	case len(candidates) == 1 && len(skipped) == 0:
@@ -330,7 +339,12 @@ func (s *Server) handleGitConnect(w http.ResponseWriter, r *http.Request) {
 			s.renderConnectError(w, r, "this repository has no mooring.yaml — enter an app name and Mooring will scaffold one from the detected stack")
 			return
 		}
-		if _, exists, _ := s.gitStore.Get(fallbackName); exists {
+		exists, err := s.appNameTaken(r.Context(), fallbackName)
+		if err != nil {
+			s.renderConnectError(w, r, err.Error())
+			return
+		}
+		if exists {
 			http.Redirect(w, r, "/apps/"+fallbackName+"/git", http.StatusSeeOther)
 			return
 		}
@@ -367,7 +381,12 @@ func (s *Server) handleGitChoose(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown selection", http.StatusBadRequest)
 		return
 	}
-	if _, exists, _ := s.gitStore.Get(cand.Slug); exists {
+	exists, err := s.appNameTaken(r.Context(), cand.Slug)
+	if err != nil {
+		s.renderConnectError(w, r, err.Error())
+		return
+	}
+	if exists {
 		http.Redirect(w, r, "/apps/"+cand.Slug+"/git", http.StatusSeeOther)
 		return
 	}
@@ -424,12 +443,18 @@ func (s *Server) renderConnectError(w http.ResponseWriter, r *http.Request, msg 
 	})
 }
 
-// buildCandidates turns discovered files into the creatable candidates (sorted, default
+// discoveryCandidates turns discovered files into the creatable candidates (sorted, default
 // first) and the skipped ones (with a reason). A file is skipped when its metadata.slug
-// is missing/invalid, or when an EARLIER file already claimed the same slug — only one
-// app can hold a slug, so a duplicate isn't offered as a second "Create".
-func (s *Server) buildCandidates(files []discoveredFile) (candidates, skipped []discoveryCandidate) {
+// is missing/invalid, when an EARLIER file already claimed the same slug — only one
+// app can hold a slug, so a duplicate isn't offered as a second "Create" — or when its slug
+// names an app deployed without mooring.yaml (appNameTaken's *provisionedNameError). When no
+// file is left to offer and one was skipped for that last reason, the first such file's
+// *provisionedNameError is the error. A failed read of whether a slug is already an app
+// (*nameReadError) is the error too. On an error there are no candidates: the whole connect
+// is refused.
+func (s *Server) discoveryCandidates(ctx context.Context, files []discoveredFile) (candidates, skipped []discoveryCandidate, err error) {
 	seen := map[string]bool{}
+	var clash *provisionedNameError
 	for _, f := range files {
 		c := discoveryCandidate{Path: f.Path, Slug: f.Slug, Name: f.Name, Label: mooringVariantLabel(f.Path)}
 		switch {
@@ -441,14 +466,77 @@ func (s *Server) buildCandidates(files []discoveredFile) (candidates, skipped []
 			skipped = append(skipped, c)
 		default:
 			seen[f.Slug] = true
-			_, exists, _ := s.gitStore.Get(f.Slug)
+			exists, err := s.appNameTaken(ctx, f.Slug)
+			var provisioned *provisionedNameError
+			if errors.As(err, &provisioned) {
+				c.Invalid, c.Reason = true, provisioned.fileReason()
+				skipped = append(skipped, c)
+				if clash == nil {
+					clash = provisioned
+				}
+				continue
+			}
+			if err != nil {
+				return nil, nil, err
+			}
 			c.Exists = exists
 			candidates = append(candidates, c)
 		}
 	}
+	if len(candidates) == 0 && clash != nil {
+		// One mooring file whose slug is an app deployed without mooring.yaml, or several of which none can be
+		// offered: refused with that app's name (409 from Connect with GitHub), not "none has a valid metadata.slug".
+		return nil, nil, clash
+	}
 	sortCandidates(candidates)
-	return candidates, skipped
+	return candidates, skipped, nil
 }
+
+// appNameTaken reports whether slug already names a repo app, for a connect that saves an app under slug only when
+// it doesn't: the save overwrites an existing app's repository, ref, credentials and auto-deploy. When slug names an
+// app deployed without mooring.yaml, the error is a *provisionedNameError: the two apps would share one name, its
+// containers, run dir and records. A failed read of either is logged and returned (a *nameReadError). On an error the
+// connect saves nothing.
+func (s *Server) appNameTaken(ctx context.Context, slug string) (bool, error) {
+	_, exists, err := s.gitStore.Get(ctx, slug)
+	if err == nil && !exists {
+		var provisioned bool
+		if provisioned, err = s.provisionedLookup(ctx, slug); err == nil && provisioned {
+			return false, &provisionedNameError{slug: slug}
+		}
+	}
+	if err != nil {
+		s.log.Warn("connect: could not check whether the app name is taken; nothing was saved", "app", slug, "err", err.Error())
+		return false, &nameReadError{slug: slug, err: err}
+	}
+	return exists, nil
+}
+
+// provisionedNameError is appNameTaken's slug that names an app deployed without mooring.yaml. Its text is the
+// connect's refusal.
+type provisionedNameError struct{ slug string }
+
+func (e *provisionedNameError) Error() string {
+	return fmt.Sprintf("%q is already an app deployed without mooring.yaml; nothing was saved — delete it first, or connect the repository under another name", e.slug)
+}
+
+// fileReason is the Skipped reason of a mooring file, among several, whose metadata.slug is e's.
+func (e *provisionedNameError) fileReason() string {
+	return fmt.Sprintf("%q is already an app deployed without mooring.yaml — delete it first, or give this file another metadata.slug", e.slug)
+}
+
+// nameReadError is a failed read of whether slug already names an app (appNameTaken). Its text is the connect's
+// refusal; the database's error is in the log only.
+type nameReadError struct {
+	slug string
+	err  error
+}
+
+func (e *nameReadError) Error() string {
+	return fmt.Sprintf("could not check whether %q is already an app (Mooring's database could not be read); nothing was saved — try again", e.slug)
+}
+
+func (e *nameReadError) Unwrap() error { return e.err }
 
 // sortCandidates puts the plain mooring.yaml ("default") first, then the rest
 // alphabetically by label, so the chooser always offers the obvious default on top.

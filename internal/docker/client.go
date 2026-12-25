@@ -30,6 +30,8 @@ const (
 	// containers (cron scheduled_tasks, backup/restore sidecars) — NOT supervised services — so
 	// the monitor/self-heal must exclude them from the app snapshot.
 	LabelOneOff = "com.docker.compose.oneoff"
+	// LabelNumber is compose's number of a service's container (1, 2, …).
+	LabelNumber = "com.docker.compose.container-number"
 )
 
 const maxResponseBytes = 16 << 20 // cap untrusted API responses

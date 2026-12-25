@@ -71,7 +71,7 @@ func TestGitHubChooseInstallsKeyAndSavesVariant(t *testing.T) {
 	if keyPath != "/repos/octocat/app/keys" || !readOnly {
 		t.Errorf("deploy key not installed read-only on the repo: path=%q readOnly=%v", keyPath, readOnly)
 	}
-	cfg, ok, _ := e.srv.gitStore.Get("app-prod")
+	cfg, ok, _ := e.srv.gitStore.Get(context.Background(), "app-prod")
 	if !ok || cfg.MooringFile != "mooring.prod.yaml" || cfg.CredKind != "ssh" || cfg.RepoURL != "git@github.com:octocat/app.git" {
 		t.Errorf("app not saved with the variant + ssh deploy key: %+v ok=%v", cfg, ok)
 	}
@@ -100,7 +100,7 @@ func TestGitHubChooseKeyConflictFailsClosed(t *testing.T) {
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("key-title conflict = %d, want 409", resp.StatusCode)
 	}
-	if _, ok, _ := e.srv.gitStore.Get("app-x"); ok {
+	if _, ok, _ := e.srv.gitStore.Get(context.Background(), "app-x"); ok {
 		t.Error("an app must NOT be saved when its deploy key wasn't installed")
 	}
 }
@@ -139,7 +139,7 @@ func TestGitHubChooseExistingRedirects(t *testing.T) {
 	if keyCalls != 0 {
 		t.Errorf("an existing slug must NOT trigger a deploy-key install, got %d calls", keyCalls)
 	}
-	cfg, _, _ := e.srv.gitStore.Get("app-prod")
+	cfg, _, _ := e.srv.gitStore.Get(context.Background(), "app-prod")
 	if cfg.RepoURL != "git@github.com:octocat/ORIGINAL.git" {
 		t.Errorf("existing app overwritten: repo = %q", cfg.RepoURL)
 	}

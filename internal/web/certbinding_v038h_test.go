@@ -235,7 +235,7 @@ func TestDeployFailsWhenItCannotEndTheRegistration(t *testing.T) {
 		if err == nil || !strings.HasPrefix(err.Error(), prefix) || !strings.Contains(err.Error(), "list refused for test") || !strings.HasSuffix(err.Error(), registrationFailedSuffix) {
 			t.Fatalf("deploy = %v, want %q…(the database error)…%q", err, prefix, registrationFailedSuffix)
 		}
-		if got, _, _ := e.srv.gitStore.Get("shop"); got.UpdateState != "update_blocked" {
+		if got, _, _ := e.srv.gitStore.Get(context.Background(), "shop"); got.UpdateState != "update_blocked" {
 			t.Errorf("state = %q, want update_blocked", got.UpdateState)
 		}
 		if got := fullRows(t, e, "shop"); !reflect.DeepEqual(got, before) {

@@ -220,7 +220,7 @@ func storeCases() []storeCase {
 					t.Fatal(err)
 				}
 				return func(c *secret.Cipher) (string, error) {
-					cr, err := gitstore.New(db, c).Creds("shop")
+					cr, err := gitstore.New(db, c).Creds(context.Background(), "shop")
 					return cr.Token, err
 				}, tok
 			},
@@ -235,7 +235,7 @@ func storeCases() []storeCase {
 					t.Fatal(err)
 				}
 				return func(c *secret.Cipher) (string, error) {
-					cr, err := gitstore.New(db, c).Creds("shop")
+					cr, err := gitstore.New(db, c).Creds(context.Background(), "shop")
 					return cr.SSHKey + cr.KnownHosts, err
 				}, key + in.KnownHosts
 			},
@@ -733,7 +733,7 @@ func TestColumnsChangedSinceRead(t *testing.T) {
 		beforeUpdate = hook
 		res := run(t, db, k.after)
 		beforeUpdate = nil
-		cr, err := gitstore.New(db, k.onlyNew).Creds("shop")
+		cr, err := gitstore.New(db, k.onlyNew).Creds(context.Background(), "shop")
 		if err != nil || cr.Token != "token-changed" {
 			t.Errorf("token %q, %v; want the changed value under the new key", cr.Token, err)
 		}

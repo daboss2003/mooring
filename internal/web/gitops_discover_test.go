@@ -62,16 +62,19 @@ func TestDiscoveryFlashSingleUseAndExpiry(t *testing.T) {
 	}
 }
 
-// buildCandidates offers each distinct, valid slug once and skips the rest with a
+// discoveryCandidates offers each distinct, valid slug once and skips the rest with a
 // reason: a missing/invalid slug, or a duplicate of one an earlier file already claimed.
 func TestBuildCandidatesDedupAndSkip(t *testing.T) {
 	e := buildServer(t, []string{"127.0.0.1/32"}, false, nil, "")
-	cands, skipped := e.srv.buildCandidates([]discoveredFile{
+	cands, skipped, err := e.srv.discoveryCandidates(context.Background(), []discoveredFile{
 		{Path: "mooring.yaml", Slug: "app"},
 		{Path: "mooring.staging.yaml", Slug: "app"}, // duplicate slug → skipped
 		{Path: "mooring.broken.yaml", Slug: ""},     // invalid slug → skipped
 		{Path: "mooring.prod.yaml", Slug: "app-prod"},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(cands) != 2 {
 		t.Fatalf("creatable candidates = %d, want 2 (%+v)", len(cands), cands)
 	}
@@ -132,7 +135,7 @@ func TestGitChooseCreatesNewApp(t *testing.T) {
 	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/apps/stg/git" {
 		t.Fatalf("create = %d loc=%q, want 303 /apps/stg/git", resp.StatusCode, resp.Header.Get("Location"))
 	}
-	cfg, ok, _ := e.srv.gitStore.Get("stg")
+	cfg, ok, _ := e.srv.gitStore.Get(context.Background(), "stg")
 	if !ok || cfg.MooringFile != "mooring.staging.yaml" || cfg.RepoURL != "https://github.com/o/r.git" {
 		t.Errorf("app not created with the variant file: %+v ok=%v", cfg, ok)
 	}
@@ -161,7 +164,7 @@ func TestGitChooseExistingRedirectsWithoutOverwrite(t *testing.T) {
 	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/apps/taken/git" {
 		t.Fatalf("existing = %d loc=%q, want 303 /apps/taken/git", resp.StatusCode, resp.Header.Get("Location"))
 	}
-	cfg, _, _ := e.srv.gitStore.Get("taken")
+	cfg, _, _ := e.srv.gitStore.Get(context.Background(), "taken")
 	if cfg.RepoURL != "https://github.com/o/ORIGINAL.git" {
 		t.Errorf("existing app was OVERWRITTEN: repo = %q, want the ORIGINAL", cfg.RepoURL)
 	}

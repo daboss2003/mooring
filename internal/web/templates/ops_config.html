@@ -11,6 +11,22 @@
   <p class="muted small">Last probe {{template "ts" .OpsStatus.LastProbeAt}} — mode <strong>{{.OpsStatus.Mode}}</strong>{{if .OpsStatus.Version}} (v{{.OpsStatus.Version}}){{end}}{{if .OpsStatus.LastError}} · {{.OpsStatus.LastError}}{{end}}</p>
   {{end}}
 
+  {{if .Protected}}
+  <section class="panel">
+    <p class="muted">{{.Project}} is a protected project (one of Mooring's own, or listed in <code>protected_projects</code>): its ops settings can't be changed here.</p>
+    <div class="table-scroll"><table class="grid">
+      <tbody>
+        <tr><th>Ops probing</th><td>{{if .OpsCfg.Enabled}}on{{else}}off{{end}}</td></tr>
+        <tr><th>Base URL</th><td class="mono">{{if .OpsCfg.BaseURL}}{{.OpsCfg.BaseURL}}{{else}}—{{end}}</td></tr>
+        <tr><th>Mode</th><td>{{if .OpsCfg.OpsMode}}{{.OpsCfg.OpsMode}}{{else}}auto{{end}}</td></tr>
+        <tr><th>Base path</th><td class="mono">{{if .OpsCfg.BasePath}}{{.OpsCfg.BasePath}}{{else}}—{{end}}</td></tr>
+        <tr><th>Secret header name</th><td class="mono">{{if .OpsCfg.SecretHeader}}{{.OpsCfg.SecretHeader}}{{else}}—{{end}}</td></tr>
+        <tr><th>Shared secret</th><td>{{if .OpsCfg.HasSecret}}set{{else}}not set{{end}}</td></tr>
+        <tr><th>Adapter</th><td class="mono">{{if .OpsCfg.Adapter}}{{.OpsCfg.Adapter}}{{else}}ops.v1{{end}}</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+  {{else}}
   <section class="panel">
     <form method="post" action="/apps/{{.Project}}/ops-config" class="stack" autocomplete="off">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
@@ -46,5 +62,6 @@
       <button type="submit">Save ops config</button>
     </form>
   </section>
+  {{end}}
 </main>
 {{template "bottom" .}}

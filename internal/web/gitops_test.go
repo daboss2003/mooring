@@ -94,7 +94,7 @@ func configureRepo(t *testing.T, e *testEnv, slug, sha string) gitstore.Config {
 		t.Fatal(err)
 	}
 	e.srv.gitStore.SetFetchResult(ctx, slug, sha, 1, "update_available")
-	cfg, ok, err := e.srv.gitStore.Get(slug)
+	cfg, ok, err := e.srv.gitStore.Get(context.Background(), slug)
 	if err != nil || !ok {
 		t.Fatalf("get repo cfg: %v ok=%v", err, ok)
 	}
@@ -273,7 +273,7 @@ func TestDeployReadsConfiguredMooringVariant(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.srv.gitStore.SetFetchResult(context.Background(), slug, sha, 1, "update_available")
-	cfg, _, _ := e.srv.gitStore.Get(slug)
+	cfg, _, _ := e.srv.gitStore.Get(context.Background(), slug)
 
 	_, _ = e.srv.deployRepoApp(context.Background(), cfg, sha, "manual", "operator", false, false, func(string) {})
 	cmp, rerr := os.ReadFile(appComposeFile(e.srv, slug))
@@ -303,7 +303,7 @@ func TestDeployMissingVariantFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.srv.gitStore.SetFetchResult(context.Background(), slug, sha, 1, "update_available")
-	cfg, _, _ := e.srv.gitStore.Get(slug)
+	cfg, _, _ := e.srv.gitStore.Get(context.Background(), slug)
 
 	_, err := e.srv.deployRepoApp(context.Background(), cfg, sha, "manual", "operator", false, false, func(string) {})
 	if err == nil || !strings.Contains(err.Error(), "missing") {
@@ -882,7 +882,7 @@ spec:
 		t.Fatal(err)
 	}
 	e.srv.gitStore.SetFetchResult(context.Background(), slug, sha, 1, "update_available")
-	cfg, _, _ := e.srv.gitStore.Get(slug)
+	cfg, _, _ := e.srv.gitStore.Get(context.Background(), slug)
 	_, err := e.srv.deployRepoApp(context.Background(), cfg, sha, "manual", "operator", false, false, func(string) {})
 	if err == nil || !strings.Contains(err.Error(), "cycle") {
 		t.Fatalf("want a depends_on cycle rejection, got %v", err)

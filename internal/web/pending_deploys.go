@@ -176,9 +176,20 @@ func (s *Server) startPendingDeploy() bool {
 			s.fetchAndMaybeDeploy(ctx, d.project, "webhook")
 			return
 		}
+		// A protected base gets no preview (createOrUpdatePreview refuses it too): skipped before anything is read,
+		// with its own line rather than a "preview deploy failed".
+		if s.cfg.IsProtectedProject(d.project) {
+			s.log.Warn("queued preview deploy not run: protected project", "project", d.project, "pr", d.pr)
+			return
+		}
 		// A preview: re-check that previews are still on for the base app (it may have changed while
-		// the entry waited).
-		if cfg, exists, _ := s.gitStore.Get(d.project); !exists || !cfg.PreviewEnabled {
+		// the entry waited). The gate is held: the read waits for the database at most its bound (heldRepo).
+		cfg, exists, err := s.heldRepo(ctx, d.project)
+		if err != nil {
+			s.log.Warn("queued preview deploy not run: the base app's repository settings could not be read", "project", d.project, "pr", d.pr, "err", err)
+			return
+		}
+		if !exists || !cfg.PreviewEnabled {
 			return
 		}
 		s.previewDeploy(ctx, d.project, d.pr)

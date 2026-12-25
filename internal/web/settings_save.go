@@ -278,6 +278,10 @@ func (s *Server) settingsCommit(r *http.Request, st *settingsState, newDoc []byt
 			return 0, settingsRefuse(http.StatusTooManyRequests, "Too many attempts. Try again later. Nothing was saved.")
 		case reauthReused:
 			return 0, settingsRefuse(http.StatusUnprocessableEntity, "%s Nothing was saved.", reauthCodeUsed)
+		case reauthUnavailable:
+			return 0, settingsRefuse(http.StatusServiceUnavailable, "Mooring could not check the sign-in lockout. Try again in a moment. Nothing was saved.")
+		case reauthBusy:
+			return 0, settingsRefuse(http.StatusServiceUnavailable, "The server is busy. Try again in a moment. Nothing was saved.")
 		default:
 			return 0, settingsRefuse(http.StatusForbidden, "The password or 2FA code is incorrect. Nothing was saved.")
 		}

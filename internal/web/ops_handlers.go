@@ -29,6 +29,16 @@ func (s *Server) handleOpsConfigGet(w http.ResponseWriter, r *http.Request) {
 // handleOpsConfigPost saves ops coordinates. The shared secret is write-only:
 // a blank field keeps the stored secret; "clear_secret" removes it.
 func (s *Server) handleOpsConfigPost(w http.ResponseWriter, r *http.Request) {
+	// Protected/managed projects are Mooring's own infrastructure: their ops settings (a base URL Mooring
+	// calls, a secret it sends) are never set from the dashboard, as their queue actions are never run.
+	if project := r.PathValue("project"); s.cfg.IsProtectedProject(project) {
+		_ = s.audit.Log(r.Context(), audit.Event{
+			Actor: sessionUser(r), IP: ClientIP(r.Context()).String(),
+			Action: "ops_config_set", Target: project, Outcome: audit.Deny, Level: audit.Security, Detail: "protected project",
+		})
+		http.Error(w, "protected project", http.StatusForbidden)
+		return
+	}
 	if s.opsStore == nil {
 		http.Error(w, "ops not available", http.StatusNotFound)
 		return
@@ -216,6 +226,7 @@ func (s *Server) renderOpsConfig(w http.ResponseWriter, r *http.Request, project
 		Project:   project,
 		OpsCfg:    cfg,
 		OpsStatus: status,
+		Protected: s.cfg.IsProtectedProject(project), // read-only: the save refuses it (handleOpsConfigPost)
 	})
 }
 

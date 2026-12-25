@@ -368,4 +368,4 @@ func TestMigration0041OnExistingDB(t *testing.T) {
 
 // dropAfter42 drops the tables of the mooring.db migrations after 0042, so a test can rewind the
 // schema to an older version (with its DELETE FROM schema_meta).
-const dropAfter42 = `DROP TABLE edge_blocks; DROP TABLE edge_block_refusals; DROP TABLE security_responses; DROP TABLE security_response_pause; ALTER TABLE app_routes DROP COLUMN http_plain; DROP TABLE settings_versions;`
+const dropAfter42 = `DROP TABLE edge_blocks; DROP TABLE edge_block_refusals; DROP TABLE security_responses; DROP TABLE security_response_pause; ALTER TABLE app_routes DROP COLUMN http_plain; DROP TABLE settings_versions; DROP TABLE edge_metrics; DROP TABLE edge_metrics_minutes;`

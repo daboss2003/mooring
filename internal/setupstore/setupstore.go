@@ -109,7 +109,7 @@ func (s *Store) RecordRunFinish(ctx context.Context, id int64, outcome string, e
 	if id == 0 {
 		return
 	}
-	_, _ = s.db.Exec(`UPDATE setup_runs SET outcome=?, exit_code=?, finished_at=? WHERE id=?`,
+	_, _ = s.db.ExecContext(ctx, `UPDATE setup_runs SET outcome=?, exit_code=?, finished_at=? WHERE id=?`,
 		outcome, exit, time.Now().Unix(), id)
 }
 

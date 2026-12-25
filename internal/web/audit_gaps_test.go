@@ -192,7 +192,7 @@ func TestLockoutEventOncePerArming(t *testing.T) {
 	if n := len(gapEvents(t, e.srv.db, "login_lockout")); n != 1 {
 		t.Fatalf("after %d failures from one address: %d lockout events, want 1", peerMaxFailures+3, n)
 	}
-	if !e.srv.locked(ctx, "198.51.100.1", "operator") {
+	if locked, err := e.srv.locked(ctx, "198.51.100.1", "operator"); !locked || err != nil {
 		t.Fatal("the address must be locked")
 	}
 
@@ -232,7 +232,7 @@ func TestLockoutEventOncePerArming(t *testing.T) {
 	if got := userRows(); len(got) != 2 {
 		t.Fatalf("re-arm after expiry: %d per-user lockout events, want 2", len(got))
 	}
-	if !e.srv.locked(ctx, "203.0.113.99", "operator") {
+	if locked, err := e.srv.locked(ctx, "203.0.113.99", "operator"); !locked || err != nil {
 		t.Error("the user must be locked again after the re-arm")
 	}
 }

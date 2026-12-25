@@ -65,13 +65,14 @@ func (c *Collector) Ingest(line []byte) {
 
 // IngestRecord records an ALREADY-PARSED access record — so a caller that also feeds the metrics
 // collector can json-parse each access-log line only once. Non-error responses (< 400) and requests
-// whose Host resolves to no route are dropped (never recorded against a service).
+// whose Host resolves to no route are dropped (never recorded against a service). An error through a
+// catch-all route is recorded under the route's own *.apex name, so its tenant names are one route.
 func (c *Collector) IngestRecord(rec edgemetrics.AccessRecord) {
 	if rec.Status < 400 {
 		return
 	}
-	host := strings.ToLower(strings.TrimSpace(rec.Host)) // normalize: a case-variant Host is one route
-	key, prefix, ok := c.idx.LookupRoute(host, rec.Path)
+	// host is the route's: the normalized Host (a case-variant Host is one route), or a catch-all's *.apex.
+	key, host, prefix, ok := c.idx.LookupRouteHost(strings.ToLower(strings.TrimSpace(rec.Host)), rec.Path)
 	if !ok {
 		return // no route serves this host — unattributed (e.g. a bogus-Host 404)
 	}

@@ -9,21 +9,72 @@ See also: [Errors](./errors.md) · [Scaling and self-healing](./scaling-and-self
 
 ## Trend charts
 
-The **Trends** section shows three charts, refreshed in place:
+The **Trends** section shows five charts for the last hour, 24 hours or 7 days. Pick the range in the
+**Range** list; the page address keeps it (`?range=1h`, `24h` or `7d`). Each chart has at most 240
+points.
 
-- **CPU** — CPU use over time (%).
-- **Memory** — memory use over time.
-- **Edge errors** — 4xx/5xx responses the managed edge returned for the service, in 5-minute buckets.
+| Chart | Shows | One point covers (1h / 24h / 7d) |
+|---|---|---|
+| **CPU** | CPU use (%) | 20 seconds / 6 minutes / 42 minutes |
+| **Memory** | Memory use | 20 seconds / 6 minutes / 42 minutes |
+| **Requests/s** | Requests per second at the managed edge | 1 / 6 / 42 minutes |
+| **p95 latency** | 95th-percentile request time at the edge (ms) | 1 / 6 / 42 minutes |
+| **Edge errors/min** | 4xx and 5xx responses the edge returned, per minute | 1 / 6 / 42 minutes |
 
-Hover a chart to read the value at a point in time. For a scaled service, CPU and memory are the
-average across its running copies.
+A CPU and memory point covers at least two `monitor.poll_interval`s. Hover a chart to read the value
+at a point in time. The number above a chart is its newest point. The charts refresh every 10 seconds
+(1h), every minute (24h) or every 5 minutes (7d). They do not refresh while the browser tab is hidden
+or the browser window is not focused, and refresh at once when it is focused again.
+
+Requests/s and edge errors per minute count only the point's measured minutes (below), so the newest
+point, which is still filling, and a point with unmeasured minutes read at the same scale as a complete
+one. p95 latency and the request and error counts include every minute. A rate under 0.01/s is shown
+with two significant digits (`0.0042/s`).
+
+A minute is written a few seconds after it ends. On every range (1h, 24h and 7d), when the newest
+point of a request chart has no measured minute, the number above the chart shows the point before it;
+if that point has none either, it shows `—`. On the 1h range this happens for a few seconds after each
+minute, until the minute that just ended is written.
 
 Data sources:
 
-- **CPU and memory** come from the per-container metrics Mooring records for the Overview, retained
-  for `monitor.metrics_retention` (default 7 days).
-- **Edge errors** come from the same edge error log as the [Errors tab](./errors.md), so the series
-  covers the last 24 hours. A service not fronted by the managed edge shows a flat zero.
+- **CPU and memory** come from the per-container metrics Mooring records for the Overview. For a
+  scaled service they are the average across its running copies. A point with no sample from a
+  running copy is a gap.
+- **Requests, p95 latency and edge errors** are counted per minute from the managed edge's access
+  log and stored in Mooring's database. Request history starts with Mooring 0.40.0.
+- WebSocket and event-stream (`text/event-stream`) requests are counted when the connection closes
+  and are not included in latency. A point with only such requests has no p95 and reads
+  **counted, not timed**.
+- Requests through a [catch-all route](./edge-certificates.md#catch-all-routes) count for the
+  route's service while the edge serves the route (its base domain has `dns01` and
+  `catch_all: true`).
+- The edge's own `http://` to `https://` redirects and the `403` answers to
+  [blocked addresses](./edge-and-tls.md#requests-from-blocked-addresses) are not counted.
+- Mooring checks the access log when it starts and 2 seconds after each minute. A minute is measured
+  only when a check at or before the minute's start found the log on, every check from then until the
+  first check that started after the minute ended found it on, and no two checks in a row were more
+  than 75 seconds apart. Other minutes are gaps:
+  - minutes when Mooring was not running or the access log was off;
+  - the minutes in which Mooring started or stopped or the access log was turned on or off. After the
+    log is turned on, the first measured minute can start up to 2 minutes later;
+  - minutes between two checks more than 75 seconds apart, for example while Mooring was paused or
+    short of CPU, or after the system clock was set forward;
+  - after the system clock is set back: a minute that holds requests from before and after the
+    change, and every minute until the clock is past the time of the last check before the change.
+    The first measured minute after that can start up to 2 minutes later. A change of less than a
+    second is not always noticed.
+- Both are kept for `monitor.metrics_retention` (default 7 days).
+
+When the service's requests are not being recorded, the page says why above the charts. The request
+charts still show the minutes recorded before, for example before the access log was turned off or a
+route was removed.
+
+| Message | When |
+|---|---|
+| Request history needs Mooring's managed edge: … | `edge.mode: external`, or Mooring could not take over the edge on this server (the reason follows). |
+| This service has no enabled HTTP route on the edge. | The service has no enabled route. A catch-all route counts only while the edge serves it (its base domain has `dns01` and `catch_all: true`). A route the edge does not serve also doesn't count: one on the dashboard hostname, or one whose `ca` is not in `edge.cas`. Traffic through an L4 port is not logged. |
+| The edge access log is off, so requests are not recorded. | `server.route_error_log_enabled: false`, security logs are not collecting, and no scaling policy uses `source: edge`. While the scaling policies can't be read from the database, the access log keeps the setting it had. |
 
 No configuration is required; the charts appear on every service page.
 
@@ -74,6 +125,8 @@ second, lines read back included; lines beyond that are dropped and replaced wit
 For comparison, the live **View logs** tail shows roughly the last 300 lines from Docker and then
 streams new ones, but retains nothing — close it and it's gone. Log history is the retained,
 searchable copy.
+
+The live log stream sends a `: ping` comment after 20 seconds without output.
 
 ## Retention
 

@@ -659,6 +659,10 @@ Renewal:
   `INFO`, with `app=<app>`). The next hourly check copies them.
 - A service the operator stopped is not recreated. A service that only runs scheduled tasks is not
   recreated; it reads the new files at its next run.
+- When the stopped services can't be read from the database, the app's certificates are copied but
+  none of its services is recreated. The log has
+  `cert-renew: renewed certificate not applied: the held services can't be read; the next check retries`
+  (level `WARN`, with `app=<app>`). The next hourly check recreates them.
 - Self-healing does not act on the service while it is recreated.
 - Each binding is copied on its own. A binding that is not copied is logged at level `WARN` as
   `cert-renew: a cert binding was not copied` and raises the `cert_binding_not_copied` alert; its

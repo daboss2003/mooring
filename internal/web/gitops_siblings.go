@@ -118,13 +118,19 @@ func (s *Server) handleAddDefinition(w http.ResponseWriter, r *http.Request) {
 		s.renderConnectError(w, r, "that definition is no longer pending — refresh the Apps page and try again")
 		return
 	}
-	// Already an app (raced with another add / an earlier connect)? Open it, don't clobber.
-	if _, exists, _ := s.gitStore.Get(pa.Slug); exists {
+	// Already an app (raced with another add / an earlier connect)? Open it, don't clobber. Unknown (a failed
+	// read)? Save nothing.
+	exists, err := s.appNameTaken(r.Context(), pa.Slug)
+	if err != nil {
+		s.renderConnectError(w, r, err.Error())
+		return
+	}
+	if exists {
 		http.Redirect(w, r, "/apps/"+pa.Slug+"/git", http.StatusSeeOther)
 		return
 	}
 	// Reuse the sibling repo's stored credentials (same repo as an existing app).
-	creds, err := s.gitStore.Creds(pa.SourceProject)
+	creds, err := s.gitStore.Creds(r.Context(), pa.SourceProject)
 	if err != nil {
 		s.renderConnectError(w, r, "could not load the repository credentials")
 		return

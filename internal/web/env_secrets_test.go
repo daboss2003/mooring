@@ -37,7 +37,7 @@ func TestDeployFailsOnMissingEnvSecret(t *testing.T) {
 	if _, serr := os.Stat(appComposeFile(e.srv, slug)); !os.IsNotExist(serr) {
 		t.Errorf("the deploy wrote the compose file before failing on the missing secret: %v", serr)
 	}
-	if c, _, _ := e.srv.gitStore.Get(slug); c.UpdateState != "update_blocked" {
+	if c, _, _ := e.srv.gitStore.Get(context.Background(), slug); c.UpdateState != "update_blocked" {
 		t.Errorf("update state = %q, want update_blocked", c.UpdateState)
 	}
 }
@@ -49,7 +49,7 @@ func TestCheckEnvSecretsListsEveryMissingRef(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = e.srv.checkEnvSecrets("shop", d, func(string) {})
+	err = e.srv.checkEnvSecrets(context.Background(), "shop", d, func(string) {})
 	if err == nil || !strings.Contains(err.Error(), `env DB_PASSWORD: secret "DB_PASSWORD"`) || !strings.Contains(err.Error(), `env SENTRY: secret "SENTRY_DSN"`) {
 		t.Fatalf("want both missing refs named, got %v", err)
 	}
@@ -67,7 +67,7 @@ func TestCheckEnvSecretsOptionalAndEmptyPass(t *testing.T) {
 		t.Fatal(err)
 	}
 	var lines []string
-	if err := e.srv.checkEnvSecrets("shop", d, func(l string) { lines = append(lines, l) }); err != nil {
+	if err := e.srv.checkEnvSecrets(context.Background(), "shop", d, func(l string) { lines = append(lines, l) }); err != nil {
 		t.Fatalf("an empty-but-set secret and an optional missing one must pass, got %v", err)
 	}
 	if len(lines) != 0 {
@@ -95,14 +95,14 @@ func TestCheckEnvSecretsPreviewWarnsAndContinues(t *testing.T) {
 		t.Fatal(err)
 	}
 	var lines []string
-	if err := e.srv.checkEnvSecrets("shop-pr-3", d, func(l string) { lines = append(lines, l) }); err != nil {
+	if err := e.srv.checkEnvSecrets(context.Background(), "shop-pr-3", d, func(l string) { lines = append(lines, l) }); err != nil {
 		t.Fatalf("a preview must not fail on a missing secret, got %v", err)
 	}
 	if len(lines) != 1 || !strings.HasPrefix(lines[0], "warning: ") || !strings.Contains(lines[0], `env DB_PASSWORD: secret "DB_PASSWORD"`) {
 		t.Fatalf("want one warning line naming the ref, got %v", lines)
 	}
 	// The base app itself is a normal deploy: it still fails.
-	if err := e.srv.checkEnvSecrets("shop", d, func(string) {}); err == nil {
+	if err := e.srv.checkEnvSecrets(context.Background(), "shop", d, func(string) {}); err == nil {
 		t.Fatal("the base app must still fail on the missing secret")
 	}
 }

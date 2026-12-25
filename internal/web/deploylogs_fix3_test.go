@@ -622,7 +622,7 @@ func TestDeployAuditWriteIsBounded(t *testing.T) {
 	})
 	t.Run("API deploy", func(t *testing.T) {
 		e, sha, alogs, release := setup(t)
-		cfg, _, _ := e.srv.gitStore.Get("shop")
+		cfg, _, _ := e.srv.gitStore.Get(context.Background(), "shop")
 		run(t, release, alogs, "git_deploy", func() {
 			e.srv.runAPIDeploy(context.Background(), cfg, sha, "api:tok-1", "198.51.100.7")
 		})

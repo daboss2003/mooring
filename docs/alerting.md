@@ -443,3 +443,21 @@ also on the **Incidents** page.
 | **silence 1h** | Drops the alert's notifications that are waiting to be sent and every notification it raises in the next hour, also when it resolves and fires again in that hour. |
 
 Needs the `deployer` or `owner` role.
+
+## When an app is deleted
+
+[Deleting an app](./gitops.md#delete-an-app) removes its alerts, sent or not:
+
+- The rules whose **Scope** is the app, with their alerts.
+- The alerts of the other rules on the app's services (target `<app>/<service>`).
+- The built-in alerts about one of its services (target `<app>/<service>`): self-healing,
+  `scale_refused_no_capacity`, `route_error_rate`, `image_update_available`, and the
+  `security_detection` alerts of a service's [ops alerts](./app-ops-interface.md#alerts).
+- The built-in alerts about the app (target `<app>`): `deploy_problems`, `edge_unroutable`,
+  `edge_route_not_served`, `cert_binding_not_copied`, `scheduled_task`, `scheduled_task_skipped`,
+  `image_vulnerabilities`, and the `security_detection` alerts of the app-level ops alerts.
+
+Every other built-in alert is kept, also when its target is the app's name. An app named
+`backups`, `settings`, `security-logs`, `blocklist`, `respond`, `caddy`, `nginx-l4`, `disk`,
+`mooring` or `host` is deleted without Mooring's alerts of that target. An app named `host` is
+deleted without the alerts of the `host_` rules.

@@ -74,7 +74,12 @@ type Meta struct {
 	Error    string    `json:"error,omitempty"`   // the failure, masked (OutcomeFailed)
 	Lines    int       `json:"lines"`             // lines in the file, the left-out line and the final line excluded
 	LeftOut  int       `json:"left_out,omitempty"`
-	Bytes    int64     `json:"bytes"` // size of the .log file
+	// HeadLines and HeadBytes are written once a line went to the tail: the lines in the head (header excluded)
+	// and the size of the file then, header included. HeadBytes 0 = no line went to the tail (or a log written
+	// before Mooring recorded them).
+	HeadLines int   `json:"head_lines,omitempty"`
+	HeadBytes int64 `json:"head_bytes,omitempty"`
+	Bytes     int64 `json:"bytes"` // size of the .log file
 }
 
 // Unfinished reports whether m's deploy has not finished: it is running, or Mooring stopped during it.
@@ -181,18 +186,9 @@ func (s *Store) List(app string) ([]Meta, error) {
 // Open returns the log id of app and its sidecar; the caller closes the reader. ErrNotFound when app or id
 // has no log.
 func (s *Store) Open(app string, id int64) (Meta, io.ReadCloser, error) {
-	if !ValidApp(app) {
-		return Meta{}, nil, badApp(app)
-	}
-	if id <= 0 {
-		return Meta{}, nil, ErrNotFound
-	}
-	f, err := safefs.Open(s.root, rel(app, id, extLog))
+	f, err := s.openLog(app, id)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return Meta{}, nil, ErrNotFound
-		}
-		return Meta{}, nil, s.fsError(err)
+		return Meta{}, nil, err
 	}
 	fi, err := f.Stat()
 	if err != nil {
@@ -200,6 +196,25 @@ func (s *Store) Open(app string, id int64) (Meta, io.ReadCloser, error) {
 		return Meta{}, nil, fmt.Errorf("deploy logs: %w", err)
 	}
 	return s.readMeta(app, id, fi.Size()), f, nil
+}
+
+// openLog opens the .log of log id of app for reading (a link or anything but a regular file at the name, or
+// on the way, is refused). ErrNotFound when app or id has no log.
+func (s *Store) openLog(app string, id int64) (*os.File, error) {
+	if !ValidApp(app) {
+		return nil, badApp(app)
+	}
+	if id <= 0 {
+		return nil, ErrNotFound
+	}
+	f, err := safefs.Open(s.root, rel(app, id, extLog))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, s.fsError(err)
+	}
+	return f, nil
 }
 
 // RemoveApp removes app's folder and every log in it; no folder is not an error.
@@ -249,7 +264,8 @@ var (
 func (l *Log) ID() int64 { return l.id }
 
 // Line masks line, cuts it at MaxLineBytes, and writes it (while the log is within HeadBytes) or keeps it
-// among the last TailBytes of lines. Safe for concurrent use. After Finish it does nothing.
+// among the last TailBytes of lines. The first line kept for the tail also records the head in the sidecar
+// (Meta.HeadLines, HeadBytes). Safe for concurrent use. After Finish it does nothing.
 func (l *Log) Line(line string) {
 	if l.mask != nil {
 		line = l.mask(line)
@@ -266,7 +282,18 @@ func (l *Log) Line(line string) {
 		}
 		return
 	}
-	l.tailing = true
+	if !l.tailing {
+		l.tailing = true
+		// The head is closed: the sidecar says where, so a Follower reads no further until Finish numbers what
+		// follows. Finish keeps these fields.
+		l.meta.HeadLines, l.meta.HeadBytes = l.lines, l.written
+		if err := l.store.writeMeta(l.meta); err != nil {
+			// The first error stops the writing: the file stays the head alone (Finish writes no tail), so no
+			// reader ever finds a byte past HeadBytes it can't number.
+			l.err = err
+			return
+		}
+	}
 	l.keepLocked(line)
 }
 

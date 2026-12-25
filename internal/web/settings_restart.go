@@ -18,10 +18,10 @@ import (
 
 const settingsRestartTimeout = 30 * time.Second
 
-// restartBlockers names the work a restart now would cut short: deploys and app deletes (their
-// marks), what holds the deploy slot (a deploy, a git fetch, a rollback, an app delete), the apps
-// whose containers an operation is stopping and starting on purpose (the expected_down lease), and
-// a settings save or restore.
+// restartBlockers names the work a restart now would cut short: deploys, app deletes and setup runs
+// (their marks; a setup run from beginSetupRun to endSetupRun, its script and its save included), what
+// holds the deploy slot (a deploy, a git fetch, a rollback, an app delete), the apps whose containers an
+// operation is stopping and starting on purpose (the expected_down lease), and a settings save or restore.
 func (s *Server) restartBlockers() []string {
 	var out []string
 	add := func(what string) {
@@ -36,6 +36,12 @@ func (s *Server) restartBlockers() []string {
 		}
 		if held[deleteMarkID] > 0 {
 			add("the delete of " + slug)
+		}
+		for k := range held {
+			if strings.HasPrefix(k, setupRunMarkPrefix) {
+				add("a setup run of " + slug)
+				break
+			}
 		}
 	}
 	s.heldDownMu.Unlock()
@@ -117,6 +123,12 @@ func (s *Server) handleSettingsRestart(w http.ResponseWriter, r *http.Request) {
 		return
 	case reauthReused:
 		s.settingsRestartRefused(w, r, http.StatusUnprocessableEntity, reauthCodeUsed+" Mooring was not restarted.")
+		return
+	case reauthUnavailable:
+		s.settingsRestartRefused(w, r, http.StatusServiceUnavailable, "Mooring could not check the sign-in lockout. Try again in a moment. Mooring was not restarted.")
+		return
+	case reauthBusy:
+		s.settingsRestartRefused(w, r, http.StatusServiceUnavailable, "The server is busy. Try again in a moment. Mooring was not restarted.")
 		return
 	default:
 		s.settingsRestartRefused(w, r, http.StatusForbidden, "The password or 2FA code is incorrect. Mooring was not restarted.")

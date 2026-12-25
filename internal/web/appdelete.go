@@ -2,15 +2,19 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/daboss2003/mooring/internal/audit"
 	"github.com/daboss2003/mooring/internal/crypto"
 	"github.com/daboss2003/mooring/internal/deploylog"
+	"github.com/daboss2003/mooring/internal/dockerexec"
 )
 
 // dockerDownAcquireTimeout bounds how long a delete waits for the shared git/deploy
@@ -18,6 +22,42 @@ import (
 // if a long deploy still holds it, the delete refuses (nothing deleted) so it can never
 // proceed to wipe records while the containers are still up.
 const dockerDownAcquireTimeout = 45 * time.Second
+
+// appTeardownTimeout bounds an app delete's work (teardownApp, and the provisioned app's delete), its waits for the
+// deploy gate and for a setup run's save included. A var so that a test can shorten it.
+var appTeardownTimeout = 5 * time.Minute
+
+// deleteAnswerSlack is what a delete page's answer has after the delete's own bounds: as long as the server's
+// WriteTimeout gives any other page.
+const deleteAnswerSlack = time.Minute
+
+// extendDeleteDeadline moves the write deadline of a delete page's answer past what the delete can take: its work
+// (appTeardownTimeout), then its audit entry (lifecycleAfterWait), plus deleteAnswerSlack. The server's WriteTimeout
+// (60 s) would otherwise end the connection first, and the browser would get an empty reply instead of the 409 or
+// the redirect. A delete page calls it first, before its checks wait for the database (each check at most
+// lifecycleAfterWait, all of them less than this deadline), and again when its work begins.
+func extendDeleteDeadline(w http.ResponseWriter) {
+	// Intentional: an error is ignored: a writer that takes no deadline has none to extend, and the delete runs
+	// either way.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(appTeardownTimeout + lifecycleAfterWait + deleteAnswerSlack))
+}
+
+// deleteLookupRefusal is a delete page's answer (503) when it could not read whether slug is an app.
+func deleteLookupRefusal(slug string) string {
+	return fmt.Sprintf("could not check whether %q is an app (Mooring's database could not be read) — nothing was deleted; try again", slug)
+}
+
+// deleteReauthLate is the app delete's answer (503) when its re-authentication did not end within its bound.
+const deleteReauthLate = "Mooring's database did not answer in time — app not deleted; try again"
+
+// deleteReauthUnavailable is the app delete's answer (503) when its re-authentication could not read the sign-in
+// lockout or count the attempt toward it (nothing was checked), or could not record the use of a right 2FA code
+// (reauthUnavailable).
+const deleteReauthUnavailable = "Mooring's database could not be read or written — app not deleted; try again"
+
+// deleteReauthBusy is the app delete's answer (503) when its password was not checked because the verify gate
+// stayed full (reauthBusy): not counted toward the sign-in lockout.
+const deleteReauthBusy = "server busy — app not deleted; try again"
 
 // handleAppDelete permanently removes an app. It is the most destructive operator
 // action, so beyond auth+CSRF it requires: the project must not be protected, the write
@@ -31,9 +71,14 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("project")
 	actor := sessionUser(r)
 	peer := ClientIP(r.Context()).String()
+	// First: every check below waits for the database (at most lifecycleAfterWait each), and its refusal must still
+	// reach the browser.
+	extendDeleteDeadline(w)
 
 	if s.cfg.IsProtectedProject(slug) {
-		_ = s.audit.Log(r.Context(), audit.Event{Actor: actor, IP: peer, Action: "app_delete", Target: slug, Outcome: audit.Deny, Level: audit.Security, Detail: "protected project"})
+		pctx, cancel := afterAction(r.Context())
+		_ = s.audit.Log(pctx, audit.Event{Actor: actor, IP: peer, Action: "app_delete", Target: slug, Outcome: audit.Deny, Level: audit.Security, Detail: "protected project"})
+		cancel()
 		http.Error(w, "protected project", http.StatusForbidden)
 		return
 	}
@@ -41,7 +86,15 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if !s.appExists(slug) {
+	lctx, cancelLookup := afterAction(r.Context())
+	exists, lerr := s.appExists(lctx, slug)
+	cancelLookup()
+	switch {
+	case !exists && lerr != nil:
+		s.log.Warn("app delete: could not read whether the app exists; nothing was deleted", "project", slug, "err", lerr.Error())
+		http.Error(w, deleteLookupRefusal(slug), http.StatusServiceUnavailable)
+		return
+	case !exists:
 		http.Error(w, "app not found", http.StatusNotFound)
 		return
 	}
@@ -54,8 +107,24 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Re-authenticate, behind the SAME lockout as login (a failed delete attempt counts
-	// toward it, so this endpoint can't be used to brute-force the password).
-	switch s.reauth(r, "app_delete", slug, false) {
+	// toward it, so this endpoint can't be used to brute-force the password). It has lifecycleAfterWait in all;
+	// what it records after the check (the lockout, its audit entry) waits up to lifecycleAfterWait each on a context
+	// of its own (afterAction), so the answer can come later. None of it depends on the browser staying.
+	rctx, cancelReauth := afterAction(r.Context())
+	result := s.reauth(r.WithContext(rctx), "app_delete", slug, false)
+	late := rctx.Err() != nil
+	cancelReauth()
+	if late {
+		// Intentional: refused whatever reauth returned. Past its bound, what it writes after the check (the lock's
+		// arming, the counters' clearing, the 2FA code's use) may not have reached the database: an answer about the
+		// password then would be one the lockout may not have seen in full.
+		actx, cancel := afterAction(r.Context())
+		_ = s.audit.Log(actx, audit.Event{Actor: actor, IP: peer, Action: "app_delete", Target: slug, Outcome: audit.Deny, Level: audit.Security, Detail: "re-auth not completed: " + recordLate})
+		cancel()
+		http.Error(w, deleteReauthLate, http.StatusServiceUnavailable)
+		return
+	}
+	switch result {
 	case reauthOK:
 	case reauthLocked:
 		http.Error(w, "too many attempts — try again later", http.StatusTooManyRequests)
@@ -63,15 +132,26 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 	case reauthReused:
 		http.Error(w, reauthCodeUsed+" App not deleted.", http.StatusUnprocessableEntity)
 		return
+	case reauthUnavailable:
+		http.Error(w, deleteReauthUnavailable, http.StatusServiceUnavailable)
+		return
+	case reauthBusy:
+		http.Error(w, deleteReauthBusy, http.StatusServiceUnavailable)
+		return
 	default:
 		http.Error(w, "password or 2FA code incorrect — app not deleted", http.StatusForbidden)
 		return
 	}
 
+	// Again: from here, the teardown's own bound.
+	extendDeleteDeadline(w)
 	gateErr, errs := s.teardownApp(r.Context(), slug)
+	// The audit entry waits for the database at most lifecycleAfterWait (afterAction), within the deadline above.
+	actx, cancel := afterAction(r.Context())
+	defer cancel()
 	if gateErr != nil {
 		// Nothing was deleted — the app is intact; the operator can retry.
-		_ = s.audit.Log(r.Context(), audit.Event{Actor: actor, IP: peer, Action: "app_delete", Target: slug, Outcome: audit.Deny, Level: audit.Security, Detail: "aborted before teardown: " + gateErr.Error()})
+		_ = s.audit.Log(actx, audit.Event{Actor: actor, IP: peer, Action: "app_delete", Target: slug, Outcome: audit.Deny, Level: audit.Security, Detail: "aborted before teardown: " + gateErr.Error()})
 		http.Error(w, gateErr.Error(), http.StatusConflict)
 		return
 	}
@@ -80,50 +160,85 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 		outcome, detail = audit.Error, fmt.Sprintf("%d teardown error(s) after containers were removed; first: %v", len(errs), errs[0])
 		s.log.Warn("app delete completed with errors", "project", slug, "errors", len(errs), "first", errs[0])
 	}
-	_ = s.audit.Log(r.Context(), audit.Event{Actor: actor, IP: peer, Action: "app_delete", Target: slug, Outcome: outcome, Level: audit.Security, Detail: detail})
+	_ = s.audit.Log(actx, audit.Event{Actor: actor, IP: peer, Action: "app_delete", Target: slug, Outcome: outcome, Level: audit.Security, Detail: detail})
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-// appExists reports whether the slug names any app Mooring knows about (repo-backed,
-// provisioned, or currently running in the snapshot).
-func (s *Server) appExists(slug string) bool {
+// deleteDownJob is a delete's `down` call for slug (downJob): with its compose file when it has one, else by project
+// name alone. Intentional: also by project name when the app's run dir does not exist. docker runs in that directory
+// (the job's project directory), which it cannot enter then: the `down` would fail every time, and the delete with it.
+// But only when none of the app's containers, in any state, mounts anything from that folder: a run dir that is
+// missing while containers mount files from it is a disk that is not mounted, and the delete would remove the app and
+// its records while its files are elsewhere. Then, and when the containers can't be read (fail closed), the error is
+// the delete's refusal: nothing was deleted.
+func (s *Server) deleteDownJob(ctx context.Context, slug string, action ...string) (dockerexec.Job, error) {
+	job := s.downJob(slug, action...)
+	runDir := filepath.Clean(s.appRunDir(slug))
+	if _, err := os.Stat(runDir); !errors.Is(err, fs.ErrNotExist) {
+		return job, nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, startGuardTimeout)
+	defer cancel()
+	users, err := s.appContainers(cctx, slug)
+	if err != nil {
+		return dockerexec.Job{}, fmt.Errorf("the app's run folder is missing (%s), and its containers can't be checked for files they mount from it (%v) — nothing was deleted; delete again once Mooring can read the app's containers", runDir, err)
+	}
+	for _, u := range users {
+		for _, b := range u.binds {
+			if inRoot(runDir, b.src) {
+				return dockerexec.Job{}, fmt.Errorf("the app's run folder is missing (%s), but its containers mount files from it — nothing was deleted; check that the disk holding %s is mounted, then delete again", runDir, s.appsRoot())
+			}
+		}
+	}
+	return byNameJob(slug, action...), nil
+}
+
+// appExists reports whether the slug names any app Mooring knows about (repo-backed, provisioned, or currently
+// running in the snapshot), its reads waiting for the database at most until ctx ends. An app found by any of them is
+// found (nil error), whatever the others returned; otherwise the error is that of each read that failed, joined.
+func (s *Server) appExists(ctx context.Context, slug string) (bool, error) {
+	var errs []error
 	if s.gitStore != nil {
-		if _, ok, _ := s.gitStore.Get(slug); ok {
-			return true
+		_, ok, err := s.gitStore.Get(ctx, slug)
+		if ok {
+			return true, nil
 		}
+		errs = append(errs, err)
 	}
-	if s.provStore != nil {
-		if _, ok, _ := s.provStore.Get(slug); ok {
-			return true
-		}
+	ok, err := s.provisionedLookup(ctx, slug)
+	if ok {
+		return true, nil
 	}
+	errs = append(errs, err)
 	if snap := s.snapshot(); snap != nil && snap.AppByProject(slug) != nil {
-		return true
+		return true, nil
 	}
-	return false
+	return false, errors.Join(errs...)
 }
 
 // verifyOperatorPassword checks a re-entered password against the configured hash,
-// behind the same bounded argon2id gate login uses (so it can't be used to OOM a box).
-func (s *Server) verifyOperatorPassword(ctx context.Context, username, password string) bool {
+// behind the same bounded argon2id gate login uses (so it can't be used to OOM a box). checked is
+// false when the password was not checked: the gate stayed full for 2 s, or ctx ended while waiting
+// for it. An empty password and an unknown user are checked, wrong ones.
+func (s *Server) verifyOperatorPassword(ctx context.Context, username, password string) (ok, checked bool) {
 	if password == "" {
-		return false
+		return false, true
 	}
 	sec := s.security()
-	u, ok := sec.user(username)
-	if !ok {
-		return false
+	u, found := sec.user(username)
+	if !found {
+		return false, true
 	}
 	select {
 	case s.verifySem <- struct{}{}:
 	case <-time.After(2 * time.Second):
-		return false
+		return false, false
 	case <-ctx.Done():
-		return false
+		return false, false
 	}
 	pwOK, _ := crypto.VerifyPassword(u.passwordHash, []byte(password))
 	<-s.verifySem
-	return pwOK
+	return pwOK, true
 }
 
 // deleteMarkID is the entry of s.heldDown that marks an app delete running (deleteRunning).
@@ -131,8 +246,24 @@ func (s *Server) verifyOperatorPassword(ctx context.Context, username, password 
 // hex), so the start guard, which asks heldDownByDeploy only about container ids, never sees it.
 const deleteMarkID = "(delete)"
 
-// markDelete marks slug as being deleted, until endDeleteMark (teardownApp).
-func (s *Server) markDelete(slug string) { s.holdDown(slug, deleteMarkID) }
+// markDelete marks slug as being deleted, until endDeleteMark (teardownApp), and records, for each setup run of
+// slug in progress (beginSetupRun), that a delete was marked while it ran: none of them saves anything its script
+// produced (beginCapture), also once this delete has ended.
+func (s *Server) markDelete(slug string) {
+	s.heldDownMu.Lock()
+	defer s.heldDownMu.Unlock()
+	held := s.heldDownOf(slug)
+	held[deleteMarkID]++
+	var runs []string
+	for k := range held {
+		if strings.HasPrefix(k, setupRunMarkPrefix) {
+			runs = append(runs, k)
+		}
+	}
+	for _, run := range runs {
+		held[setupGoneKey(run)] = 1
+	}
+}
 
 // endDeleteMark ends a mark markDelete set.
 func (s *Server) endDeleteMark(slug string) { s.endHoldDown(slug, []string{deleteMarkID}) }
@@ -141,12 +272,47 @@ func (s *Server) endDeleteMark(slug string) { s.endHoldDown(slug, []string{delet
 // start, restart or redeploy is refused meanwhile (lifecycleBlock).
 func (s *Server) deleteRunning(slug string) bool { return s.heldDownByDeploy(slug, deleteMarkID) }
 
+// heldDownOf is slug's entry of s.heldDown, made when there is none. The caller holds heldDownMu.
+func (s *Server) heldDownOf(slug string) map[string]int {
+	if s.heldDown == nil {
+		s.heldDown = map[string]map[string]int{}
+	}
+	if s.heldDown[slug] == nil {
+		s.heldDown[slug] = map[string]int{}
+	}
+	return s.heldDown[slug]
+}
+
+// captureWaitPoll is how often a delete looks again whether a setup run of the app still saves its captured
+// outputs (waitCaptures).
+const captureWaitPoll = 10 * time.Millisecond
+
+// waitCaptures waits, for a delete of slug that has marked itself (markDelete), until no setup run of slug saves
+// what its script produced (beginCapture): none begins from the mark on, and one that began before would write the
+// run dir or the env store after the delete removed them. A capture waits for the database at most
+// lifecycleAfterWait (captureSetupOutputs), so this waits at most twice that; past it, or once ctx ends, it returns
+// the delete's refusal (nothing was deleted).
+func (s *Server) waitCaptures(ctx context.Context, slug string) error {
+	wctx, cancel := context.WithTimeout(ctx, 2*lifecycleAfterWait)
+	defer cancel()
+	for s.heldDownByDeploy(slug, captureMarkID) {
+		select {
+		case <-wctx.Done():
+			return fmt.Errorf("a setup run of %q is still saving what its script produced — nothing was deleted; try again in a moment", slug)
+		case <-time.After(captureWaitPoll):
+		}
+	}
+	return nil
+}
+
 // teardownApp removes EVERYTHING an app owns. It returns (gateErr, errs):
 //   - gateErr != nil means the GATE failed — the containers could not be stopped
-//     (busy lock or `down` error) — so NOTHING destructive ran; the app is intact and
-//     the caller should report failure and let the operator retry.
-//   - gateErr == nil means containers/volumes are gone and the rest ran best-effort;
-//     errs holds any non-fatal cleanup failures (e.g. a leftover DB row). Identity rows
+//     (busy lock, a setup run of the app still saving its captured outputs, a missing
+//     run dir the app's containers mount files from (deleteDownJob), or `down` error)
+//     — so NOTHING destructive ran; the app is intact and the caller should report
+//     failure and let the operator retry.
+//   - gateErr == nil means containers/volumes are gone and the rest ran best-effort
+//     (removeAppData); errs holds any non-fatal cleanup failures (e.g. a leftover DB row). Identity rows
 //     (git config / provision registry) are deleted LAST so a mid-teardown failure
 //     still leaves the app discoverable for an idempotent retry.
 //
@@ -157,7 +323,7 @@ func (s *Server) teardownApp(ctx context.Context, slug string) (error, []error) 
 	// cancelled, the exec wrapper SIGKILLs `docker compose down` partway (some containers removed, some
 	// not) AND the destructive record deletes below run on a cancelled context — leaving the app
 	// half-deleted. Detaching lets the whole teardown finish or fail cleanly as a unit.
-	ctx, cancelAll := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+	ctx, cancelAll := context.WithTimeout(context.WithoutCancel(ctx), appTeardownTimeout)
 	defer cancelAll()
 
 	// Hold the shared git/deploy slot for the WHOLE teardown (bounded blocking acquire,
@@ -177,6 +343,10 @@ func (s *Server) teardownApp(ctx context.Context, slug string) (error, []error) 
 	// that would keep running unmanaged once the records below are gone.
 	s.markDelete(slug)
 	defer s.endDeleteMark(slug)
+	// A setup run's save of what its script produced, begun before the mark, ends before anything is removed.
+	if err := s.waitCaptures(ctx, slug); err != nil {
+		return err, nil
+	}
 	defer s.beginForeground()()
 	// Suspend self-heal and the autoscaler for the app until the teardown is over: a snapshot taken
 	// mid-`down` (some services gone, others still running) would otherwise read as copies to restore.
@@ -187,13 +357,24 @@ func (s *Server) teardownApp(ctx context.Context, slug string) (error, []error) 
 	// must SUCCEED before any irreversible deletion — a skipped/failed `down` would
 	// orphan live containers + data volumes while we wipe the records that track them.
 	if s.runner != nil {
-		// The app's compose file when it has one, else the project name alone (downJob).
-		job := s.downJob(slug, "down", "--volumes", "--remove-orphans")
+		// The app's compose file when it has one, else the project name alone (deleteDownJob), which refuses a
+		// missing run dir that the app's containers mount files from.
+		job, jerr := s.deleteDownJob(ctx, slug, "down", "--volumes", "--remove-orphans")
+		if jerr != nil {
+			return jerr, nil
+		}
 		if derr := s.runner.Run(ctx, job, func(string) {}); derr != nil {
 			return fmt.Errorf("could not stop and remove %q's containers/volumes — nothing was deleted: %w", slug, derr), nil
 		}
 	}
+	return nil, s.removeAppData(ctx, slug)
+}
 
+// removeAppData removes everything slug owns but its containers, networks and volumes, once a delete's `down` has
+// removed those (teardownApp, handleProvisionDelete): its run dir, git object store, compose directory and deploy
+// logs, its edge and L4 routes, every per-app record, and last its identity rows. Each removal is best-effort; the
+// errors are those that failed, each naming what it removes.
+func (s *Server) removeAppData(ctx context.Context, slug string) []error {
 	var errs []error
 	add := func(label string, err error) {
 		if err != nil {
@@ -291,6 +472,10 @@ func (s *Server) teardownApp(ctx context.Context, slug string) (error, []error) 
 		_, e3 := s.db.ExecContext(ctx, `DELETE FROM deploys WHERE project=?`, slug)
 		add("deploy ledger", e3)
 	}
+	// The edge request history: stored rows, the minutes not written yet, and requests the edge still
+	// attributes to the app for a moment. Then its cached chart responses.
+	add("edge request history", s.edgeHistory.DeleteApp(ctx, slug))
+	s.svcMetrics.dropApp(slug)
 	// The app's false-positive mutes (its accounts' app:<slug> scope). Its incidents and detections
 	// stay: they are security records.
 	if m, ok := s.incidentSvc.(interface {
@@ -322,5 +507,5 @@ func (s *Server) teardownApp(ctx context.Context, slug string) (error, []error) 
 		add("provision registry", s.provStore.Delete(ctx, slug))
 	}
 
-	return nil, errs
+	return errs
 }

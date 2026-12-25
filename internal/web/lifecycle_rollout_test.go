@@ -610,7 +610,7 @@ func TestCertRenewWatcherPacesTheRecreate(t *testing.T) {
 			sha := gitObjStoreFixture(t, e.srv.gitObjectDir("shop"), yaml)
 			configureRepo(t, e, "shop", sha)
 			e.srv.gitStore.SetDeployed(ctx, "shop", sha)
-			cfg, _, err := e.srv.gitStore.Get("shop")
+			cfg, _, err := e.srv.gitStore.Get(context.Background(), "shop")
 			if err != nil {
 				t.Fatal(err)
 			}

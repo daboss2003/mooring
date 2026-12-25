@@ -1,6 +1,7 @@
 // Package retention bounds Mooring's own audit/events table so it can never
 // become the disk-wedge that kills the write plane (plan §16.1). It is read-plane
-// (it only prunes its own rows) and runs precisely when the box is small.
+// (it only prunes its own rows) and runs precisely when the box is small. It also
+// removes the sign-in lockout records that can no longer count or lock.
 //
 // The cardinal invariant: a level=security audit row is NEVER silently dropped.
 // Every security row that is about to be pruned is first appended to a rotated
@@ -55,9 +56,10 @@ func (r *Runner) SetConfig(cfg Config) { r.cfg.Store(&cfg) }
 
 func (r *Runner) config() Config { return *r.cfg.Load() }
 
-// Pause makes every later pass delete nothing, for the life of the Runner. serve pauses retention
-// while the stored dashboard settings fail their integrity check: the policy it then runs on may be
-// the defaults instead of the operator's.
+// Pause makes every later pass delete no audit event, for the life of the Runner. serve pauses
+// retention while the stored dashboard settings fail their integrity check: the policy it then runs
+// on may be the defaults instead of the operator's. Ended sign-in lockout records are still removed
+// (PruneLockoutRecords): no setting decides which.
 func (r *Runner) Pause() { r.paused.Store(true) }
 
 // Run executes one pass shortly after start, then every Interval, until ctx is
@@ -85,6 +87,13 @@ func (r *Runner) Run(ctx context.Context) {
 }
 
 func (r *Runner) runPass(ctx context.Context) {
+	// Intentional: before the events pass, and also while it is paused (Pause): no setting decides which lockout
+	// records have ended, and a failed events pass must not keep them.
+	if n, err := r.PruneLockoutRecords(ctx); err != nil {
+		r.log.Warn("retention: could not remove ended sign-in lockout records", "err", err)
+	} else if n > 0 {
+		r.log.Info("retention: removed ended sign-in lockout records", "records", n)
+	}
 	deleted, err := r.Pass(ctx)
 	if err != nil {
 		// A retention failure is itself a security-relevant event: it means the
@@ -95,6 +104,39 @@ func (r *Runner) runPass(ctx context.Context) {
 	}
 	if deleted > 0 {
 		r.log.Info("retention pass complete", "events_pruned", deleted)
+	}
+}
+
+// LockoutRecordAge is how long after its first counted failure a sign-in lockout record
+// (login_attempts) is kept at least: the longest counting window of internal/web/lockout.go
+// (userLockWindow, 1 h; peerLockWindow is 15 min). Once that long has passed and its lock, if
+// any, has ended, a record can neither count toward a lock nor hold one: the next attempt would
+// start a new window. internal/web's TestFix9LockoutRecordAgeCoversTheWindows pins it to those
+// windows.
+const LockoutRecordAge = time.Hour
+
+// PruneLockoutRecords removes the sign-in lockout records whose window and lock have both ended,
+// in bounded batches, and returns how many it removed. A successful sign-in removes its own
+// records; these are the rest (unknown usernames, failures never followed by a success).
+func (r *Runner) PruneLockoutRecords(ctx context.Context) (int, error) {
+	now := time.Now().Unix()
+	// Intentional: strictly older than LockoutRecordAge. A record exactly that old still counts: lockout.go starts
+	// a new window only once MORE than its length has passed.
+	cutoff := now - int64(LockoutRecordAge/time.Second)
+	total := 0
+	for {
+		res, err := r.db.ExecContext(ctx,
+			`DELETE FROM login_attempts WHERE rowid IN (
+			   SELECT rowid FROM login_attempts WHERE locked_until <= ? AND first_failure < ? LIMIT ?)`,
+			now, cutoff, batchSize)
+		if err != nil {
+			return total, fmt.Errorf("retention: remove ended sign-in lockout records: %w", err)
+		}
+		n, _ := res.RowsAffected()
+		total += int(n)
+		if n < batchSize {
+			return total, nil
+		}
 	}
 }
 

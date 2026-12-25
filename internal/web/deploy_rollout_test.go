@@ -403,7 +403,7 @@ func TestPacedDeployStartsOneServiceAtATime(t *testing.T) {
 			t.Errorf("deploy log lacks %q:\n%s", want, p.output())
 		}
 	}
-	if cfg, _, _ := p.e.srv.gitStore.Get("shop"); cfg.DeployedCommit != p.sha || cfg.UpdateState != "up_to_date" {
+	if cfg, _, _ := p.e.srv.gitStore.Get(context.Background(), "shop"); cfg.DeployedCommit != p.sha || cfg.UpdateState != "up_to_date" {
 		t.Errorf("deployed commit %q state %q, want %q up_to_date", cfg.DeployedCommit, cfg.UpdateState, p.sha)
 	}
 	if got := p.lastDeployOutcome(t); got != "ok" {
@@ -460,7 +460,7 @@ func TestPacedDeployCarriesOnPastAServiceThatFailsToStart(t *testing.T) {
 	if held := p.held(t); !slices.Equal(held, []string{"api"}) {
 		t.Errorf("only api (not started) keeps its hold, held = %v", held)
 	}
-	if cfg, _, _ := p.e.srv.gitStore.Get("shop"); cfg.DeployedCommit != p.sha || cfg.UpdateState != "up_to_date" {
+	if cfg, _, _ := p.e.srv.gitStore.Get(context.Background(), "shop"); cfg.DeployedCommit != p.sha || cfg.UpdateState != "up_to_date" {
 		t.Errorf("a deploy with problems still pins its commit (the next deploy is never blocked): %q %q", cfg.DeployedCommit, cfg.UpdateState)
 	}
 	if got := p.lastDeployOutcome(t); got != "problems" {
@@ -507,7 +507,7 @@ func TestPacedDeployWhereNothingStartsFails(t *testing.T) {
 			t.Errorf("orphans must be removed before the first start, got %q after it", c)
 		}
 	}
-	if cfg, _, _ := p.e.srv.gitStore.Get("shop"); cfg.UpdateState != "update_blocked" || cfg.DeployedCommit == p.sha {
+	if cfg, _, _ := p.e.srv.gitStore.Get(context.Background(), "shop"); cfg.UpdateState != "update_blocked" || cfg.DeployedCommit == p.sha {
 		t.Errorf("a failed deploy: state %q deployed %q", cfg.UpdateState, cfg.DeployedCommit)
 	}
 	if got := p.lastDeployOutcome(t); got != "error" {
@@ -844,7 +844,7 @@ func TestStreamDeployKeepalive(t *testing.T) {
 		t.Fatal("could not take the git gate")
 	}
 	rec := httptest.NewRecorder()
-	e.srv.streamDeploy(rec, "$ deploy shop", func(_ context.Context, emit func(string)) {
+	e.srv.streamDeploy(rec, "shop", "$ deploy shop", func(_ context.Context, emit func(string)) {
 		time.Sleep(150 * time.Millisecond)
 		emit("late line")
 	})

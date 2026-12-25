@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/daboss2003/mooring/internal/definition"
 	"github.com/daboss2003/mooring/internal/monitor"
 	"github.com/daboss2003/mooring/internal/provstore"
+	"github.com/daboss2003/mooring/internal/session"
 	"github.com/daboss2003/mooring/internal/yamldiag"
 )
 
@@ -369,7 +371,9 @@ func TestComposeDirErrorsNameTheComposeDirectory(t *testing.T) {
 // Deleting a provisioned app removes its compose directory under the deploy gate: while a deploy holds the
 // gate the delete is refused and nothing is removed.
 func TestProvisionDeleteWaitsForTheDeployGate(t *testing.T) {
+	lcDocker(t, "") // the delete's `down` must succeed: it is the gate
 	e, _ := lcEnv(t, false)
+	e.srv.docker = newFakeEngine(t).client() // the app has no run dir: the delete reads its containers' mounts
 	if err := e.srv.provStore.Save(context.Background(), provstore.App{Slug: "legacy", Source: "generated", ComposePath: "docker-compose.yml",
 		SpecJSON: `{"slug":"legacy","services":[{"name":"web","image":"nginx:1.27"}]}`}); err != nil {
 		t.Fatal(err)
@@ -378,8 +382,10 @@ func TestProvisionDeleteWaitsForTheDeployGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	del := func() int {
-		r := httptest.NewRequest(http.MethodPost, "/apps/legacy/provision-delete", nil)
+		r := httptest.NewRequest(http.MethodPost, "/apps/legacy/provision-delete", strings.NewReader(url.Values{"password": {testPassword}}.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		r.SetPathValue("project", "legacy")
+		r = r.WithContext(withSession(r.Context(), &session.Session{Username: "operator"}))
 		w := httptest.NewRecorder()
 		e.srv.handleProvisionDelete(w, r)
 		return w.Code

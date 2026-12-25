@@ -60,7 +60,7 @@ func TestProvisionDelete(t *testing.T) {
 	if _, statErr := os.Stat(e.srv.appRunDir("shop")); statErr != nil {
 		t.Fatal("run dir should exist after seed")
 	}
-	resp := e.req(t, "POST", "/apps/shop/provision-delete", "127.0.0.1:1", hdr, cookies, url.Values{"csrf_token": {csrf.Value}})
+	resp := e.req(t, "POST", "/apps/shop/provision-delete", "127.0.0.1:1", hdr, cookies, url.Values{"csrf_token": {csrf.Value}, "password": {testPassword}})
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("delete = %d, want 303", resp.StatusCode)
 	}

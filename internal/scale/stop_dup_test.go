@@ -19,7 +19,7 @@ func TestStopReplicaTwiceRemovesItOnce(t *testing.T) {
 	}
 	w := newWatcher(t, st, &snap, &clock, sc, nil)
 	var removed []string
-	w.cfg.RemoveContainers = func(_ context.Context, _ string, ids []string) error {
+	w.cfg.RemoveContainers = func(_ context.Context, _, _ string, ids []string) error {
 		removed = append(removed, ids...)
 		return nil
 	}

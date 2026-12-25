@@ -202,7 +202,7 @@ func TestEveryComposeCallUsesTheAppsComposeFile(t *testing.T) {
 			}
 			sha := gitObjStoreFixture(t, s.gitObjectDir("shop-pr7"), repoMooringYAML)
 			s.gitStore.SetFetchResult(ctx, "shop-pr7", sha, 1, "update_available")
-			cfg, _, err := s.gitStore.Get("shop-pr7")
+			cfg, _, err := s.gitStore.Get(context.Background(), "shop-pr7")
 			if err != nil || cfg.PreviewOf != "shop" {
 				t.Fatalf("preview row: %+v %v", cfg, err)
 			}
@@ -318,7 +318,7 @@ func certRenewFixture(t *testing.T, e *testEnv) (cfg gitstore.Config, def *defin
 	sha := gitObjStoreFixture(t, e.srv.gitObjectDir("shop"), yaml)
 	configureRepo(t, e, "shop", sha)
 	e.srv.gitStore.SetDeployed(ctx, "shop", sha)
-	cfg, _, err := e.srv.gitStore.Get("shop")
+	cfg, _, err := e.srv.gitStore.Get(context.Background(), "shop")
 	if err != nil {
 		t.Fatal(err)
 	}

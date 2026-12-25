@@ -36,7 +36,7 @@ func TestSaveGetRoundTrip(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	cfg, ok, err := s.Get("shop")
+	cfg, ok, err := s.Get(context.Background(), "shop")
 	if err != nil || !ok {
 		t.Fatalf("get: %v ok=%v", err, ok)
 	}
@@ -44,7 +44,7 @@ func TestSaveGetRoundTrip(t *testing.T) {
 		t.Errorf("round-trip mismatch: %+v", cfg)
 	}
 	// Credentials decrypt back to the original token.
-	creds, err := s.Creds("shop")
+	creds, err := s.Creds(context.Background(), "shop")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestMooringFileRoundTripAndKeep(t *testing.T) {
 	if err := s.Save(ctx, SaveInput{Project: "plain", RepoURL: "https://github.com/o/r.git", Ref: "refs/heads/main", BuildPolicy: "never"}); err != nil {
 		t.Fatal(err)
 	}
-	if c, _, _ := s.Get("plain"); c.MooringFile != "mooring.yaml" {
+	if c, _, _ := s.Get(context.Background(), "plain"); c.MooringFile != "mooring.yaml" {
 		t.Errorf("default mooring file = %q, want mooring.yaml", c.MooringFile)
 	}
 
@@ -72,14 +72,14 @@ func TestMooringFileRoundTripAndKeep(t *testing.T) {
 	if err := s.Save(ctx, SaveInput{Project: "stg", RepoURL: "https://github.com/o/r.git", Ref: "refs/heads/main", BuildPolicy: "never", MooringFile: "mooring.staging.yaml"}); err != nil {
 		t.Fatal(err)
 	}
-	if c, _, _ := s.Get("stg"); c.MooringFile != "mooring.staging.yaml" {
+	if c, _, _ := s.Get(context.Background(), "stg"); c.MooringFile != "mooring.staging.yaml" {
 		t.Fatalf("mooring file = %q, want mooring.staging.yaml", c.MooringFile)
 	}
 	// A later edit that omits the file must KEEP the stored variant.
 	if err := s.Save(ctx, SaveInput{Project: "stg", RepoURL: "https://github.com/o/r2.git", Ref: "refs/heads/main", BuildPolicy: "never"}); err != nil {
 		t.Fatal(err)
 	}
-	if c, _, _ := s.Get("stg"); c.MooringFile != "mooring.staging.yaml" {
+	if c, _, _ := s.Get(context.Background(), "stg"); c.MooringFile != "mooring.staging.yaml" {
 		t.Errorf("after edit mooring file = %q, want it KEPT as mooring.staging.yaml", c.MooringFile)
 	}
 
@@ -153,11 +153,11 @@ func TestCredTriStateKeepAndClear(t *testing.T) {
 
 	// Edit with NewCred nil → keep the stored token.
 	must(s.Save(ctx, SaveInput{Project: "app", RepoURL: "https://x.example/o/r2.git", Ref: "refs/heads/main", BuildPolicy: "never", NewCred: nil}))
-	creds, _ := s.Creds("app")
+	creds, _ := s.Creds(context.Background(), "app")
 	if creds.Token != tok {
 		t.Errorf("keep: token = %q, want %q", creds.Token, tok)
 	}
-	cfg, _, _ := s.Get("app")
+	cfg, _, _ := s.Get(context.Background(), "app")
 	if cfg.CredKind != "token" {
 		t.Errorf("keep: cred_kind = %q, want token", cfg.CredKind)
 	}
@@ -165,7 +165,7 @@ func TestCredTriStateKeepAndClear(t *testing.T) {
 	// Clear with NewCred "" → no credential.
 	empty := ""
 	must(s.Save(ctx, SaveInput{Project: "app", RepoURL: "https://x.example/o/r2.git", Ref: "refs/heads/main", BuildPolicy: "never", NewCred: &empty}))
-	creds, _ = s.Creds("app")
+	creds, _ = s.Creds(context.Background(), "app")
 	if creds.Token != "" {
 		t.Errorf("clear: token = %q, want empty", creds.Token)
 	}
@@ -248,18 +248,18 @@ func TestFSMTransitions(t *testing.T) {
 	}
 	sha := "0123456789abcdef0123456789abcdef01234567"
 	s.SetFetchResult(ctx, "shop", sha, 3, "update_available")
-	cfg, _, _ := s.Get("shop")
+	cfg, _, _ := s.Get(context.Background(), "shop")
 	if cfg.StagedCommit != sha || cfg.CommitsBehind != 3 || cfg.UpdateState != "update_available" {
 		t.Errorf("after fetch: %+v", cfg)
 	}
 	s.SetDeployed(ctx, "shop", sha)
-	cfg, _, _ = s.Get("shop")
+	cfg, _, _ = s.Get(context.Background(), "shop")
 	if cfg.DeployedCommit != sha || cfg.UpdateState != "up_to_date" || cfg.CommitsBehind != 0 {
 		t.Errorf("after deploy: %+v", cfg)
 	}
 	// An invalid state is ignored (fail-safe).
 	s.SetState(ctx, "shop", "garbage")
-	cfg, _, _ = s.Get("shop")
+	cfg, _, _ = s.Get(context.Background(), "shop")
 	if cfg.UpdateState != "up_to_date" {
 		t.Errorf("invalid state applied: %q", cfg.UpdateState)
 	}
@@ -285,7 +285,7 @@ func TestRegisterPreviewScoping(t *testing.T) {
 	if err := s.RegisterPreview(ctx, "shop", "shop-pr1", "refs/pull/1/head"); err != nil {
 		t.Fatalf("RegisterPreview: %v", err)
 	}
-	cfg, ok, _ := s.Get("shop-pr1")
+	cfg, ok, _ := s.Get(context.Background(), "shop-pr1")
 	if !ok || cfg.PreviewOf != "shop" || cfg.Ref != "refs/pull/1/head" || cfg.RepoURL != "https://github.com/o/shop.git" {
 		t.Fatalf("preview app wrong: %+v", cfg)
 	}

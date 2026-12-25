@@ -79,6 +79,27 @@ type State struct {
 	SilencedUntil int64
 }
 
+// HostTarget is the target of the host-level rules (host CPU, memory, disk). An app's targets are "<app>/<name>".
+const HostTarget = "host"
+
+// Kinds of Mooring's own alerts (rule 0, alertstore.EnqueueInfra) about one app that are raised with the app's
+// name as the target, not "<app>/<service>". Deleting the app removes them (alertstore.DeleteApp). They are not
+// rule kinds (ValidKind is false). Mooring's other alerts use targets an app can be named too ("backups",
+// "settings", "security-logs", "caddy", "host", …), so the kind tells an app's alert from Mooring's.
+const (
+	AppKindDeployProblems       = "deploy_problems"         // internal/web deploy_rollout.go
+	AppKindScheduledTask        = "scheduled_task"          // internal/web cron.go
+	AppKindScheduledTaskSkipped = "scheduled_task_skipped"  // internal/web cron.go
+	AppKindEdgeUnroutable       = "edge_unroutable"         // internal/web edge_status.go
+	AppKindEdgeRouteNotServed   = "edge_route_not_served"   // internal/web edge_status.go
+	AppKindCertBindingNotCopied = "cert_binding_not_copied" // internal/web certrenew.go
+	AppKindImageVulnerabilities = "image_vulnerabilities"   // internal/imagescan
+)
+
+// KindSecurityDetection is the alert of a security detection (internal/siem/detect). A detection by a rule
+// is raised under "security-logs"; one of an app's /ops endpoint under "<app>" or "<app>/<service>".
+const KindSecurityDetection = "security_detection"
+
 func (s State) key() stateKey { return stateKey{s.RuleID, s.Target} }
 
 type stateKey struct {
@@ -219,7 +240,7 @@ func evalRuleTargets(rule Rule, snap *monitor.Snapshot) []targetEval {
 		}
 		val, label := hostMetric(rule.Kind, snap)
 		return []targetEval{{
-			target: "host", met: val > rule.Threshold,
+			target: HostTarget, met: val > rule.Threshold,
 			detail: fmt.Sprintf("host %s %.1f%% > %.1f%%", label, val, rule.Threshold),
 		}}
 	case KindContainerDown:

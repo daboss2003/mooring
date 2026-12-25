@@ -74,7 +74,8 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 		return
 	}
 	var app *monitor.App
-	if snap := s.snapshot(); snap != nil {
+	snap := s.snapshot()
+	if snap != nil {
 		app = snap.AppByProject(project)
 	}
 	if app == nil {
@@ -111,11 +112,22 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 	}
 
 	// Per-copy stop of a SCALED service: remove just the chosen replica instead of every copy. The
-	// auto-scaler applies it race-free and lowers desired so it isn't relaunched. Falls through to the
-	// normal whole-service stop when there's a single replica or the copy id is unknown.
+	// auto-scaler applies it race-free and lowers desired so it isn't relaunched. Refused, nothing changed, while
+	// the container list is capped (copies can be missing from it), and for a copy that is not a running copy of
+	// the service (the page is out of date). Intentional: on the last running copy it falls through to the normal
+	// whole-service stop, which holds the service.
 	if action == "stop" && s.replicaStopper != nil {
 		if copyID := r.URL.Query().Get("copy"); copyID != "" {
-			if n, valid := replicaRunningCount(app, service, copyID); valid && n > 1 {
+			if snap.Truncated {
+				http.Error(w, copiesNotListed, http.StatusConflict)
+				return
+			}
+			n, valid := replicaRunningCount(app, service, copyID)
+			if !valid {
+				http.Error(w, "this copy is no longer running; reload the page", http.StatusConflict)
+				return
+			}
+			if n > 1 {
 				s.replicaStopper(project, service, copyID)
 				_ = s.audit.Log(ctx, audit.Event{Actor: actor, IP: peer, Action: "lifecycle_stop_replica", Target: project + "/" + service, Outcome: audit.OK, Level: audit.Info})
 				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -143,22 +155,16 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 					http.Error(w, "invalid copy id", http.StatusBadRequest)
 					return
 				}
-				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-				w.Header().Set("Cache-Control", "no-store")
-				clearWriteDeadline(w)
-				fl, _ := w.(http.Flusher)
-				onl := func(l string) {
-					fmt.Fprintln(w, l)
-					if fl != nil {
-						fl.Flush()
-					}
-				}
-				fmt.Fprintf(w, "$ docker %s %s\n", action, shortContainerID(copyID)) // #nosec G705 -- a text/plain, nosniff response; action is restart or start and copyID matched hexIDRe above
-				if fl != nil {
-					fl.Flush()
-				}
+				sw := newLineStream(w)
+				defer sw.Close()
+				sw.Linef("$ docker %s %s", action, shortContainerID(copyID)) // action is restart or start and copyID matched hexIDRe above
+				// docker's output goes through a queue that never waits for the client (lineQueue), settled before
+				// the result line.
+				out := newLineQueue(sw)
+				defer out.Settle()
+				onl := out.Line
 				if paced {
-					s.pacedCopyAction(ctx, lifecycleReq{project: project, service: service, action: action, actor: actor, peer: peer}, def, copyID, onl)
+					s.pacedCopyAction(ctx, lifecycleReq{project: project, service: service, action: action, actor: actor, peer: peer, out: out}, def, copyID, onl)
 					return
 				}
 				aCtx, aCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
@@ -167,8 +173,9 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 				copyStart := time.Now()
 				release, why, e := s.lifecycleSlot(aCtx, project)
 				if why != "" {
-					fmt.Fprintf(w, "\n[failed: %s]\n", actionBlocked(action, why))
-					_ = s.audit.Log(context.WithoutCancel(ctx), audit.Event{Actor: actor, IP: peer, Action: "lifecycle_" + action + "_copy", Target: project + "/" + service, Outcome: audit.Deny, Level: audit.Info, Detail: why})
+					out.Settle()
+					sw.Line("\n[failed: " + actionBlocked(action, why) + "]")
+					s.auditAction(ctx, audit.Event{Actor: actor, IP: peer, Action: "lifecycle_" + action + "_copy", Target: project + "/" + service, Outcome: audit.Deny, Level: audit.Info, Detail: why})
 					return
 				}
 				if e == nil {
@@ -182,31 +189,26 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 					}()
 				}
 				s.recordStart(project, service, copyStart, e == nil)
+				if e == nil {
+					s.reconcileEdgeAfter(aCtx)
+				}
+				out.Settle()
 				outcome := audit.OK
 				if e != nil {
 					outcome = audit.Error
-					fmt.Fprintf(w, "\n[failed: %v]\n", e)
+					sw.Linef("\n[failed: %v]", e)
 				} else {
-					s.reconcileEdgeAfter(aCtx)
-					fmt.Fprintln(w, "\n[done]")
+					sw.Line("\n[done]")
 				}
-				_ = s.audit.Log(ctx, audit.Event{Actor: actor, IP: peer, Action: "lifecycle_" + action + "_copy", Target: project + "/" + service, Outcome: outcome, Level: audit.Info})
+				s.auditAction(ctx, audit.Event{Actor: actor, IP: peer, Action: "lifecycle_" + action + "_copy", Target: project + "/" + service, Outcome: outcome, Level: audit.Info})
 				return
 			}
 		}
 	}
 
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Accel-Buffering", "no") // disable proxy buffering for live output
-	clearWriteDeadline(w)                     // long-lived stream — exempt from the 60s WriteTimeout
-	flusher, _ := w.(http.Flusher)
-	writeln := func(format string, a ...any) {
-		fmt.Fprintf(w, format+"\n", a...)
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
+	sw := newLineStream(w)
+	defer sw.Close()
+	writeln := sw.Linef
 
 	// The compose target comes from the app's name: its run dir and the compose file Mooring generated —
 	// never the snapshot's (container label) view of where they are.
@@ -214,9 +216,10 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 	var capp *monitor.App
 	var env compose.Env
 	envFile := ""
+	noCompose := false // a stop of an app without a compose file
 	if action == "stop" {
 		if _, err := s.composeTarget(project); err != nil {
-			w.WriteHeader(http.StatusConflict)
+			sw.Status(http.StatusConflict)
 			writeln("%s blocked: %v", action, err)
 			return
 		}
@@ -228,14 +231,13 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 		// refuse the stop for one it can't (`${X:?…}` in a command, without .env's value), and with .env's copy
 		// it would refuse for anything its .env parser refuses. So no app can be kept from stopping: not one
 		// whose compose file can't be generated, nor one Mooring didn't deploy, nor one with any .env.
-		if _, terr := s.existingComposeTarget(project); terr != nil {
-			writeln("this app has no compose file: stopping its containers by project name")
-		}
+		_, terr := s.existingComposeTarget(project)
+		noCompose = terr != nil
 		ct, envFile = byNameJob(project), emptyEnvFile
 	} else {
 		var terr error
 		if ct, terr = s.existingComposeTarget(project); terr != nil {
-			w.WriteHeader(http.StatusConflict)
+			sw.Status(http.StatusConflict)
 			writeln("%s blocked: %v", action, terr)
 			return
 		}
@@ -250,7 +252,7 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 			if errors.Is(ferr, errDotEnvUnsafe) {
 				code = http.StatusConflict
 			}
-			w.WriteHeader(code)
+			sw.Status(code)
 			// The error names a file or a key, never a value (renderEnvFile).
 			writeln("%s blocked: %s", action, envFileProblem(ferr))
 			return
@@ -266,7 +268,7 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 		if res := s.validateAppCompose(project, env); !res.OK() {
 			if review := s.cfg.ComposeValidation.Mode == "review"; res.Refused(review) {
 				res.SortViolations()
-				w.WriteHeader(http.StatusUnprocessableEntity)
+				sw.Status(http.StatusUnprocessableEntity)
 				writeln("%s blocked by the compose validator:", action)
 				for _, v := range res.Refusing(review) {
 					writeln("  - %s", v.String())
@@ -281,21 +283,31 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 		// Materialize managed config files + enforce the cert-wait gate (M5b),
 		// host-side, before `up`. Any missing binding/cert is a hard failure.
 		if err := s.materializeConfigFiles(capp, env); err != nil {
-			w.WriteHeader(http.StatusUnprocessableEntity)
+			sw.Status(http.StatusUnprocessableEntity)
 			writeln("redeploy blocked: %v", err)
 			_ = s.audit.Log(ctx, audit.Event{Actor: actor, IP: peer, Action: "redeploy", Target: project, Outcome: audit.Deny, Level: audit.Security, Detail: "config-file materialization failed"})
 			return
 		}
 	}
 
-	depID := s.recordDeployStart(ctx, project, service, action, actor)
-	lr := lifecycleReq{project: project, service: service, action: action, actor: actor, peer: peer}
+	// The client may have left during the checks above: the action runs all the same, and so is recorded.
+	rctx, cancelRecord := afterAction(ctx)
+	depID := s.recordDeployStart(rctx, project, service, action, actor)
+	cancelRecord()
+	// docker's output goes through a queue that never waits for the client (lineQueue), settled before the result
+	// line. So do the lines written before it: a stop's hold and its docker call never wait for the client either.
+	out := newLineQueue(sw)
+	defer out.Settle()
+	lr := lifecycleReq{project: project, service: service, action: action, actor: actor, peer: peer, out: out}
 	ct.EnvFile = envFile
 	if paced {
-		s.pacedLifecycle(ctx, lr, app, def, ct, depID, writeln)
+		s.pacedLifecycle(ctx, lr, app, def, ct, depID, func(format string, a ...any) { out.Line(fmt.Sprintf(format, a...)) })
 		return
 	}
-	writeln("$ docker compose %s%s", strings.Join(args, " "), serviceSuffix(service))
+	if noCompose {
+		out.Line("this app has no compose file: stopping its containers by project name")
+	}
+	out.Line("$ docker compose " + strings.Join(args, " ") + serviceSuffix(service))
 
 	job := ct
 	job.Action, job.Service = args, service
@@ -323,7 +335,7 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 	// Hold an expected_down lease so the self-healing supervisor doesn't read this
 	// intentional restart/redeploy as a crash loop (plan §8.5).
 	defer s.leaseExpectedDown(actionCtx, project)()
-	onl := func(line string) { writeln("%s", line) }
+	onl := out.Line
 	var runErr error
 	actionStart := time.Now()
 	if action == "stop" {
@@ -336,10 +348,10 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 		}
 		release, why, err := s.lifecycleSlot(actionCtx, project)
 		if why != "" {
-			bg := context.WithoutCancel(ctx) // the wait for the slot may have outlasted the request
-			s.recordDeployFinish(bg, depID, -1, "error")
+			s.finishActionRecord(ctx, depID, -1, "error") // the wait for the slot may have outlasted the request
+			out.Settle()
 			writeln("\n[failed: %s]", actionBlocked(action, why))
-			_ = s.audit.Log(bg, audit.Event{Actor: actor, IP: peer, Action: "lifecycle_" + action, Target: lr.target(), Outcome: audit.Deny, Level: audit.Security, Detail: why})
+			s.auditAction(ctx, audit.Event{Actor: actor, IP: peer, Action: "lifecycle_" + action, Target: lr.target(), Outcome: audit.Deny, Level: audit.Security, Detail: why})
 			return
 		}
 		runErr = err
@@ -360,7 +372,7 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 		s.recordStart(project, service, actionStart, false)
 	}
 	code, outcome := classifyExit(runErr)
-	s.recordDeployFinish(ctx, depID, code, outcome)
+	s.finishActionRecord(ctx, depID, code, outcome)
 	if runErr == nil && action != "stop" {
 		// start/restart/redeploy RELEASE the hold after a successful action (stop already set it above).
 		s.applyHoldForAction(project, service, action, actor, app)
@@ -370,6 +382,7 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 		// of the edge dialing a dead address until the next refresh).
 		s.reconcileEdgeAfter(actionCtx)
 	}
+	out.Settle()
 	level := audit.Info
 	auditOutcome := audit.OK
 	if runErr != nil {
@@ -378,10 +391,36 @@ func (s *Server) runLifecycle(w http.ResponseWriter, r *http.Request, project, s
 	} else {
 		writeln("\n[done]")
 	}
-	_ = s.audit.Log(ctx, audit.Event{Actor: actor, IP: peer, Action: "lifecycle_" + action, Target: lr.target(), Outcome: auditOutcome, Level: level})
+	s.auditAction(ctx, audit.Event{Actor: actor, IP: peer, Action: "lifecycle_" + action, Target: lr.target(), Outcome: auditOutcome, Level: level})
 	if runErr == nil && action != "stop" {
 		s.noteAppRulesAfterStart(ctx, project)
 	}
+}
+
+// lifecycleAfterWait bounds each record and audit entry an operator action writes.
+var lifecycleAfterWait = time.Minute
+
+// afterAction is the context of the records and audit entries an operator action writes: detached from ctx (the
+// client may leave at any time, and the action's own deadline may have passed) and bounded by lifecycleAfterWait.
+func afterAction(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), lifecycleAfterWait)
+}
+
+// finishActionRecord closes an operator action's deploy record (recordDeployFinish) on a context of its own
+// (afterAction). An action closes it before its result line, so the page shows the record once the line is out.
+func (s *Server) finishActionRecord(ctx context.Context, depID int64, code int, outcome string) {
+	rctx, cancel := afterAction(ctx)
+	defer cancel()
+	s.recordDeployFinish(rctx, depID, code, outcome)
+}
+
+// auditAction writes an operator action's audit entry on a context of its own (afterAction), made when it is
+// called. An action calls it after its result line: the queued output and the line wait for the client
+// (lineQueue.Settle, then streamWriteWait at most for the line), which would use up a bound made before them.
+func (s *Server) auditAction(ctx context.Context, e audit.Event) {
+	actx, cancel := afterAction(ctx)
+	defer cancel()
+	_ = s.audit.Log(actx, e)
 }
 
 // actionBlocked is the refusal of an operator action for why (lifecycleBlock).
@@ -474,6 +513,9 @@ func envFileProblem(err error) string {
 // lifecycleReq is one operator lifecycle action, as runLifecycle validated it.
 type lifecycleReq struct {
 	project, service, action, actor, peer string
+	// out is the queue the action's output goes through (lineQueue), settled before its result line; nil when its
+	// output is written straight.
+	out *lineQueue
 }
 
 // target is the action's audit target: the app, or app/service.
@@ -496,10 +538,10 @@ var lifecycleVerb = map[string]string{"start": "starting", "restart": "restartin
 // dependencies first — one at a time, each waited for (runRollout). base is the app's compose target with
 // its env file. A service that fails to start or
 // doesn't settle is reported and the rest still run: a lifecycle action is often the recovery action.
-// Only when nothing started does the action fail, as the single compose call would have.
+// Only when nothing started does the action fail, as the single compose call would have. Its lines go to writeln;
+// lr.out, the queue behind it, is settled before the result line.
 func (s *Server) pacedLifecycle(ctx context.Context, lr lifecycleReq, app *monitor.App, def *definition.Definition, base dockerexec.Job, depID int64, writeln func(string, ...any)) {
-	defer s.beginForeground()()      // scheduled tasks and backups don't take the docker slot between its steps
-	bg := context.WithoutCancel(ctx) // records and audit outlive a closed browser tab
+	defer s.beginForeground()() // scheduled tasks and backups don't take the docker slot between its steps
 	steps, order, running := lifecycleSteps(app, def, lr.service, lr.action, base, s.startGateSettings())
 	if lr.service == "" {
 		writeln("%s %s one service at a time: %s", lifecycleVerb[lr.action], lr.project, strings.Join(order, ", "))
@@ -522,12 +564,13 @@ func (s *Server) pacedLifecycle(ctx context.Context, lr lifecycleReq, app *monit
 		// Each service's hold is released as soon as its own start succeeded.
 		Started: func(svc string) { s.applyHoldForAction(lr.project, svc, lr.action, lr.actor, app) },
 	})
-
+	// The records and the audit entry outlive a closed browser tab (finishActionRecord, auditAction).
 	if len(steps) > 0 && len(notStarted) == len(steps) {
 		summary := lifecycleProblemSummary(problems)
-		s.recordDeployFinish(bg, depID, -1, "error")
+		s.finishActionRecord(ctx, depID, -1, "error")
+		lr.out.Settle()
 		writeln("\n[failed: %s]", summary)
-		_ = s.audit.Log(bg, audit.Event{Actor: lr.actor, IP: lr.peer, Action: "lifecycle_" + lr.action, Target: lr.target(), Outcome: audit.Error, Level: audit.Security, Detail: summary})
+		s.auditAction(ctx, audit.Event{Actor: lr.actor, IP: lr.peer, Action: "lifecycle_" + lr.action, Target: lr.target(), Outcome: audit.Error, Level: audit.Security, Detail: summary})
 		return
 	}
 	if len(notStarted) == 0 {
@@ -545,20 +588,23 @@ func (s *Server) pacedLifecycle(ctx context.Context, lr lifecycleReq, app *monit
 	outcome, detail := "ok", ""
 	if len(problems) > 0 {
 		outcome, detail = "problems", "problems: "+lifecycleProblemSummary(problems)
+	}
+	s.finishActionRecord(ctx, depID, 0, outcome)
+	lr.out.Settle()
+	if len(problems) > 0 {
 		streamLifecycleProblems(func(line string) { writeln("%s", line) }, problems)
 	} else {
 		writeln("\n[done]")
 	}
-	s.recordDeployFinish(bg, depID, 0, outcome)
-	_ = s.audit.Log(bg, audit.Event{Actor: lr.actor, IP: lr.peer, Action: "lifecycle_" + lr.action, Target: lr.target(), Outcome: audit.OK, Level: audit.Info, Detail: detail})
-	s.noteAppRulesAfterStart(bg, lr.project)
+	s.auditAction(ctx, audit.Event{Actor: lr.actor, IP: lr.peer, Action: "lifecycle_" + lr.action, Target: lr.target(), Outcome: audit.OK, Level: audit.Info, Detail: detail})
+	s.noteAppRulesAfterStart(ctx, lr.project)
 }
 
 // pacedCopyAction restarts or starts one copy of a scaled service through a one-step rollout: it waits
-// for CPU headroom and other apps' starts (within deploy_wait), then for the copy to settle.
+// for CPU headroom and other apps' starts (within deploy_wait), then for the copy to settle. Its lines go to
+// onLine; lr.out, the queue behind it when there is one, is settled before the result line.
 func (s *Server) pacedCopyAction(ctx context.Context, lr lifecycleReq, def *definition.Definition, copyID string, onLine func(string)) {
 	defer s.beginForeground()()
-	bg := context.WithoutCancel(ctx)
 	gs := s.startGateSettings()
 	st := lifecycleStep(def, lr.service, gs)
 	st.Copies, st.CopyAction = []string{copyID}, lr.action
@@ -569,20 +615,22 @@ func (s *Server) pacedCopyAction(ctx context.Context, lr lifecycleReq, def *defi
 	problems, notStarted := s.runLifecycleRollout(aCtx, []rolloutStep{st}, rolloutOpts{
 		App: lr.project, OnLine: onLine, Renew: s.expectedDownRenewer(lr.project),
 	})
+	if len(notStarted) == 0 {
+		s.reconcileEdgeAfter(aCtx)
+	}
+	lr.out.Settle() // onLine writes to the stream itself from here
 	outcome, detail := audit.OK, ""
 	switch {
 	case len(notStarted) > 0:
 		outcome, detail = audit.Error, lifecycleProblemSummary(problems)
 		onLine("\n[failed: " + detail + "]")
 	case len(problems) > 0:
-		s.reconcileEdgeAfter(aCtx)
 		detail = "problems: " + lifecycleProblemSummary(problems)
 		streamLifecycleProblems(onLine, problems)
 	default:
-		s.reconcileEdgeAfter(aCtx)
 		onLine("\n[done]")
 	}
-	_ = s.audit.Log(bg, audit.Event{Actor: lr.actor, IP: lr.peer, Action: "lifecycle_" + lr.action + "_copy", Target: lr.target(), Outcome: outcome, Level: audit.Info, Detail: detail})
+	s.auditAction(ctx, audit.Event{Actor: lr.actor, IP: lr.peer, Action: "lifecycle_" + lr.action + "_copy", Target: lr.target(), Outcome: outcome, Level: audit.Info, Detail: detail}) // outlives a closed browser tab
 }
 
 // runLifecycleRollout runs steps (runRollout) and also reports which services' steps never started:
@@ -968,9 +1016,9 @@ func (s *Server) recordDeployFinish(ctx context.Context, id int64, code int, out
 	if id == 0 {
 		return
 	}
-	// Use a detached context: the request ctx may be cancelled (client gone) but
-	// the deploy record must still be finalized.
-	_, _ = s.db.Exec(`UPDATE deploys SET finished_at=?, exit_code=?, outcome=? WHERE id=?`,
+	// ctx is the caller's detached, bounded one (afterAction): the request's may have ended, and the single database
+	// connection may be busy.
+	_, _ = s.db.ExecContext(ctx, `UPDATE deploys SET finished_at=?, exit_code=?, outcome=? WHERE id=?`,
 		time.Now().Unix(), code, outcome, id)
 }
 
@@ -1006,22 +1054,11 @@ func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Accel-Buffering", "no")
-	clearWriteDeadline(w) // SSE log stream is long-lived — exempt from the 60s WriteTimeout
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-		return
-	}
-	flusher.Flush()
+	sw := newEventStream(w)
+	defer sw.Close()
+	sw.Flush()
 
-	_ = s.docker.StreamLogs(r.Context(), containerID, 300, true, func(line string) {
-		// SSE framing: a hostile log line must not inject events. Replace CR and
-		// LF with spaces so an interior \r/\n can't split the data field (#16).
-		safe := strings.NewReplacer("\r", " ", "\n", " ").Replace(line)
-		fmt.Fprintf(w, "data: %s\n\n", safe)
-		flusher.Flush()
-	})
+	// A quiet container gets a `: ping` comment after streamKeepalive, which EventSource ignores. Event keeps
+	// each line one data field: a hostile log line can't inject events (#16).
+	_ = s.docker.StreamLogs(r.Context(), containerID, 300, true, func(line string) { sw.Event("", 0, line) })
 }

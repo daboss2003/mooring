@@ -185,7 +185,15 @@ func (s *Server) recreateRenewedServices(ctx context.Context, cfg gitstore.Confi
 	// relaunch a service the operator deliberately took down (self-heal + the scaler already skip held
 	// services; the cert-renew recreate must too). Drop held services from the recreate set.
 	if s.selfHeal != nil {
-		if held, herr := s.selfHeal.ActiveHeld(); herr == nil && len(held) > 0 {
+		held, herr := s.selfHeal.ActiveHeld()
+		if herr != nil {
+			// Intentional: fail closed — any changed service may be held. Nothing is recreated and no digest is
+			// recorded, so the next check finds the same services changed and tries again.
+			s.log.Warn("cert-renew: renewed certificate not applied: the held services can't be read; the next check retries",
+				"app", slug, "services", changed, "err", herr)
+			return
+		}
+		if len(held) > 0 {
 			kept := changed[:0:0]
 			for _, svc := range changed {
 				if held[selfheal.Key{App: slug, Service: svc}] {
@@ -420,7 +428,7 @@ func (s *Server) recreateRenewed(ctx context.Context, slug, rd string, def *defi
 }
 
 // certNotCopiedKind is the alert for a cert binding a renewal could not copy into its app.
-const certNotCopiedKind = "cert_binding_not_copied"
+const certNotCopiedKind = alert.AppKindCertBindingNotCopied
 
 // certCopyKeyPrefix starts the certNotCopiedKind dedupe key: cert-copy:<app>/<service>/<hostname>.
 const certCopyKeyPrefix = "cert-copy:"

@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/daboss2003/mooring/internal/provstore"
+	"github.com/daboss2003/mooring/internal/session"
 )
 
 // A provisioned app's delete marks the app as an app delete does (teardownApp), from when it holds the deploy
@@ -28,8 +30,10 @@ func TestProvisionDeleteRefusesLifecycleActionsUntilItEnds(t *testing.T) {
 	del := func() <-chan int {
 		done := make(chan int, 1)
 		go func() {
-			r := httptest.NewRequest(http.MethodPost, "/apps/shop/provision-delete", nil)
+			r := httptest.NewRequest(http.MethodPost, "/apps/shop/provision-delete", strings.NewReader(url.Values{"password": {testPassword}}.Encode()))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			r.SetPathValue("project", "shop")
+			r = r.WithContext(withSession(r.Context(), &session.Session{Username: "operator"}))
 			w := httptest.NewRecorder()
 			e.srv.handleProvisionDelete(w, r)
 			done <- w.Code

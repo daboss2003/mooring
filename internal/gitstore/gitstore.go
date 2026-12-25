@@ -166,11 +166,11 @@ func (s *Store) Delete(ctx context.Context, project string) error {
 	return err
 }
 
-// Get returns a repo app's config (no secret material).
-func (s *Store) Get(project string) (Config, bool, error) {
+// Get returns a repo app's config (no secret material). A read that ctx ends is an error, never "not found".
+func (s *Store) Get(ctx context.Context, project string) (Config, bool, error) {
 	var c Config
 	var ad, pe int
-	err := s.db.QueryRow(
+	err := s.db.QueryRowContext(ctx,
 		`SELECT project, repo_url, git_ref, compose_path, dockerfile_path, mooring_file_path, auto_deploy, build_policy, cred_kind,
 		        deployed_commit, staged_commit, update_state, commits_behind, last_fetch_at, last_fetch_error,
 		        webhook_token_hash IS NOT NULL, preview_enabled, preview_of
@@ -255,9 +255,9 @@ func (s *Store) RefreshPreviewCreds(ctx context.Context, base, repoURL, privateP
 }
 
 // CountPreviews returns how many live previews exist for a base app (the per-base cap input).
-func (s *Store) CountPreviews(base string) (int, error) {
+func (s *Store) CountPreviews(ctx context.Context, base string) (int, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM app_git WHERE preview_of=?`, base).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM app_git WHERE preview_of=?`, base).Scan(&n)
 	return n, err
 }
 
@@ -314,11 +314,11 @@ func (s *Store) List() ([]Config, error) {
 	return out, rows.Err()
 }
 
-// Creds returns decrypted fetch credentials for a project.
-func (s *Store) Creds(project string) (git.Creds, error) {
+// Creds returns decrypted fetch credentials for a project. A read that ctx ends is an error.
+func (s *Store) Creds(ctx context.Context, project string) (git.Creds, error) {
 	var credEnc, khEnc []byte
 	var kind string
-	err := s.db.QueryRow(`SELECT cred_kind, cred_enc, known_hosts_enc FROM app_git WHERE project=?`, project).Scan(&kind, &credEnc, &khEnc)
+	err := s.db.QueryRowContext(ctx, `SELECT cred_kind, cred_enc, known_hosts_enc FROM app_git WHERE project=?`, project).Scan(&kind, &credEnc, &khEnc)
 	if err != nil {
 		return git.Creds{}, err
 	}
@@ -345,48 +345,61 @@ func (s *Store) Creds(project string) (git.Creds, error) {
 	return c, nil
 }
 
+// The record setters below return the database's error: nil means the write was made. A caller can then say when
+// a record of a deploy or a fetch was not made, instead of reporting it as done.
+
 // SetFetchResult records a successful fetch outcome + FSM transition.
-func (s *Store) SetFetchResult(ctx context.Context, project, stagedSha string, behind int, state string) {
+func (s *Store) SetFetchResult(ctx context.Context, project, stagedSha string, behind int, state string) error {
 	if !validState[state] {
 		state = "update_available"
 	}
-	_, _ = s.db.ExecContext(ctx,
+	_, err := s.db.ExecContext(ctx,
 		`UPDATE app_git SET staged_commit=?, commits_behind=?, update_state=?, last_fetch_at=?, last_fetch_error='' WHERE project=?`,
 		stagedSha, behind, state, time.Now().Unix(), project)
+	return err
 }
 
 // SetFetchError records a classified fetch error (never raw git stderr).
-func (s *Store) SetFetchError(ctx context.Context, project, classified string) {
-	_, _ = s.db.ExecContext(ctx, `UPDATE app_git SET last_fetch_at=?, last_fetch_error=? WHERE project=?`, time.Now().Unix(), classified, project)
+func (s *Store) SetFetchError(ctx context.Context, project, classified string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE app_git SET last_fetch_at=?, last_fetch_error=? WHERE project=?`, time.Now().Unix(), classified, project)
+	return err
 }
 
 // SetDeployed records a successful deploy (pins deployed_commit, FSM up_to_date).
-func (s *Store) SetDeployed(ctx context.Context, project, sha string) {
-	_, _ = s.db.ExecContext(ctx, `UPDATE app_git SET deployed_commit=?, update_state='up_to_date', commits_behind=0 WHERE project=?`, sha, project)
+func (s *Store) SetDeployed(ctx context.Context, project, sha string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE app_git SET deployed_commit=?, update_state='up_to_date', commits_behind=0 WHERE project=?`, sha, project)
+	return err
 }
 
 // SetDeployedBehind records a deploy of `sha` that is `behind` commits behind the staged tip —
 // used by ROLLBACK, where the app is intentionally moved to an OLDER commit while the branch tip
 // is still ahead. Setting the true state (not a false 'up_to_date') keeps the UI honest.
-func (s *Store) SetDeployedBehind(ctx context.Context, project, sha string, behind int) {
+func (s *Store) SetDeployedBehind(ctx context.Context, project, sha string, behind int) error {
 	state := "up_to_date"
 	if behind > 0 {
 		state = "update_available"
 	}
-	_, _ = s.db.ExecContext(ctx, `UPDATE app_git SET deployed_commit=?, update_state=?, commits_behind=? WHERE project=?`, sha, state, behind, project)
+	_, err := s.db.ExecContext(ctx, `UPDATE app_git SET deployed_commit=?, update_state=?, commits_behind=? WHERE project=?`, sha, state, behind, project)
+	return err
 }
 
 // SetAutoDeploy toggles a repo app's auto-deploy flag (used to PAUSE auto-deploy after a
 // rollback, so the next webhook can't silently re-promote the commit the operator rolled away).
-func (s *Store) SetAutoDeploy(ctx context.Context, project string, enabled bool) {
-	_, _ = s.db.ExecContext(ctx, `UPDATE app_git SET auto_deploy=? WHERE project=?`, b2i(enabled), project)
+func (s *Store) SetAutoDeploy(ctx context.Context, project string, enabled bool) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE app_git SET auto_deploy=? WHERE project=?`, b2i(enabled), project)
+	return err
 }
 
+// errUnknownState is SetState's refusal of a state the FSM doesn't have; nothing is written.
+var errUnknownState = errors.New("gitstore: unknown update state")
+
 // SetState transitions the FSM (e.g. deploying, update_blocked).
-func (s *Store) SetState(ctx context.Context, project, state string) {
-	if validState[state] {
-		_, _ = s.db.ExecContext(ctx, `UPDATE app_git SET update_state=? WHERE project=?`, state, project)
+func (s *Store) SetState(ctx context.Context, project, state string) error {
+	if !validState[state] {
+		return errUnknownState
 	}
+	_, err := s.db.ExecContext(ctx, `UPDATE app_git SET update_state=? WHERE project=?`, state, project)
+	return err
 }
 
 // RotateWebhook generates a new webhook URL token and a new HMAC signing secret and

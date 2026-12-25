@@ -88,3 +88,57 @@ func TestCollectorRecordsAttributesAndAlerts(t *testing.T) {
 		t.Errorf("unattributed host must be dropped: before=%d after=%d", before, after)
 	}
 }
+
+// Errors through a catch-all route (*.apex) are one route on the Errors page, under the route's own
+// *.apex name, not one route per tenant name; an exact route under the apex keeps its own group, and a
+// host the catch-all doesn't serve (claimed, or two labels deep) is not recorded.
+func TestCollectorGroupsCatchAllUnderItsRoute(t *testing.T) {
+	var clk int64 = 1000
+	store := newWithClock(filepath.Join(t.TempDir(), "e.jsonl"), func() time.Time { return time.Unix(clk, 0) })
+	idx := edgemetrics.NewHostIndex()
+	idx.SetClaimed([]edgemetrics.Route{
+		{Host: "*.tenants.example.com", Key: edgemetrics.Key{App: "shop", Service: "web"}},
+		{Host: "api.tenants.example.com", Key: edgemetrics.Key{App: "shop", Service: "api"}},
+	}, []string{"dash.tenants.example.com"})
+	al := &fakeAlerter{}
+	c := NewCollector(store, idx, al)
+	c.now = func() int64 { return clk }
+
+	line := func(status int, host, uri string) []byte {
+		return []byte(fmt.Sprintf(`{"status":%d,"request":{"host":%q,"uri":%q,"method":"GET","remote_ip":"192.0.2.9"}}`, status, host, uri))
+	}
+	c.Ingest(line(502, "acme.tenants.example.com", "/a"))
+	c.Ingest(line(404, "Globex.Tenants.example.com", "/b"))
+	c.Ingest(line(500, "initech.tenants.example.com", "/webhook/TOKENtokenTOKENtoken0123"))
+	c.Ingest(line(503, "api.tenants.example.com", "/c"))
+	c.Ingest(line(500, "dash.tenants.example.com", "/login"))
+	c.Ingest(line(404, "a.b.tenants.example.com", "/"))
+
+	routes := store.Routes()
+	byHost := map[string]int{}
+	for _, r := range routes {
+		byHost[r.Host] = r.Count24h
+		if r.Host == "*.tenants.example.com" && (r.App != "shop" || r.Service != "web" || r.Prefix != "" || r.Count5xx != 2) {
+			t.Errorf("catch-all group: %+v", r)
+		}
+	}
+	if len(routes) != 2 || byHost["*.tenants.example.com"] != 3 || byHost["api.tenants.example.com"] != 1 {
+		t.Fatalf("routes = %+v, want the catch-all (3 errors) and api (1)", routes)
+	}
+	var paths []string
+	for _, e := range store.Errors("shop", "*.tenants.example.com", "", "", 10) {
+		paths = append(paths, e.Path)
+	}
+	if want := []string{"/webhook/…", "/b", "/a"}; fmt.Sprint(paths) != fmt.Sprint(want) {
+		t.Errorf("catch-all entries = %q, want %q (newest first, the webhook token redacted)", paths, want)
+	}
+
+	// The erroring-route alert counts the catch-all as one route too.
+	for i := 0; i < err5xxAlert; i++ {
+		c.Ingest(line(500, fmt.Sprintf("t%d.tenants.example.com", i), "/"))
+	}
+	al.waitFired(t, 1)
+	if al.last.DedupeKey != "edgeerr:"+RouteKey("shop", "*.tenants.example.com", "") || al.last.Target != "shop/web" {
+		t.Errorf("alert %+v", al.last)
+	}
+}

@@ -37,6 +37,7 @@ type serviceView struct {
 	HasOps                    bool                // the service declares an enabled (non-basic) ops endpoint → live-poll its fragment
 	Ops                       *ops.Result         // live ops probe (RICH queues/metrics); nil if no ops endpoint or unreachable
 	MetricsRetentionText      string              // how long CPU/mem history is kept, e.g. "7 days" (from monitor.metrics_retention)
+	Range                     string              // the charts' range (?range=): 1h, 24h or 7d
 }
 
 // metricsRetentionText renders a metrics-retention duration for the service page's trends note.
@@ -182,6 +183,13 @@ func (s *Server) handleServiceGet(w http.ResponseWriter, r *http.Request) {
 		app = snap.AppByProject(project)
 	}
 	sv := &serviceView{Project: project, Service: service}
+	rg, ok := parseMetricsRange(r.URL.Query().Get("range"))
+	if !ok {
+		// Intentional: a bad ?range= (an old or hand-edited link) shows the page at the default range rather
+		// than an error; only the metrics endpoint refuses it.
+		rg = serviceMetricsRanges[0]
+	}
+	sv.Range = rg.Name
 	// A scaled service has many containers (copies) sharing one service name; ?copy=<id> selects
 	// the specific one, else the first. Without this every copy resolved to the newest.
 	if chosen, copies, found := selectCopy(app, service, r.URL.Query().Get("copy")); found {

@@ -115,7 +115,14 @@ func setNum(f map[string]any, k string, v float64) {
 	}
 }
 
-// Audit converts one Mooring audit event recorded at ts (Kind siem.KindMooringPrefix+Action).
+// LockoutUnavailable is the detail of the audit event of a sign-in or re-authentication Mooring refused
+// because of a database fault: the lockout could not be read or the attempt counted (no password was
+// checked), or the right password and 2FA code were sent and the code's use could not be recorded. Neither
+// is a guess. internal/web lockout.go lockoutUnavailable. Audit marks such an event f.unavailable: true.
+const LockoutUnavailable = "lockout unavailable"
+
+// Audit converts one Mooring audit event recorded at ts (Kind siem.KindMooringPrefix+Action). A refusal
+// whose detail is LockoutUnavailable has f.unavailable: true; the sign-in rules leave it out.
 func Audit(ts time.Time, ev audit.Event) siem.Event {
 	e := siem.Event{TS: ts, Src: siem.SrcMooring, Kind: siem.KindMooringPrefix + ev.Action, Lvl: siem.LvlInfo,
 		Actor: ev.Actor, IP: ev.IP, Msg: ev.Detail, Out: siem.OutFailure}
@@ -130,13 +137,17 @@ func Audit(ts time.Time, ev audit.Event) siem.Event {
 	case ev.Level == audit.Security && !ok:
 		e.Lvl = siem.LvlWarn
 	}
-	if ev.Target != "" || ev.UA != "" {
+	unavailable := !ok && ev.Detail == LockoutUnavailable
+	if ev.Target != "" || ev.UA != "" || unavailable {
 		e.F = map[string]any{}
 		if ev.Target != "" {
 			e.F["target"] = ev.Target
 		}
 		if ev.UA != "" {
 			e.F["ua"] = ev.UA
+		}
+		if unavailable {
+			e.F["unavailable"] = true
 		}
 	}
 	return e

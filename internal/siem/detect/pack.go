@@ -38,6 +38,12 @@ const notForged = " -f.sender_mismatch:true"
 // method but the ones that guess nothing: publickey, none, hostbased, GSSAPI).
 const sshAttempt = "src:host kind:ssh.login out:failure -f.method:publickey -f.method:none -f.method:hostbased -f.method:gssapi*"
 
+// mooringSignInFailure is a failed Mooring sign-in that counts as an attempt: a refusal while sign-in was
+// unavailable (f.unavailable, a database fault: the lockout could not be read or the attempt counted, so no
+// password was checked, or a right 2FA code's use could not be recorded) is no guess and is left out (owner
+// decision). A refusal while locked out counts.
+const mooringSignInFailure = "src:mooring kind:mooring.login out:failure -f.unavailable:true"
+
 const (
 	minute = time.Minute
 	hour   = time.Hour
@@ -135,17 +141,17 @@ var pack = []packRule{
 	{siem.Rule{ID: "mooring.login_bruteforce", Name: "Mooring sign-in brute force",
 		Description: "Many failed sign-ins to the Mooring dashboard from one address.",
 		Type:        siem.RuleThreshold, Severity: siem.SevHigh, MITRE: []string{"T1110.001"},
-		Query: "src:mooring kind:mooring.login out:failure", GroupBy: "ip", Count: 10, Window: 15 * minute},
+		Query: mooringSignInFailure, GroupBy: "ip", Count: 10, Window: 15 * minute},
 		packInfo{noun: "failed sign-ins"}},
 	{siem.Rule{ID: "mooring.login_spray", Name: "Mooring sign-in spray",
 		Description: "Failed sign-ins to the Mooring dashboard for many user names from one address.",
 		Type:        siem.RuleDistinct, Severity: siem.SevHigh, MITRE: []string{"T1110.003"},
-		Query: "src:mooring kind:mooring.login out:failure", GroupBy: "ip", Field: "actor", Count: 5, Window: 30 * minute},
+		Query: mooringSignInFailure, GroupBy: "ip", Field: "actor", Count: 5, Window: 30 * minute},
 		packInfo{fieldNoun: "user names"}},
 	{siem.Rule{ID: "mooring.login_success_after_failures", Name: "Mooring sign-in after failed attempts",
 		Description: "A successful sign-in to the Mooring dashboard from an address that failed several times just before.",
 		Type:        siem.RuleSequence, Severity: siem.SevCritical, MITRE: []string{"T1110.001", "T1078"},
-		Query: "src:mooring kind:mooring.login out:failure", Then: "src:mooring kind:mooring.login out:success",
+		Query: mooringSignInFailure, Then: "src:mooring kind:mooring.login out:success",
 		GroupBy: "ip", Count: 5, Window: hour, Response: signOut},
 		packInfo{noun: "failed sign-ins", thenNoun: "a successful sign-in"}},
 	{siem.Rule{ID: "mooring.login_new_country", Name: "Mooring sign-in from a new country",

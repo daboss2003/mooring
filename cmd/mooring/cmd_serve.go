@@ -585,6 +585,7 @@ func cmdServe(args []string) error {
 	secLogs.followEdgeHosts(edgeRoutes.List) // the traffic baseline learns the hosts the edge serves
 	selfHealStore := selfheal.NewStore(db)
 	scalingStore := scale.NewStore(db)
+	scalingStore.SetLogger(log)
 	apiTokenStore := apitoken.NewStore(db)
 	cronStore := cronstore.New(db)
 	// Encrypted Mooring-state backups (master key reused as the AES-256 key; restore
@@ -675,6 +676,9 @@ func cmdServe(args []string) error {
 	var edgeRecon *edge.Reconciler
 	var dnsPlugins *edge.DNSPlugins     // per-provider Caddy DNS plugin state (nil without dns01 or an owned edge)
 	var edgeAgg *edgemetrics.Aggregator // edge-measured latency/req-rate for source:edge autoscaling (nil unless the edge is owned)
+	var edgeHist *edgemetrics.History   // the per-minute request history the edge feeds (nil unless the edge is owned)
+	var edgeAccessLogOn func() bool     // the reconciler's access-log rule (nil unless the edge is owned)
+	var refreshEdgeIdx func()           // rebuilds the access-log attribution (nil unless the edge is owned)
 	// Supervised children (the edge's Caddy, the L4 nginx) that are restarted when a package upgrade
 	// replaces the files they run; the watcher starts after the L4 block.
 	var staleChildren []hostproc.Child
@@ -941,67 +945,59 @@ func cmdServe(args []string) error {
 				},
 			})
 
-			// Edge-measured autoscaling signals (source:edge). The edge emits a per-request access
-			// log to STDOUT (only while some enabled policy uses a source:edge metric — the reactive
-			// predicate below), the supervisor captures it in-process, and a rolling per-service
-			// window feeds p95-latency / req-rate to the scaler. Access logs never touch journald;
-			// Caddy's own logs + errors stay on STDERR. A request with a bogus Host header can't be
-			// attributed to any service (the index only knows real routes), so it's dropped.
-			edgeAgg = edgemetrics.New(30 * time.Second)
-			edgeIdx := edgemetrics.NewHostIndex()
-			refreshEdgeIdx := func() {
-				if routes, lerr := edgeRoutes.List(); lerr == nil {
-					edgeIdx.Set(edgeAccessRoutes(routes))
-				}
-			}
-			refreshEdgeIdx() // seed before the child starts logging
-			// Each access-log line feeds BOTH the autoscaling metrics collector and the per-route
-			// error log (4xx/5xx). The line is json-parsed ONCE here and the parsed record handed to
-			// both — this runs on the single access-log drain goroutine, so it stays cheap.
-			metricsColl := edgemetrics.NewCollector(edgeAgg, edgeIdx)
-			var errAlerts edgeerr.Alerter
-			if cfg.Alerting.Enabled {
-				errAlerts = alertStore
-			}
-			errColl := edgeerr.NewCollector(edgeErrStore, edgeIdx, errAlerts)
-			var blocked func(netip.Addr) bool
-			if blocker != nil {
-				blocked = blocker.Blocked
-			}
-			sup.AccessLine = edgeAccessLine(secLogs.edgeLine, metricsColl, errColl, cfg.Server.RouteErrorLogOn(), blocked)
-			// Turn Caddy's access log on/off per reconcile: on when any enabled policy uses a
-			// source:edge metric, the route error log is enabled (default) or security logs are
-			// collecting. Enabling either of the first two takes effect on the next cycle without a
-			// restart; an edge with none pays nothing.
-			edgeRecon.SetAccessLog(func() bool {
-				return secLogs.running() || scalingStore.HasEdgeMetric() || cfg.Server.RouteErrorLogOn()
-			})
-			// Re-check catch-all consent every reconcile against the live config (a dashboard save or a
-			// SIGHUP): if the operator revokes `catch_all` or drops dns01 on a namespace, its stored
-			// catch-all is dropped at the next cycle instead of serving until the app redeploys. Until the
-			// dashboard exists the live config is the one serve started with.
-			edgeRecon.SetCatchAllConsent(catchAllConsent(cfg, func() *config.Config {
+			// Edge-measured signals and request history. The edge emits a per-request access log to STDOUT
+			// while edgeAccessLogOn holds (below), the supervisor captures it in-process, and each request
+			// attributed to a service feeds a rolling per-service window (p95 latency / req-rate for
+			// source:edge scaling) and the per-minute request history the service page charts. Access logs
+			// never touch journald; Caddy's own logs + errors stay on STDERR. A request with a bogus Host
+			// header can't be attributed to any service (the index only knows real routes), so it's dropped.
+			meas := newEdgeMeasurement()
+			edgeAgg, edgeHist = meas.agg, meas.hist
+			// Catch-all consent, re-checked against the live config (a dashboard save or a SIGHUP): if the
+			// operator revokes `catch_all` or drops dns01 on a namespace, its stored catch-all is dropped at
+			// the next reconcile instead of serving until the app redeploys, and its names are no longer
+			// attributed to it. Until the dashboard exists the live config is the one serve started with.
+			catchAllOK := catchAllConsent(cfg, func() *config.Config {
 				if s := guardSrv.Load(); s != nil {
 					return s.Live()
 				}
 				return cfg
-			}))
-			// Keep the host→service attribution index fresh (a deploy/route edit changes it); same
-			// 15s cadence as the edge pool refresh.
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				t := time.NewTicker(15 * time.Second)
-				defer t.Stop()
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case <-t.C:
-						refreshEdgeIdx()
-					}
+			})
+			edgeRecon.SetCatchAllConsent(catchAllOK)
+			// The attribution follows what the render reads: the routes, the cert bindings, the dashboard
+			// host and catch-all consent. It is rebuilt at every reconcile (edgeIdxOnReconcile, wired with
+			// the pool discoverer below), so it changes when the edge's config does. idxMu: the last rebuild
+			// to start reads the newest state.
+			var idxMu sync.Mutex
+			refreshEdgeIdx = func() {
+				idxMu.Lock()
+				defer idxMu.Unlock()
+				if routes, lerr := edgeRoutes.List(); lerr == nil {
+					setEdgeAccessIndex(meas.idx, routes, cfgStore.AllCertHosts(), base, catchAllOK)
 				}
-			}()
+			}
+			refreshEdgeIdx() // seed before the child starts logging
+			// Each access-log line feeds BOTH the measurement collector and the per-route error log
+			// (4xx/5xx). The line is json-parsed ONCE here and the parsed record handed to both — this runs
+			// on the single access-log drain goroutine, so it stays cheap.
+			var errAlerts edgeerr.Alerter
+			if cfg.Alerting.Enabled {
+				errAlerts = alertStore
+			}
+			errColl := edgeerr.NewCollector(edgeErrStore, meas.idx, errAlerts)
+			var blocked func(netip.Addr) bool
+			if blocker != nil {
+				blocked = blocker.Blocked
+			}
+			sup.AccessLine = edgeAccessLine(secLogs.edgeLine, meas.coll, errColl, cfg.Server.RouteErrorLogOn(), blocked)
+			// Turn Caddy's access log on/off per reconcile: on when any enabled policy uses a source:edge
+			// metric, the route error log is enabled (default) or security logs are collecting. Enabling
+			// either of the first two takes effect on the next cycle without a restart. The service page and
+			// the request history read the same rule.
+			edgeAccessLogOn = func() bool {
+				return secLogs.running() || scalingStore.HasEdgeMetric() || cfg.Server.RouteErrorLogOn()
+			}
+			edgeRecon.SetAccessLog(edgeAccessLogOn)
 
 			wg.Add(1)
 			go func() { defer wg.Done(); sup.Run(ctx) }()
@@ -1016,6 +1012,12 @@ func cmdServe(args []string) error {
 	if edgeReason != "" {
 		late.noEdge(edgeReason) // why automatic blocks are refused
 	}
+	// The per-minute edge request history (edge_metrics): written once a minute and at shutdown, pruned by
+	// monitor.metrics_retention. Outside the edge block: without an owned edge it records nothing but still
+	// prunes. Joined before the deferred db.Close.
+	edgeHistory := edgemetrics.NewHistoryStore(db, edgeHist, cfg.Monitor.MetricsRetention.D(), edgeAccessLogOn, log)
+	wg.Add(1)
+	go func() { defer wg.Done(); edgeHistory.Run(ctx) }()
 
 	// Managed L4 (TCP/UDP) load balancer (opt-in via edge.l4_enabled): a supervised
 	// child nginx-stream fronting fixed public ports (DNS/DoT/MQTTS) for internal
@@ -1153,6 +1155,7 @@ func cmdServe(args []string) error {
 		EdgeRoutes:   edgeRoutes,
 		EdgeRecon:    edgeRecon,
 		EdgeReason:   edgeReason,
+		EdgeHistory:  edgeHistory,
 		L4Routes:     l4Routes,
 		L4Reconcile:  l4Reconcile,
 		DefStore:     defStore,
@@ -1170,6 +1173,9 @@ func cmdServe(args []string) error {
 
 		// The catch-all deploy gate, catch-all watch and Edge page read the DNS plugin state.
 		EdgeDNSPlugins: dnsPlugins,
+
+		// The service page's request charts say why they are empty when the access log is off.
+		EdgeAccessLogOn: edgeAccessLogOn,
 
 		// The owner-only Security logs page, and every audit event copied into security logs.
 		SecurityLogs:      secLogs.webSource(),
@@ -1305,7 +1311,8 @@ func cmdServe(args []string) error {
 	// panic on a method call).
 	var edgePool scale.EdgeReconciler
 	if edgeRecon != nil {
-		edgeRecon.SetPoolDiscoverer(srv.DiscoverEdgePools)
+		// Every reconcile also rebuilds the access-log attribution first (edgeIdxOnReconcile).
+		edgeRecon.SetPoolDiscoverer(edgeIdxOnReconcile(refreshEdgeIdx, srv.DiscoverEdgePools))
 		// POST /api/v1/apps/<app>/deploy on the dashboard hostname is open at the edge to the address
 		// ranges of active deploy tokens (the dashboard still checks the token).
 		edgeRecon.SetAPIDeployRanges(srv.APIDeployRanges)
@@ -1420,7 +1427,7 @@ func cmdServe(args []string) error {
 		Snap:             mon.Snapshot,
 		Sem:              dockerSem,
 		Scaler:           srv,
-		RemoveContainers: func(ctx context.Context, app string, ids []string) error { return srv.RemoveReplica(ctx, app, ids) },
+		RemoveContainers: srv.RemoveReplica,
 		Edge:             edgePool,
 		Log:              log,
 		Interval:         cfg.Monitor.PollInterval.D(),
@@ -1433,47 +1440,20 @@ func cmdServe(args []string) error {
 		// entirely (inert — never pins scaling), rather than reading them as phantom zero-load.
 		EdgeStats: edgeStats,
 		EdgeLive:  edgeLive,
+		// The skip sets, read once per tick from the self-heal store. A read error skips the whole tick
+		// (nothing scaled) rather than reading as "nothing held / given up on / busy".
 		// Operator-held services (a manual per-service stop / app stop) are skipped by the scaler
-		// so a deliberately-stopped replica is not relaunched. Read once per tick from the same
-		// service_held table the self-heal supervisor consults.
-		Held: func() map[scale.Key]bool {
-			out := map[scale.Key]bool{}
-			if h, err := selfHealStore.ActiveHeld(); err == nil {
-				for k := range h {
-					out[scale.Key{App: k.App, Service: k.Service}] = true
-				}
-			}
-			return out
-		},
+		// so a deliberately-stopped replica is not relaunched (the service_held table the self-heal
+		// supervisor consults).
+		Held: scale.HeldFrom(selfHealStore),
 		// A self-heal circuit-open service has been given up on (a crash loop the breaker stopped);
 		// the scaler must not relaunch it and re-arm the loop.
-		CircuitOpen: func() map[scale.Key]bool {
-			out := map[scale.Key]bool{}
-			if all, err := selfHealStore.LoadAll(); err == nil {
-				for k, f := range all {
-					if f.Phase == selfheal.CircuitOpen {
-						out[scale.Key{App: k.App, Service: k.Service}] = true
-					}
-				}
-			}
-			return out
-		},
+		CircuitOpen: scale.CircuitOpenFrom(selfHealStore),
 		// Services self-heal is working on (or waiting on a dependency for, or reporting unhealthy):
 		// the scaler adds no copy to them meanwhile.
-		SelfHealBusy: func() map[scale.Key]bool {
-			out := map[scale.Key]bool{}
-			if all, err := selfHealStore.LoadAll(); err == nil {
-				for k, f := range all {
-					switch f.Phase {
-					case selfheal.Remediating, selfheal.WaitingOnDependency, selfheal.Unhealthy:
-						out[scale.Key{App: k.App, Service: k.Service}] = true
-					}
-				}
-			}
-			return out
-		},
-		Gate:    startGate,
-		Observe: observeStarts,
+		SelfHealBusy: scale.SelfHealBusyFrom(selfHealStore),
+		Gate:         startGate,
+		Observe:      observeStarts,
 		StopGrace: func(app, service string) time.Duration {
 			if info, ok := srv.SelfHealServices(app); ok {
 				return info[service].StopGrace
@@ -1489,15 +1469,7 @@ func cmdServe(args []string) error {
 		},
 		// Apps with an active expected_down lease have an operator lifecycle/deploy action in flight;
 		// the scaler defers to the write plane (and this closes the stop→hold-write gap).
-		BusyApps: func() map[string]bool {
-			out := map[string]bool{}
-			if leases, err := selfHealStore.ActiveExpectedDown(time.Now().Unix()); err == nil {
-				for app := range leases {
-					out[app] = true
-				}
-			}
-			return out
-		},
+		BusyApps: scale.BusyAppsFrom(selfHealStore),
 		// Runtime candidacy re-check (C3/C4) from docker inspect, every tick: a
 		// service that gains a shared RW volume or now runs a stateful image loses
 		// candidacy and is scaled back to the floor (closes a post-enable compose
@@ -1527,6 +1499,7 @@ func cmdServe(args []string) error {
 	})
 	srv.SetReplicaNudger(func(app, service string, delta int) { scaler.Nudge(app, service, delta) })
 	srv.SetReplicaStopper(func(app, service, containerID string) { scaler.StopReplica(app, service, containerID) })
+	srv.SetRemovalNoter(scaler.NoteRemoval) // self-healing's removals by id hold the scaler's own back until a newer view
 	wg.Add(1)
 	go func() { defer wg.Done(); scaler.Run(ctx) }()
 
@@ -1861,14 +1834,32 @@ func edgeAccessLine(security func([]byte), metrics *edgemetrics.Collector, errs 
 	}
 }
 
-// edgeAccessRoutes maps the enabled edge routes to the access-log attribution table (host + path
-// prefix → service). A route's Upstream is a "service:port" selector, so its host part is the
-// compose service name — the same (App=AppID, Service) key the scaler uses. Disabled routes and any
-// with an empty service are skipped.
-func edgeAccessRoutes(routes []edge.Route) []edgemetrics.Route {
+// edgeMeasurement is what the edge's access log feeds: the rolling window the scaler reads (source: edge),
+// the per-minute request history, and the host index both attribute requests with.
+type edgeMeasurement struct {
+	agg  *edgemetrics.Aggregator
+	hist *edgemetrics.History
+	idx  *edgemetrics.HostIndex
+	coll *edgemetrics.Collector
+}
+
+func newEdgeMeasurement() edgeMeasurement {
+	agg, hist, idx := edgemetrics.New(30*time.Second), edgemetrics.NewHistory(), edgemetrics.NewHostIndex()
+	return edgeMeasurement{agg: agg, hist: hist, idx: idx, coll: edgemetrics.NewCollector(agg, idx).WithHistory(hist)}
+}
+
+// edgeAccessRoutes maps the edge routes it serves to the access-log attribution table (host + path
+// prefix → service). A route's Upstream is a "service:port" selector, so its host part is the compose
+// service name — the same (App=AppID, Service) key the scaler uses. Disabled routes, any with an empty
+// service, and a catch-all whose namespace has no consent (catchAllOK false; the reconciler drops it, as
+// keepCatchAlls does) are skipped. A nil catchAllOK keeps every catch-all, as the reconciler does.
+func edgeAccessRoutes(routes []edge.Route, catchAllOK func(apex string) bool) []edgemetrics.Route {
 	out := make([]edgemetrics.Route, 0, len(routes))
 	for _, rt := range routes {
 		if !rt.Enabled {
+			continue
+		}
+		if rt.CatchAll && catchAllOK != nil && !catchAllOK(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(rt.Hostname)), "*.")) {
 			continue
 		}
 		svc := rt.Upstream
@@ -1885,6 +1876,48 @@ func edgeAccessRoutes(routes []edge.Route) []edgemetrics.Route {
 		})
 	}
 	return out
+}
+
+// setEdgeAccessIndex sets idx from the edge's state: the routes requests are attributed to
+// (edgeAccessRoutes) less those on a host the edge refuses (edge.RefusedHosts: the dashboard hostname, a
+// CA not in edge.cas), and the hosts a catch-all never serves — the dashboard host, every exact route in
+// any state, every cert-binding host — which is edge.Render's claimed-host rule. base is the edge's
+// render base; only its AdminHostname and CAs are read.
+func setEdgeAccessIndex(idx *edgemetrics.HostIndex, routes []edge.Route, certHosts []cfgstore.CertHost, base edge.BaseConfig, catchAllOK func(apex string) bool) {
+	claimed := make([]string, 0, 1+len(routes)+len(certHosts))
+	claimed = append(claimed, base.AdminHostname)
+	for _, rt := range routes {
+		claimed = append(claimed, rt.Hostname) // a catch-all's own *.apex name claims nothing (SetClaimed)
+	}
+	certOnly := make([]edge.CertHost, len(certHosts))
+	for i, ch := range certHosts {
+		claimed = append(claimed, ch.Hostname)
+		certOnly[i] = edge.CertHost{Hostname: ch.Hostname, CA: ch.CA, AppID: ch.Project}
+	}
+	// A refused host is served for no app, so none is credited with its requests; it stays claimed, as
+	// Render keeps it out of a catch-all.
+	refused := edge.RefusedHosts(base, routes, certOnly)
+	served := edgeAccessRoutes(routes, catchAllOK)
+	kept := served[:0]
+	for _, r := range served {
+		if _, no := refused[strings.ToLower(strings.TrimSpace(r.Host))]; !no {
+			kept = append(kept, r)
+		}
+	}
+	idx.SetClaimed(kept, claimed)
+}
+
+// edgeIdxOnReconcile wraps the edge's pool discoverer, which every reconcile calls first, so the
+// access-log attribution is rebuilt at each one: a deploy's or route edit's, a cert binding change's, the
+// periodic one that drops a catch-all whose consent was revoked. The attribution then changes when the
+// edge's config does.
+func edgeIdxOnReconcile(refresh func(), discover func(context.Context, []edge.Route, map[string]bool) edge.Discovery) func(context.Context, []edge.Route, map[string]bool) edge.Discovery {
+	return func(ctx context.Context, routes []edge.Route, exclude map[string]bool) edge.Discovery {
+		if refresh != nil {
+			refresh()
+		}
+		return discover(ctx, routes, exclude)
+	}
 }
 
 // edgeCAs maps the configured private CAs to the edge render's CA type (the trusted-root

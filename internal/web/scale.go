@@ -15,6 +15,7 @@ import (
 	"github.com/daboss2003/mooring/internal/provision"
 	"github.com/daboss2003/mooring/internal/provstore"
 	"github.com/daboss2003/mooring/internal/scale"
+	"github.com/daboss2003/mooring/internal/selfheal"
 )
 
 // Scale makes *Server the auto-scaler's Scaler: it changes a service's replica count
@@ -73,19 +74,41 @@ func scaleJob(target dockerexec.Job, service string, replicas int) dockerexec.Jo
 	return job
 }
 
-// RemoveReplica removes specific replica container(s) of a service by id (docker rm -f), for the
-// auto-scaler's targeted per-replica stop. Called with the one-docker-child semaphore already held (the
-// scaler acquires it before calling, like Scale). A protected project is refused (authority never
-// widens what may run). The caller has already verified the ids belong to this app+service.
-func (s *Server) RemoveReplica(ctx context.Context, appProject string, ids []string) error {
+// RemoveReplica removes copies of one service by id (`docker rm -f -- <id>…`) for the autoscaler: the
+// operator's "Stop this copy", the copies it sheds from a service self-healing gave up on, and a down-move
+// of a service with a stopped copy. Called with the one-docker-child semaphore already held (the scaler takes
+// it first, like Scale). A protected project is refused, and so is any id that isn't a container of the
+// service in the current snapshot. The app's expected_down lease is read again with the slot held
+// (selfheal.ErrLeased: nothing ran).
+func (s *Server) RemoveReplica(ctx context.Context, appProject, service string, ids []string) error {
 	if s.runner == nil {
 		return fmt.Errorf("write plane unavailable")
 	}
 	if s.cfg.IsProtectedProject(appProject) {
 		return fmt.Errorf("refusing to modify a protected project %q", appProject)
 	}
+	var app *monitor.App
+	if snap := s.snapshot(); snap != nil {
+		app = snap.AppByProject(appProject)
+	}
+	if app == nil {
+		return fmt.Errorf("app %q not found", appProject)
+	}
+	for _, id := range ids {
+		if !hexIDRe.MatchString(id) || !serviceHasCopy(*app, service, id) {
+			return fmt.Errorf("container %s is not a copy of %s/%s", shortContainerID(id), appProject, service)
+		}
+	}
+	// Read again with the slot held: a deploy's stop step may have taken the lease since the tick read it.
+	if err := s.leaseRecheck("scale", appProject, service); err != nil {
+		return err
+	}
 	return s.runner.RemoveContainersHeld(ctx, ids, nil)
 }
+
+// copiesNotListed is the refusal of "Stop this copy" (runLifecycle) and of ±1 replica (handleReplicaNudge) while the
+// latest container list is capped (monitor.Snapshot.Truncated): copies of the service can be missing from it.
+const copiesNotListed = "this host runs more containers than Mooring lists (500), so the copies of this service can't all be seen; nothing was changed"
 
 // SetReplicaNudger wires the scaler's manual ±replica entry point (set post-construction by
 // cmd_serve, like the circuit clearer, to avoid an import cycle with the watcher goroutine).
@@ -94,6 +117,18 @@ func (s *Server) SetReplicaNudger(f func(app, service string, delta int)) { s.re
 // SetReplicaStopper wires the scaler's targeted per-replica stop (remove one specific copy). Set
 // post-construction like SetReplicaNudger.
 func (s *Server) SetReplicaStopper(f func(app, service, containerID string)) { s.replicaStopper = f }
+
+// SetRemovalNoter wires the scaler's record of copies removed by id outside it (scale.Watcher.NoteRemoval):
+// Remediate calls it after removing copies of a service, with the docker slot still held, so the scaler plans
+// no removal of its own on a view taken before. f must not block. Set post-construction like SetReplicaNudger;
+// nil unsets it.
+func (s *Server) SetRemovalNoter(f func(app, service string)) {
+	if f == nil {
+		s.removalNoter.Store(nil)
+		return
+	}
+	s.removalNoter.Store(&f)
+}
 
 // handleReplicaNudge applies a manual one-step replica change (dir=up/down → +1/−1) to a scalable
 // service. Only a service with an ENABLED scaling policy can be nudged — the scaler manages only
@@ -122,9 +157,35 @@ func (s *Server) handleReplicaNudge(w http.ResponseWriter, r *http.Request) {
 	}
 	// Only a scaler-managed (enabled-policy) service can be nudged; otherwise the tick would
 	// silently drop the request (it steps only enabled policies).
-	if pr, ok, err := s.scaling.PolicyFor(scale.Key{App: project, Service: service}); err != nil || !ok || !pr.Enabled {
+	pr, ok, err := s.scaling.PolicyFor(scale.Key{App: project, Service: service})
+	if err != nil {
+		// Fail closed, and say so: nothing is queued for a policy that can't be read.
+		s.log.Warn("replica nudge: the scaling policy can't be read", "project", project, "service", service, "err", err)
+		http.Error(w, "the scaling policy can't be read; try again later", http.StatusServiceUnavailable)
+		return
+	}
+	if !ok || !pr.Enabled {
 		http.Error(w, "auto-scaling is not enabled for this service", http.StatusBadRequest)
 		return
+	}
+	// The scaler makes no scale call while the container list is capped: nothing is queued for it.
+	if snap := s.snapshot(); snap != nil && snap.Truncated {
+		http.Error(w, copiesNotListed, http.StatusConflict)
+		return
+	}
+	// The scaler never adds a copy to a service self-healing gave up on: the tick would drop the +1.
+	if delta > 0 {
+		states, err := s.readSupervisorStates(project)
+		if err != nil {
+			// Fail closed: the scaler doesn't scale while this state can't be read either.
+			s.log.Warn("replica +1: the self-healing state can't be read", "project", project, "service", service, "err", err)
+			http.Error(w, "the self-healing state can't be read; try again later", http.StatusServiceUnavailable)
+			return
+		}
+		if states[service] == string(selfheal.CircuitOpen) {
+			http.Error(w, "self-healing gave up on this service; clear its self-heal circuit first", http.StatusConflict)
+			return
+		}
 	}
 	if s.replicaNudger != nil {
 		s.replicaNudger(project, service, delta)

@@ -303,7 +303,7 @@ func (s *Server) noteAppRules(ctx context.Context, slug string) {
 // legacy provisioned app, none for a project in neither store. known=false: a store couldn't be read.
 func (s *Server) appRules(ctx context.Context, slug string) (_ *AppRules, known bool) {
 	if s.gitStore != nil {
-		cfg, ok, err := s.gitStore.Get(slug)
+		cfg, ok, err := s.gitStore.Get(ctx, slug)
 		if err != nil {
 			return nil, false
 		}
@@ -968,7 +968,13 @@ func (s *Server) missingComposeError(slug string) error {
 // app. A store that can't be read counts as yes (the advice to deploy is the safe one).
 func (s *Server) deploysApp(slug string) bool {
 	if s.gitStore != nil {
-		if _, ok, err := s.gitStore.Get(slug); err != nil || ok {
+		// Intentional: a context of its own, bounded by lifecycleAfterWait. This runs inside compose calls (a
+		// missing compose file's error), some made with the gitDeploy gate or the docker slot held, and none
+		// passes a context down to here.
+		ctx, cancel := context.WithTimeout(context.Background(), lifecycleAfterWait)
+		_, ok, err := s.gitStore.Get(ctx, slug)
+		cancel()
+		if err != nil || ok {
 			return true
 		}
 	}

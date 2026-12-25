@@ -3,7 +3,7 @@
 The **Server** tab (under **System** in the sidebar) is a read-only window into the
 host Mooring runs on — a task-manager-and-file-viewer for your box, plus a tidy-up
 for old Mooring downloads. It is built to **look, not break**: everything is
-read-only except one narrow, re-authenticated action (deleting an old `.deb`).
+read-only except one narrow action: deleting an old `.deb`.
 
 ## What it shows
 
@@ -36,7 +36,13 @@ server these are usually the main thing that fills the disk.
   (dangling images) + a build-cache trim, and streams the output. It only removes
   **garbage**: Docker never prunes a tagged image or one used by a container
   (running *or* stopped), and a Mooring rollback rebuilds its image — so this can
-  never delete a running app, a rollback target, or any data volume.
+  never delete a running app, a rollback target, or any data volume. The reclaim
+  runs to the end, at most 10 minutes, even if the page is closed. After 20
+  seconds without output, the output shows `… still working (<time>)`. When the
+  browser reads the output more slowly than Docker writes it, lines are left out
+  and `… <n> lines not shown here …` takes their place. The result line is always
+  shown, and so is `build-cache prune skipped: <error>` before it when the build-cache
+  trim fails.
 - **Automatic reclaim** — Mooring watches disk usage and, when it crosses
   `server.disk_gc_threshold` (default **75%**), reclaims the same garbage on its
   own and sends you an alert. It's on by default; set `server.disk_gc_enabled:

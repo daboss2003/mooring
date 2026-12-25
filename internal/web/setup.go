@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daboss2003/mooring/internal/audit"
@@ -182,21 +183,128 @@ func (s *Server) handleSetupSync(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the uploaded mooring.yaml has no spec.setup", http.StatusUnprocessableEntity)
 		return
 	}
-	// auto-setup + git.auto_deploy is a hard reject (plan §7); setupStore.Save re-validates.
-	autoDeploy := false
-	if s.gitStore != nil {
-		if cfg, ok, _ := s.gitStore.Get(project); ok {
-			autoDeploy = cfg.AutoDeploy
-		}
+	// The audit entries wait for the database at most lifecycleAfterWait (afterAction).
+	auditSync := func(outcome audit.Outcome, detail string) {
+		actx, cancel := afterAction(r.Context())
+		defer cancel()
+		_ = s.audit.Log(actx, audit.Event{Actor: sessionUser(r), IP: ClientIP(r.Context()).String(), Action: "setup_sync", Target: project, Outcome: outcome, Level: audit.Security, Detail: detail})
+	}
+	// Nothing is saved while the app is being deleted, and a delete marked from here on waits for the save to end
+	// before it removes anything (waitCaptures): a script saved after the delete removed the app's would outlive it.
+	// The save's check that the app exists comes after the mark for the same reason.
+	if !s.beginSetupSave(project) {
+		auditSync(audit.Error, setupAppDeleting)
+		http.Error(w, "the app is being deleted", http.StatusConflict)
+		return
 	}
 	ss := sandbox.ScriptSet{Script: d.Spec.Setup.Script, Trigger: d.Spec.Setup.Trigger, Produces: d.Spec.Setup.Produces}
-	if err := s.setupStore.Save(r.Context(), project, ss, autoDeploy); err != nil {
+	err = func() error {
+		defer s.endCapture(project)
+		return s.saveUploadedSetup(r.Context(), project, ss)
+	}()
+	var unread *repoSettingsReadError
+	var unchecked *appCheckError
+	switch {
+	case errors.Is(err, errSetupNoApp):
+		auditSync(audit.Deny, "app not found")
+		http.Error(w, "app not found", http.StatusNotFound)
+		return
+	case errors.As(err, &unread):
+		s.log.Warn("setup upload: the app's repository settings could not be read; nothing was saved", "app", project, "err", unread.err.Error())
+		auditSync(audit.Error, "the app's repository settings could not be read")
+		http.Error(w, "the app's repository settings could not be read; try again", http.StatusServiceUnavailable)
+		return
+	case errors.As(err, &unchecked):
+		s.log.Warn("setup upload: could not check whether the app exists; nothing was saved", "app", project, "err", unchecked.err.Error())
+		auditSync(audit.Error, "the app could not be checked")
+		http.Error(w, "could not check whether the app exists; try again", http.StatusServiceUnavailable)
+		return
+	case errors.Is(err, errSetupSaveBusy):
+		s.log.Warn("setup upload: the database stayed busy; nothing was saved", "app", project, "wait", lifecycleAfterWait.String())
+		auditSync(audit.Error, "the database stayed busy")
+		http.Error(w, "Mooring's database stayed busy, so the setup script was not saved; try again", http.StatusServiceUnavailable)
+		return
+	case err != nil:
 		http.Error(w, "setup rejected: "+err.Error(), http.StatusUnprocessableEntity)
 		return
 	}
-	_ = s.audit.Log(r.Context(), audit.Event{Actor: sessionUser(r), IP: ClientIP(r.Context()).String(), Action: "setup_sync", Target: project, Outcome: audit.OK, Level: audit.Security})
+	auditSync(audit.OK, "")
 	http.Redirect(w, r, "/apps/"+project+"/setup", http.StatusSeeOther)
 }
+
+// saveUploadedSetup saves ss as project's setup script (setupStore.Save, which refuses an auto trigger on an app that
+// auto-deploys: plan §7) once it has checked that project is an app, within the wait of a delete marked meanwhile
+// (waitCaptures): a delete that ended before removed the app, and its script with it. Its reads and the save wait for
+// the database at most lifecycleAfterWait, on a context detached from ctx (the request's): a client that leaves
+// mid-save ends neither. Nothing is saved when:
+//   - project is no app: errSetupNoApp;
+//   - the read of project's repository settings fails (whether the app auto-deploys is not known): a
+//     *repoSettingsReadError;
+//   - the check that project is an app deployed without mooring.yaml fails: an *appCheckError;
+//   - the bound ends first, at a read or at the save: errSetupSaveBusy.
+func (s *Server) saveUploadedSetup(ctx context.Context, project string, ss sandbox.ScriptSet) error {
+	sctx, cancel := afterAction(ctx)
+	defer cancel()
+	autoDeploy, known := false, false
+	if s.gitStore != nil {
+		cfg, ok, err := s.gitStore.Get(sctx, project)
+		if err != nil {
+			if sctx.Err() != nil {
+				return errSetupSaveBusy
+			}
+			return &repoSettingsReadError{err: err}
+		}
+		autoDeploy, known = ok && cfg.AutoDeploy, ok
+	}
+	// The other apps the delete page knows (appExists): one only running (the latest snapshot), one deployed without
+	// mooring.yaml.
+	if !known {
+		if snap := s.snapshot(); snap != nil && snap.AppByProject(project) != nil {
+			known = true
+		}
+	}
+	if !known {
+		ok, err := s.provisionedLookup(sctx, project)
+		switch {
+		case err != nil && sctx.Err() != nil:
+			return errSetupSaveBusy
+		case err != nil:
+			return &appCheckError{err: err}
+		case !ok:
+			return errSetupNoApp
+		}
+	}
+	if err := s.setupStore.Save(sctx, project, ss, autoDeploy); err != nil {
+		if sctx.Err() != nil {
+			return errSetupSaveBusy
+		}
+		return err
+	}
+	return nil
+}
+
+// errSetupSaveBusy is saveUploadedSetup's read or save that waited for the database past its bound: nothing was
+// saved.
+var errSetupSaveBusy = errors.New("the database stayed busy; nothing was saved")
+
+// errSetupNoApp is saveUploadedSetup's upload for a name that is no app: nothing was saved.
+var errSetupNoApp = errors.New("app not found")
+
+// appCheckError is saveUploadedSetup's failed check that the app is one deployed without mooring.yaml.
+type appCheckError struct{ err error }
+
+func (e *appCheckError) Error() string { return "check whether the app exists: " + e.err.Error() }
+
+func (e *appCheckError) Unwrap() error { return e.err }
+
+// repoSettingsReadError is saveUploadedSetup's failed read of the app's repository settings.
+type repoSettingsReadError struct{ err error }
+
+func (e *repoSettingsReadError) Error() string {
+	return "read the app's repository settings: " + e.err.Error()
+}
+
+func (e *repoSettingsReadError) Unwrap() error { return e.err }
 
 func (s *Server) handleSetupDelete(w http.ResponseWriter, r *http.Request) {
 	if s.setupStore == nil {
@@ -240,6 +348,18 @@ func (s *Server) handleSetupRun(w http.ResponseWriter, r *http.Request) {
 		deny(http.StatusForbidden, "protected project", "protected")
 		return
 	}
+	// From here on the run is on record as one of the app's (beginSetupRun): a delete of the app marked from now on
+	// keeps it from saving anything its script produced (beginCapture). A delete that ended before this removed the
+	// app's setup script, which is read next.
+	run, ok := s.beginSetupRun(project)
+	if !ok {
+		actx, cancel := afterAction(r.Context())
+		_ = s.audit.Log(actx, audit.Event{Actor: actor, IP: peer, Action: "setup_run", Target: project, Outcome: audit.Error, Level: audit.Security, Detail: setupAppDeleting})
+		cancel()
+		http.Error(w, "the app is being deleted", http.StatusConflict)
+		return
+	}
+	defer s.endSetupRun(project, run)
 	ss, ok, err := s.setupStore.Get(project)
 	if err != nil || !ok {
 		http.Error(w, "no setup script", http.StatusNotFound)
@@ -263,7 +383,7 @@ func (s *Server) handleSetupRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if avail, why := sandbox.Available(); !avail {
+	if avail, why := setupSandbox.Available(); !avail {
 		deny(http.StatusServiceUnavailable, "setup sandbox unavailable: "+why, "sandbox unavailable")
 		return
 	}
@@ -272,81 +392,258 @@ func (s *Server) handleSetupRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Accel-Buffering", "no")
-	clearWriteDeadline(w) // long-lived setup stream — exempt from the 60s WriteTimeout
-	flusher, _ := w.(http.Flusher)
-	writeln := func(format string, a ...any) {
-		fmt.Fprintf(w, format+"\n", a...)
-		if flusher != nil {
-			flusher.Flush()
-		}
+	sw := newLineStream(w)
+	defer sw.Close()
+	writeln := sw.Linef
+	// The run goes on when the page is closed (a script killed midway may leave half its work done), and its
+	// audit entries are written whether the page is still open or not.
+	auditLog := func(e audit.Event) {
+		actx, cancel := afterAction(r.Context())
+		defer cancel()
+		_ = s.audit.Log(actx, e)
 	}
 
-	// One docker child at a time across the whole process (plan §4).
-	if err := s.dockerSem.Acquire(r.Context()); err != nil {
+	// One docker child at a time across the whole process (plan §4); the wait is bounded, and outlives the page.
+	wctx, wcancel := context.WithTimeout(context.WithoutCancel(r.Context()), setupSlotWait)
+	err = s.dockerSem.Acquire(wctx)
+	wcancel()
+	if err != nil {
+		writeln("[blocked: another docker action held the docker slot for %s; try again later]", setupSlotWait)
+		s.recordSetupBlocked(r.Context(), project, run, checksum, actor)
+		auditLog(audit.Event{Actor: actor, IP: peer, Action: "setup_run", Target: project, Outcome: audit.Deny, Level: audit.Security, Detail: "docker slot busy"})
 		return
 	}
-	defer s.dockerSem.Release()
+	// The script was read before the wait. Nothing runs for an app a delete was marked for since the run began: that
+	// delete may have ended and removed the app's script and runs meanwhile. A delete marked from here on waits for
+	// the slot to stop the app, and the run's capture refuses to save (beginCapture).
+	if s.setupRunGone(project, run) {
+		s.dockerSem.Release()
+		writeln("[refused: the app is being deleted; nothing was run]")
+		auditLog(audit.Event{Actor: actor, IP: peer, Action: "setup_run", Target: project, Outcome: audit.Error, Level: audit.Security, Detail: setupAppDeleting})
+		return
+	}
+	// While the run holds the docker slot, nothing waits for the client: its lines go through a queue (lineQueue),
+	// and its result line is written by end, once the slot is given back and the queue written.
+	out := newLineQueue(sw)
+	defer out.Settle()
+	releaseSlot := sync.OnceFunc(s.dockerSem.Release)
+	defer releaseSlot()
+	say := func(format string, a ...any) { out.Line(fmt.Sprintf(format, a...)) }
+	// end gives the slot back, writes the run's record (record), then the result line.
+	end := func(record func(), format string, a ...any) {
+		releaseSlot()
+		record()
+		out.Settle()
+		writeln(format, a...)
+	}
+
+	// The self-test and the script: the script's wall clock plus setupRunSlack.
+	wall := s.cfg.Setup.WallClock.D()
+	if wall <= 0 {
+		wall = 5 * time.Minute // sandbox.Run's own default
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), wall+setupRunSlack)
+	defer cancel()
 
 	cfg := sandbox.Config{Image: s.cfg.Setup.Image, Binary: "docker", Limits: s.setupLimits(), UID: os.Getuid(), GID: os.Getgid()}
 
 	// LIVE self-test immediately before the run — fail-closed (plan §7 runtime
 	// precondition / §15 escape test).
-	writeln("$ verifying sandbox posture (self-test)…")
-	if err := sandbox.SelfTest(r.Context(), cfg); err != nil {
-		writeln("[blocked: sandbox self-test failed: %v]", err)
-		s.recordSetupBlocked(project, checksum, actor)
-		_ = s.audit.Log(r.Context(), audit.Event{Actor: actor, IP: peer, Action: "setup_run", Target: project, Outcome: audit.Deny, Level: audit.Security, Detail: "self-test failed"})
+	say("$ verifying sandbox posture (self-test)…")
+	if err := setupSandbox.SelfTest(ctx, cfg); err != nil {
+		end(func() { s.recordSetupBlocked(r.Context(), project, run, checksum, actor) }, "[blocked: sandbox self-test failed: %v]", err)
+		auditLog(audit.Event{Actor: actor, IP: peer, Action: "setup_run", Target: project, Outcome: audit.Deny, Level: audit.Security, Detail: "self-test failed"})
 		return
 	}
 
 	// Fresh, Mooring-owned 0700 scratch — the jail's ONLY writable mount.
 	scratch, err := os.MkdirTemp(filepath.Dir(s.appRunDir(project)), ".setup-"+project+"-")
 	if err != nil {
-		writeln("[error: could not create scratch dir]")
+		end(func() {}, "[error: could not create scratch dir]")
+		auditLog(audit.Event{Actor: actor, IP: peer, Action: "setup_run", Target: project, Outcome: audit.Error, Level: audit.Security, Detail: "could not create scratch dir"})
 		return
 	}
 	defer os.RemoveAll(scratch)
 	_ = os.Chmod(scratch, 0o700) // #nosec G302 -- a directory: 0700 is owner-only (x is needed to enter it)
 
-	runID := s.setupStore.RecordRunStart(context.Background(), project, checksum, actor)
-	writeln("$ running setup script in the jail (wall-clock %s)…", s.cfg.Setup.WallClock.D())
-	res, runErr := sandbox.Run(r.Context(), cfg, ss, scratch)
+	// The run's records are written whether the page is still open or not, and wait for the database at most
+	// lifecycleAfterWait (afterAction).
+	rctx, cancelRecord := afterAction(r.Context())
+	runID := s.setupStore.RecordRunStart(rctx, project, checksum, actor)
+	cancelRecord()
+	finish := func(outcome string, exit int) {
+		fctx, cancel := afterAction(r.Context())
+		defer cancel()
+		s.setupStore.RecordRunFinish(fctx, runID, outcome, exit)
+	}
+	say("$ running setup script in the jail (wall-clock %s)…", s.cfg.Setup.WallClock.D())
+	res, runErr := setupSandbox.Run(ctx, cfg, ss, scratch)
 	if res.Output != "" {
-		writeln("--- script output ---\n%s", res.Output)
+		say("--- script output ---\n%s", res.Output)
 	}
 	if runErr != nil {
-		writeln("[failed: %v]", runErr)
-		s.setupStore.RecordRunFinish(context.Background(), runID, "error", res.ExitCode)
-		_ = s.audit.Log(r.Context(), audit.Event{Actor: actor, IP: peer, Action: "setup_run", Target: project, Outcome: audit.Error, Level: audit.Security})
+		end(func() { finish("error", res.ExitCode) }, "[failed: %v]", runErr)
+		auditLog(audit.Event{Actor: actor, IP: peer, Action: "setup_run", Target: project, Outcome: audit.Error, Level: audit.Security})
 		return
 	}
 	if res.ExitCode != 0 {
-		writeln("[script exited %d]", res.ExitCode)
-		s.setupStore.RecordRunFinish(context.Background(), runID, "error", res.ExitCode)
+		end(func() { finish("error", res.ExitCode) }, "[script exited %d]", res.ExitCode)
+		auditLog(audit.Event{Actor: actor, IP: peer, Action: "setup_run", Target: project, Outcome: audit.Error, Level: audit.Security, Detail: fmt.Sprintf("script exited %d", res.ExitCode)})
 		return
 	}
+	// The capture makes no docker call: the slot is given back first, so a wait for the database in it (the env
+	// values' save) holds up no other docker action.
+	releaseSlot()
 
+	// Nothing is saved for an app a delete was marked for since the run began, and a delete marked from here on
+	// waits for the capture to end before it removes anything (waitCaptures).
+	if !s.beginCapture(project, run) {
+		end(func() { finish("error", 0) }, "[capture refused: the app is being deleted; nothing was saved]")
+		auditLog(audit.Event{Actor: actor, IP: peer, Action: "setup_run", Target: project, Outcome: audit.Error, Level: audit.Security, Detail: setupAppDeleting})
+		return
+	}
 	// Capture outputs as HOSTILE DATA (validate before persisting).
-	captured, cerr := s.captureSetupOutputs(scratch, project, ss, actor)
+	captured, cerr := func() (string, error) {
+		defer s.endCapture(project)
+		return s.captureSetupOutputs(scratch, project, ss, actor)
+	}()
 	if cerr != nil {
-		writeln("[capture rejected: %v]", cerr)
-		s.setupStore.RecordRunFinish(context.Background(), runID, "error", 0)
+		end(func() { finish("error", 0) }, "[capture rejected: %v]", cerr)
+		// Intentional: the detail never carries cerr: its text can quote what the script wrote.
+		auditLog(audit.Event{Actor: actor, IP: peer, Action: "setup_run", Target: project, Outcome: audit.Error, Level: audit.Security, Detail: "capture rejected"})
 		return
 	}
 	if captured != "" {
-		writeln("%s", captured)
+		say("%s", captured)
 	}
-	s.setupStore.RecordRunFinish(context.Background(), runID, "ok", 0)
-	writeln("\n[done]")
-	_ = s.audit.Log(r.Context(), audit.Event{Actor: actor, IP: peer, Action: "setup_run", Target: project, Outcome: audit.OK, Level: audit.Security})
+	end(func() { finish("ok", 0) }, "\n[done]")
+	auditLog(audit.Event{Actor: actor, IP: peer, Action: "setup_run", Target: project, Outcome: audit.OK, Level: audit.Security})
 }
 
-func (s *Server) recordSetupBlocked(project, checksum, actor string) {
-	id := s.setupStore.RecordRunStart(context.Background(), project, checksum, actor)
-	s.setupStore.RecordRunFinish(context.Background(), id, "blocked", 0)
+// setupSlotWait is the longest a setup run waits for the docker slot.
+var setupSlotWait = 10 * time.Minute
+
+// setupRunSlack is added to setup.wall_clock for the context of a setup run's self-test (30 s at most) and script.
+const setupRunSlack = 2 * time.Minute
+
+// setupSandbox is how a setup run reaches the sandbox (a test seam).
+var setupSandbox = struct {
+	Available func() (bool, string)
+	SelfTest  func(context.Context, sandbox.Config) error
+	Run       func(context.Context, sandbox.Config, sandbox.ScriptSet, string) (sandbox.RunResult, error)
+}{sandbox.Available, sandbox.SelfTest, sandbox.Run}
+
+// recordSetupBlocked records the setup run run of project, refused before its script ran, on a context detached from
+// ctx (the request's) and bounded by lifecycleAfterWait. It records nothing when a delete of project was marked since
+// the run began: the delete removes the app's runs, and a record written after that would outlive the app. The record
+// is written as a save of the run (beginCapture), so a delete marked meanwhile waits for it before it removes
+// anything (waitCaptures).
+func (s *Server) recordSetupBlocked(ctx context.Context, project, run, checksum, actor string) {
+	if !s.beginCapture(project, run) {
+		return
+	}
+	defer s.endCapture(project)
+	rctx, cancel := afterAction(ctx)
+	defer cancel()
+	id := s.setupStore.RecordRunStart(rctx, project, checksum, actor)
+	s.setupStore.RecordRunFinish(rctx, id, "blocked", 0)
+}
+
+// setupAppDeleting is the audit detail of a setup run refused, or that saved nothing, because the app is being
+// deleted.
+const setupAppDeleting = "the app is being deleted"
+
+// Entries of s.heldDown that keep a setup run and a delete of its app apart:
+//   - setupRunMarkPrefix begins the entry of one setup run in progress (beginSetupRun to endSetupRun);
+//   - setupGoneMarkPrefix the entry markDelete adds for each of them: a delete was marked while the run ran;
+//   - captureMarkID counts the setup saves into the app's stores in progress (to endCapture): a run saving what its
+//     script produced (beginCapture), a run's "blocked" record (recordSetupBlocked), an upload saving the app's
+//     setup script (beginSetupSave). A delete waits for each before it removes anything (waitCaptures).
+//
+// Intentional: kept with the delete's mark (deleteMarkID), under keys no container id can be (ids are hex), so all of
+// them share one lock: a delete marks itself, a run begins and a capture begins each in one step under it, and none
+// of the start guard's questions (heldDownByDeploy, about container ids) sees them.
+const (
+	setupRunMarkPrefix  = "(setup "
+	setupGoneMarkPrefix = "(setup-gone "
+	captureMarkID       = "(capture)"
+)
+
+// setupRunSeq numbers the setup runs' entries (beginSetupRun).
+var setupRunSeq atomic.Uint64
+
+// setupGoneKey is the entry markDelete adds for the setup run whose entry is run.
+func setupGoneKey(run string) string {
+	return setupGoneMarkPrefix + strings.TrimPrefix(run, setupRunMarkPrefix)
+}
+
+// beginSetupRun records a setup run of slug in progress, until endSetupRun, and returns its entry. While a delete of
+// slug is marked (markDelete) it records nothing and returns false.
+func (s *Server) beginSetupRun(slug string) (string, bool) {
+	run := fmt.Sprintf("%s%d)", setupRunMarkPrefix, setupRunSeq.Add(1))
+	s.heldDownMu.Lock()
+	defer s.heldDownMu.Unlock()
+	if s.heldDown[slug][deleteMarkID] > 0 {
+		return "", false
+	}
+	s.heldDownOf(slug)[run] = 1
+	return run, true
+}
+
+// endSetupRun drops the entries of the setup run run of slug: its own, and the one a delete marked during it added.
+func (s *Server) endSetupRun(slug, run string) {
+	s.heldDownMu.Lock()
+	defer s.heldDownMu.Unlock()
+	held := s.heldDown[slug]
+	if held == nil {
+		return
+	}
+	delete(held, run)
+	delete(held, setupGoneKey(run))
+	if len(held) == 0 {
+		delete(s.heldDown, slug)
+	}
+}
+
+// beginCapture records that the setup run run of slug saves what its script produced, until endCapture. While a
+// delete of slug is marked, or when one was marked since the run began, it records nothing and returns false.
+func (s *Server) beginCapture(slug, run string) bool {
+	s.heldDownMu.Lock()
+	defer s.heldDownMu.Unlock()
+	if s.setupRunGoneLocked(slug, run) {
+		return false
+	}
+	s.heldDownOf(slug)[captureMarkID]++
+	return true
+}
+
+// endCapture ends a capture beginCapture (or beginSetupSave) recorded.
+func (s *Server) endCapture(slug string) { s.endHoldDown(slug, []string{captureMarkID}) }
+
+// setupRunGone reports whether a delete of slug is marked, or one was marked since the setup run run began.
+func (s *Server) setupRunGone(slug, run string) bool {
+	s.heldDownMu.Lock()
+	defer s.heldDownMu.Unlock()
+	return s.setupRunGoneLocked(slug, run)
+}
+
+// setupRunGoneLocked is setupRunGone for a caller that holds heldDownMu.
+func (s *Server) setupRunGoneLocked(slug, run string) bool {
+	held := s.heldDown[slug]
+	return held[deleteMarkID] > 0 || held[setupGoneKey(run)] > 0
+}
+
+// beginSetupSave records that an upload saves slug's setup script, until endCapture, as a capture (captureMarkID): a
+// delete marked meanwhile waits for it before it removes anything (waitCaptures). While a delete of slug is marked it
+// records nothing and returns false.
+func (s *Server) beginSetupSave(slug string) bool {
+	s.heldDownMu.Lock()
+	defer s.heldDownMu.Unlock()
+	if s.heldDown[slug][deleteMarkID] > 0 {
+		return false
+	}
+	s.heldDownOf(slug)[captureMarkID]++
+	return true
 }
 
 // captureSetupOutputs ingests the jail's declared outputs (plan §7): env vars
@@ -402,8 +699,11 @@ func (s *Server) captureSetupOutputs(scratch, project string, ss sandbox.ScriptS
 		if len(captured) > 0 {
 			// Read and saved in one transaction, so a change saved meanwhile (the Env page, a deploy's
 			// minting) is never dropped. A store that can't be read is never saved over: the save would keep
-			// only the captured values.
-			_, err := s.envStore.Update(context.Background(), project, actor, func(cur []envstore.Entry) ([]envstore.Entry, bool) {
+			// only the captured values. The wait for the database is bounded (lifecycleAfterWait); past it the
+			// transaction is rolled back, so nothing is saved and the run fails.
+			uctx, cancel := context.WithTimeout(context.Background(), lifecycleAfterWait)
+			defer cancel()
+			_, err := s.envStore.Update(uctx, project, actor, func(cur []envstore.Entry) ([]envstore.Entry, bool) {
 				next := cur
 				for k, v := range captured {
 					next = upsertSecret(next, k, v)
@@ -412,6 +712,8 @@ func (s *Server) captureSetupOutputs(scratch, project string, ss sandbox.ScriptS
 			})
 			var re *envstore.ReadError
 			switch {
+			case err != nil && uctx.Err() != nil:
+				return "", fmt.Errorf("persist captured env: the database stayed busy for %s; nothing was saved", lifecycleAfterWait)
 			case errors.As(err, &re):
 				return "", fmt.Errorf("read env store: %w", err)
 			case err != nil:

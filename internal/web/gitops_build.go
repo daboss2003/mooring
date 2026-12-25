@@ -536,15 +536,16 @@ func (s *Server) ensureGeneratedSecrets(ctx context.Context, project string, def
 	}
 	// Intentional: the env-secret check rides on this call because it is the deploy's one step that
 	// runs right after minting and before the env is read or the run dir is touched.
-	return s.checkEnvSecrets(project, def, onLine)
+	return s.checkEnvSecrets(ctx, project, def, onLine)
 }
 
 // checkEnvSecrets fails the deploy when a service env `{secret: NAME}` (not optional) has no
 // entry in the app's env store — compose would otherwise start the container with the variable
 // empty. A value explicitly set to "" counts as set. A PR preview never inherits the base app's
 // pasted secrets, so there each missing one is a warning on the deploy log and the deploy goes on.
-// Messages name the service, key and secret, never a value.
-func (s *Server) checkEnvSecrets(project string, def *definition.Definition, onLine func(string)) error {
+// Messages name the service, key and secret, never a value. The caller holds the gitDeploy gate: the
+// app's repository settings are read as heldRepo reads them, and a read that fails fails the deploy.
+func (s *Server) checkEnvSecrets(ctx context.Context, project string, def *definition.Definition, onLine func(string)) error {
 	type ref struct{ svc, key, secret string }
 	var refs []ref
 	for _, name := range sortedServiceNames(def) {
@@ -577,9 +578,11 @@ func (s *Server) checkEnvSecrets(project string, def *definition.Definition, onL
 	}
 	preview := false
 	if s.gitStore != nil {
-		if cfg, ok, err := s.gitStore.Get(project); err == nil && ok && cfg.PreviewOf != "" {
-			preview = true
+		cfg, ok, err := s.heldRepo(ctx, project)
+		if err != nil {
+			return fmt.Errorf("could not read the repository settings: %w", err)
 		}
+		preview = ok && cfg.PreviewOf != ""
 	}
 	var missing []string
 	for _, r := range refs {

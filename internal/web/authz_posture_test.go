@@ -252,6 +252,32 @@ func TestOwnerOnlyRoutesRequireAdmin(t *testing.T) {
 	}
 }
 
+// deployOnly are routes for the roles that may deploy (requirePerm("deploy")), GETs included: a deploy, a
+// rollback, and a deploy's saved log (the list, a log, its download and its follow), which a viewer must not read.
+var deployOnly = map[string]bool{
+	"GET /apps/{project}/git/deploy-logs":               true,
+	"GET /apps/{project}/git/deploy-logs/{id}":          true,
+	"GET /apps/{project}/git/deploy-logs/{id}/download": true,
+	"GET /apps/{project}/git/deploy-logs/{id}/follow":   true,
+	"POST /apps/{project}/git/deploy":                   true,
+	"POST /apps/{project}/versions/{id}/rollback":       true,
+}
+
+func TestDeployLogRoutesNeedDeploy(t *testing.T) {
+	live := map[string]bool{}
+	for _, r := range extractRoutes(t) {
+		live[r.key] = true
+		if deployOnly[r.key] && !hasPerm(r, "deploy") {
+			t.Errorf(`AUTHZ: %s is for the roles that may deploy but not wrapped in requirePerm("deploy")`, r.key)
+		}
+	}
+	for k := range deployOnly {
+		if !live[k] {
+			t.Errorf("AUTHZ: deploy-only route %q is not in the route table", k)
+		}
+	}
+}
+
 // Self-test: the owner-only rule fires on a /security route gated by requireAuth or a weaker perm.
 func TestOwnerOnlyDetectorFires(t *testing.T) {
 	src := `package web

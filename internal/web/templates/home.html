@@ -45,10 +45,20 @@
           <td>{{if .Deployed}}<span class="pill pill-ok">{{.UpCount}}/{{.Total}} up</span>{{else}}<span class="pill">not deployed</span>{{end}}</td>
           <td class="queue-actions">
             <button type="button" class="link lc-btn" data-lc-confirm="Deploy {{.Slug}}?" data-lc-url="/apps/{{pathEscape .Slug}}/provision-deploy">deploy</button>
-            <form method="post" action="/apps/{{pathEscape .Slug}}/provision-delete" class="inline" data-confirm="Delete {{.Slug}} and its files?">
-              <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-              <button type="submit" class="link">delete</button>
-            </form>
+            <details>
+              <summary class="link">delete</summary>
+              <form method="post" action="/apps/{{pathEscape .Slug}}/provision-delete" class="stack"
+                    data-confirm="Delete {{.Slug}}? Its containers, run folder, env values and secrets, config files, setup script and every other record of it are removed; its data volumes are kept. This cannot be undone.">
+                <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                <label>Your password
+                  <input type="password" name="password" autocomplete="off" required></label>
+                {{if $.TOTPEnabled}}
+                <label>2FA code
+                  <input type="text" name="totp" inputmode="numeric" autocomplete="off" pattern="[0-9]*" required></label>
+                {{end}}
+                <div><button type="submit" class="btn btn-sm btn-danger">Delete {{.Slug}}</button></div>
+              </form>
+            </details>
           </td>
         </tr>
         {{end}}

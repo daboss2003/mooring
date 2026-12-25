@@ -15,7 +15,7 @@ func waitPreviewGone(t *testing.T, s *Server, slug string) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		_, exists, err := s.gitStore.Get(slug)
+		_, exists, err := s.gitStore.Get(context.Background(), slug)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -57,7 +57,7 @@ func TestPRWebhookLateClosedRemovesPreview(t *testing.T) {
 	if bad.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("late closed with a bad signature: status %d, want 401", bad.StatusCode)
 	}
-	if _, exists, _ := pe.srv.gitStore.Get("shop-pr7"); !exists {
+	if _, exists, _ := pe.srv.gitStore.Get(context.Background(), "shop-pr7"); !exists {
 		t.Fatal("a refused delivery tore the preview down")
 	}
 

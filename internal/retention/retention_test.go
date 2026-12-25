@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -237,5 +238,117 @@ func TestPausedPassDeletesNothing(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "events-archive.ndjson")); !os.IsNotExist(err) {
 		t.Errorf("a paused pass wrote the archive: %v", err)
+	}
+}
+
+// insertLockout adds a sign-in lockout record (Unix seconds; lockedUntil 0: never armed).
+func insertLockout(t *testing.T, db *store.DB, scope, key string, failures int, first, lockedUntil int64) {
+	t.Helper()
+	if _, err := db.Exec(`INSERT INTO login_attempts(scope, key, failures, first_failure, locked_until) VALUES(?, ?, ?, ?, ?)`,
+		scope, key, failures, first, lockedUntil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func lockoutKeys(t *testing.T, db *store.DB) map[string]bool {
+	t.Helper()
+	rows, err := db.Query(`SELECT scope || ' ' || key FROM login_attempts`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			t.Fatal(err)
+		}
+		out[k] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// A pass removes the sign-in lockout records whose window (LockoutRecordAge from their first failure) and lock have
+// both ended, and keeps every other: one inside the window, one still locked, one whose lock ended inside the window.
+// It does so while the runner is paused too (no setting decides it, and no audit event is removed), and leaves the
+// events table alone.
+func TestPassRemovesEndedLockoutRecords(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		db := newDB(t)
+		now := time.Now().Unix()
+		hour := int64(LockoutRecordAge / time.Second)
+		insertLockout(t, db, "peer_user", "198.51.100.1|operator", 5, now-2*hour, now-hour) // window and lock ended
+		insertLockout(t, db, "user", "operator", 3, now-hour+60, 0)                         // inside the window
+		insertLockout(t, db, "peer_user", "198.51.100.2|operator", 2, now-hour/3, 0)        // past the 15 min window, inside the longest
+		insertLockout(t, db, "user", "locked", 50, now-2*hour, now+600)                     // window ended, still locked
+		insertLockout(t, db, "user", "lock-ended-in-window", 50, now-hour/2, now-60)        // lock ended, inside the window
+		insertLockout(t, db, "peer_user", "198.51.100.3|operator", 0, 0, 0)                 // taken back to 0
+		insertLockout(t, db, "user", "no-such-user", 4, now-3*hour, 0)                      // an unknown username, ended
+		insertLockout(t, db, "peer_user", "198.51.100.4|no-such-user", 4, now-hour-60, 0)   // an unknown username, ended
+		insertLockout(t, db, "peer_user", "198.51.100.5|no-such-user", 1, now-30, 0)        // an unknown username, inside
+		insertEvent(t, db, now-400*24*3600, "old", "info")
+		r := New(db, quietLog(), t.TempDir(), Config{Interval: time.Hour, EventsMaxAge: 365 * 24 * time.Hour * 10, EventsMaxRows: 1_000_000, ArchiveMaxBytes: 64 << 20})
+		if paused {
+			r.Pause()
+		}
+		r.runPass(context.Background())
+		want := map[string]bool{
+			"user operator": true, "peer_user 198.51.100.2|operator": true, "user locked": true,
+			"user lock-ended-in-window": true, "peer_user 198.51.100.5|no-such-user": true,
+		}
+		got := lockoutKeys(t, db)
+		if len(got) != len(want) {
+			t.Errorf("paused %v: records left %v, want %v", paused, got, want)
+		}
+		for k := range want {
+			if !got[k] {
+				t.Errorf("paused %v: %q was removed", paused, k)
+			}
+		}
+		if n := countEvents(t, db); n != 1 {
+			t.Errorf("paused %v: %d events left, want 1", paused, n)
+		}
+	}
+}
+
+// Records are removed in batches: more than one batch of ended records all go in one pass.
+func TestPruneLockoutRecordsInBatches(t *testing.T) {
+	db := newDB(t)
+	old := time.Now().Unix() - 2*int64(LockoutRecordAge/time.Second)
+	for i := range batchSize*2 + 7 {
+		insertLockout(t, db, "user", fmt.Sprintf("no-such-user-%d", i), 1, old, 0)
+	}
+	insertLockout(t, db, "user", "operator", 1, time.Now().Unix(), 0)
+	r := New(db, quietLog(), t.TempDir(), defaultCfg())
+	n, err := r.PruneLockoutRecords(context.Background())
+	if err != nil || n != batchSize*2+7 {
+		t.Fatalf("removed %d (%v), want %d", n, err, batchSize*2+7)
+	}
+	if got := lockoutKeys(t, db); len(got) != 1 || !got["user operator"] {
+		t.Fatalf("records left %v, want the one inside the window", got)
+	}
+}
+
+// A record exactly LockoutRecordAge old is kept: internal/web/lockout.go starts a new window only once more than its
+// length has passed, so it still counts. A try whose second changed is run again.
+func TestPruneKeepsARecordExactlyLockoutRecordAgeOld(t *testing.T) {
+	for try := 0; ; try++ {
+		db := newDB(t)
+		start := time.Now().Unix()
+		insertLockout(t, db, "user", "operator", 3, start-int64(LockoutRecordAge/time.Second), 0)
+		n, err := New(db, quietLog(), t.TempDir(), defaultCfg()).PruneLockoutRecords(context.Background())
+		if time.Now().Unix() != start {
+			if try < 5 {
+				continue
+			}
+			t.Skip("the clock's second changed during every try")
+		}
+		if err != nil || n != 0 {
+			t.Fatalf("prune of a record exactly LockoutRecordAge old = %d, %v; want it kept", n, err)
+		}
+		return
 	}
 }

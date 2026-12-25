@@ -648,7 +648,8 @@ Each file is its own app with its own slug, env values, routes and deploys.
 
 Rules:
 
-- A file whose slug is already an app opens that app. It does not replace it.
+- A file whose slug is already a repository app opens that app. It does not replace it.
+- A file whose slug is already an app deployed without `mooring.yaml` is listed under **Skipped** and is not offered. When no other file can be connected, the connect is refused; nothing is saved.
 - A deploy of an app connected to a variant file fails when that file is missing from the commit.
 - Two files with the same slug: only the first can be connected.
 

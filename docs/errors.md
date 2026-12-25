@@ -22,7 +22,11 @@ One entry per route (a hostname and path prefix), under its app:
 - The page refreshes every 10 seconds. Open routes and filter text are kept.
 - The entries come from the edge's access log. They show the request and the status, not the
   app's own error text; that is in the service's logs.
-- A request whose `Host` matches no route is not recorded.
+- A request whose `Host` matches no route is not recorded. Nor is a request to a hostname the edge
+  does not serve for an app: a route on the dashboard hostname, or a route whose `ca` is not in
+  `edge.cas`.
+- Errors through a [catch-all route](./edge-certificates.md#catch-all-routes) are listed under the
+  route's `*.<apex>` name.
 - The path is recorded without its query. A path whose first segment is `webhook`, in any letter
   case and with extra slashes ignored, is recorded as `/webhook/…`, or `/webhook/pr/…` when its next
   segment is `pr`, on every host: the rest of such a path can be a webhook URL token. Entries

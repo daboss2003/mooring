@@ -2,6 +2,7 @@ package docker
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -79,6 +80,16 @@ func (c Container) ConfigHash() string { return c.Labels["com.docker.compose.con
 // OneOff reports whether this is a transient `compose run` one-shot container (cron task or
 // backup/restore sidecar) rather than a supervised long-running service.
 func (c Container) OneOff() bool { return c.Labels[LabelOneOff] == "True" }
+
+// Number returns compose's number of the container within its service (com.docker.compose.container-number),
+// or 0 when the label is missing or isn't a positive integer.
+func (c Container) Number() int {
+	n, err := strconv.Atoi(c.Labels[LabelNumber])
+	if err != nil || n < 1 {
+		return 0
+	}
+	return n
+}
 
 // Service returns the compose service label, or "" if unlabeled.
 func (c Container) Service() string { return c.Labels[LabelService] }

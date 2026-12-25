@@ -276,7 +276,7 @@ func TestDeployFailsWhenACertBindingRecordCannotBeWritten(t *testing.T) {
 	if err == nil || !strings.HasPrefix(err.Error(), prefix) || !strings.Contains(err.Error(), "database is locked (test)") || !strings.HasSuffix(err.Error(), recordFailedSuffix) {
 		t.Fatalf("deploy = %v, want %q…(the database error)…%q", err, prefix, recordFailedSuffix)
 	}
-	if got, _, _ := e.srv.gitStore.Get("shop"); got.UpdateState != "update_blocked" {
+	if got, _, _ := e.srv.gitStore.Get(context.Background(), "shop"); got.UpdateState != "update_blocked" {
 		t.Errorf("state = %q, want update_blocked", got.UpdateState)
 	}
 	if got := bindingNamesOf(t, e, "shop"); !reflect.DeepEqual(got, []string{certBindingKey("web", "keep.example.com")}) {
@@ -657,7 +657,7 @@ func TestDeployStopsWhenTheCertBindingRecordsCannotBeRead(t *testing.T) {
 	if err == nil || !strings.HasPrefix(err.Error(), prefix) || !strings.HasSuffix(err.Error(), suffix) {
 		t.Fatalf("deploy = %v, want %q…%q", err, prefix, suffix)
 	}
-	if got, _, _ := e.srv.gitStore.Get("shop"); got.UpdateState != "update_blocked" {
+	if got, _, _ := e.srv.gitStore.Get(context.Background(), "shop"); got.UpdateState != "update_blocked" {
 		t.Errorf("state = %q, want update_blocked", got.UpdateState)
 	}
 }

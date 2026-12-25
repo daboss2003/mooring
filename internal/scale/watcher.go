@@ -3,6 +3,7 @@ package scale
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"math/bits"
@@ -169,10 +170,12 @@ type Config struct {
 	Snap   func() *monitor.Snapshot
 	Sem    *dockerexec.Semaphore
 	Scaler Scaler
-	// RemoveContainers removes specific replica container(s) by id (docker rm -f), for the operator's
-	// targeted per-replica stop. Called with the one-docker-child semaphore already held (like Scaler).
-	// nil → the per-replica stop is a no-op.
-	RemoveContainers func(ctx context.Context, app string, ids []string) error
+	// RemoveContainers removes copies of one service by id (docker rm -f): the operator's "Stop this
+	// copy", the copies shed from a service self-healing gave up on (shedOpenCircuit), and a down-move of a
+	// service with a stopped copy (removeDown). Called with the one-docker-child semaphore already held
+	// (like Scaler). It reads the app's expected_down lease again inside the slot: selfheal.ErrLeased means
+	// nothing ran. nil → none of these runs (a down-move then goes through Scaler).
+	RemoveContainers func(ctx context.Context, app, service string, ids []string) error
 	Edge             EdgeReconciler // optional
 	Reserves         Reserves
 	Log              *slog.Logger
@@ -193,23 +196,29 @@ type Config struct {
 	// a blind window (enable-time lag / broken capture → HOLD, never shed on data we don't have).
 	// Wired together with EdgeStats (both set, or both nil).
 	EdgeLive func() bool
+	// Held, CircuitOpen, BusyApps and SelfHealBusy are each read once per tick. An error from any of
+	// them skips the whole tick: nothing is removed, added or reconciled (a pending "Stop this copy" or
+	// ±1 waits), since an unreadable hold, circuit or lease could be one that forbids the step. nil → an
+	// empty set. HeldFrom, CircuitOpenFrom, BusyAppsFrom and SelfHealBusyFrom read them from the self-heal
+	// store.
+	//
 	// Held returns the set of operator-HELD services (a manual stop / "pause auto-restart"). A held
 	// service is skipped entirely each tick — never reconciled, scaled, or reserved-for — so a
-	// service the operator deliberately stopped is not relaunched by the scaler. Read once per tick.
-	// nil → nothing held.
-	Held func() map[Key]bool
+	// service the operator deliberately stopped is not relaunched by the scaler.
+	Held func() (map[Key]bool, error)
 	// CircuitOpen returns services whose self-heal circuit is OPEN (self-heal gave up on a crash loop
 	// and is paging instead of restarting). The scaler must NOT relaunch them — reconciling a crashed
-	// replica back up would re-arm exactly the loop the breaker exists to stop. Read once per tick.
-	CircuitOpen func() map[Key]bool
+	// replica back up would re-arm exactly the loop the breaker exists to stop. It only removes copies
+	// of them (shedOpenCircuit).
+	CircuitOpen func() (map[Key]bool, error)
 	// BusyApps returns apps holding a self-heal expected_down lease (an operator lifecycle/deploy
 	// action is in flight). The scaler skips their services meanwhile — it must not fight the write
 	// plane, and this also closes the brief window during an operator STOP before its hold row lands
-	// (self-heal holds the lease until after the hold is written). Read once per tick.
-	BusyApps func() map[string]bool
+	// (self-heal holds the lease until after the hold is written).
+	BusyApps func() (map[string]bool, error)
 	// SelfHealBusy returns services self-heal is working on (remediating, waiting on a dependency, or
-	// reporting unhealthy): no copy is added to them meanwhile. Read once per tick. nil → none.
-	SelfHealBusy func() map[Key]bool
+	// reporting unhealthy): no copy is added to them meanwhile.
+	SelfHealBusy func() (map[Key]bool, error)
 	// Gate paces container starts host-wide: an up-move waits until it admits the start and is
 	// recorded with it. nil = no host-wide pacing (the per-service checks still apply).
 	Gate *startgate.Gate
@@ -253,6 +262,18 @@ type Watcher struct {
 	waits  map[Key]*startgate.Wait // start-gate deferral of each service's pending copy addition
 	upWant map[Key]bool            // services that wanted to add a copy this tick
 	failed map[Key]scaleFailure    // services backing off after failed scale calls
+	// shedEnd is when the last removal of k's copies by id ended (tick goroutine only): a view taken
+	// before it may still list the removed copies (freshAfterShed).
+	shedEnd map[Key]time.Time
+	// removedAt is when copies of k were last removed by id outside the scaler (NoteRemoval); freshAfterShed
+	// counts it like shedEnd. Guarded by removedMu: self-healing writes it from its own goroutine.
+	removedMu sync.Mutex
+	removedAt map[Key]time.Time
+	// setsWarnAt is when (Config.Now) the last "the scaling policies / self-healing state can't be read" warning
+	// was logged; 0 once a tick read both again. cappedWarnAt is the same for the capped-list warning; 0 once a
+	// tick saw a full list (tick goroutine only).
+	setsWarnAt   int64
+	cappedWarnAt int64
 
 	mu            sync.Mutex       // guards pendingNudge + pendingRemove (never held during tick I/O)
 	pendingNudge  map[Key]int      // operator manual ±replica requests, applied at the next tick
@@ -298,6 +319,21 @@ func (w *Watcher) StopReplica(app, service, containerID string) {
 	w.mu.Unlock()
 }
 
+// NoteRemoval records that copies of app's service were removed by id just now outside the scaler (self-healing
+// removing sick copies). Until a view taken after now, the scaler removes no copy of the service by id
+// (freshAfterShed): an older view may still list the removed copies as running. Safe from any goroutine; it
+// only takes a short lock, so a caller holding the docker slot may call it (and must, before giving the slot
+// back, for the scaler's check inside the slot to see it).
+func (w *Watcher) NoteRemoval(app, service string) {
+	now := time.Now()
+	w.removedMu.Lock()
+	defer w.removedMu.Unlock()
+	if w.removedAt == nil {
+		w.removedAt = map[Key]time.Time{}
+	}
+	w.removedAt[Key{App: app, Service: service}] = now
+}
+
 // New builds a Watcher.
 func New(cfg Config) *Watcher {
 	if cfg.Now == nil {
@@ -307,7 +343,7 @@ func New(cfg Config) *Watcher {
 		cfg.Log = slog.Default()
 	}
 	return &Watcher{cfg: cfg, states: map[Key]State{}, refused: map[string]bool{}, waits: map[Key]*startgate.Wait{},
-		failed: map[Key]scaleFailure{}}
+		failed: map[Key]scaleFailure{}, shedEnd: map[Key]time.Time{}}
 }
 
 // Run recovers state and ticks until ctx is cancelled.
@@ -358,8 +394,32 @@ func (w *Watcher) Tick(ctx context.Context) {
 	}
 	now := w.cfg.Now()
 	policies, err := w.cfg.Store.EnabledPolicies()
-	if err != nil || len(policies) == 0 {
+	if err != nil {
+		w.failClosed(now, "scale: nothing scaled: the scaling policies can't be read", err)
 		return
+	}
+	if len(policies) == 0 {
+		return
+	}
+	// Read before the pending ±1 and "Stop this copy" are drained, so a tick that stops here keeps them.
+	sets, err := w.readSets()
+	if err != nil {
+		// Intentional: fail closed for every service, not only the unreadable set's: any service may be
+		// held, given up on or mid-deploy without the scaler knowing.
+		w.failClosed(now, "scale: nothing scaled: the self-healing state can't be read", err)
+		return
+	}
+	w.setsWarnAt = 0
+	// A capped list (more than 500 containers) may leave out copies of any service: every scale call waits for a
+	// full list (scaleGated, removeReplicas, shedOpenCircuit), and so do the pending ±1 (below). No desired count is
+	// seeded or lowered from it (stepService, shedOpenCircuit).
+	if snap.Truncated {
+		if w.cappedWarnAt == 0 || now-w.cappedWarnAt >= setsWarnEvery {
+			w.cappedWarnAt = now
+			w.cfg.Log.Warn("scale: nothing scaled: the host runs more containers than one poll lists (500), so copies can be missing from the list")
+		}
+	} else {
+		w.cappedWarnAt = 0
 	}
 
 	groups := w.groupReplicas(snap)
@@ -370,10 +430,7 @@ func (w *Watcher) Tick(ctx context.Context) {
 			groups[k] = replicaGroup{allHealthy: true, allReady: true}
 		}
 	}
-	w.shBusy = nil
-	if w.cfg.SelfHealBusy != nil {
-		w.shBusy = w.cfg.SelfHealBusy()
-	}
+	w.shBusy = sets.shBusy
 
 	// Cross-app budget: memory/cpu reserved by ALL enabled services' DESIRED replicas
 	// (red-team: reserve against desired, not observed). This is a LIVE running total
@@ -385,35 +442,51 @@ func (w *Watcher) Tick(ctx context.Context) {
 	// operator held it, when self-heal gave up on it (circuit open), or while a lifecycle/deploy
 	// action is in flight for its app (expected_down lease). In every case something else owns the
 	// service's up/down state and the scaler must defer, so it never relaunches a service that is
-	// intentionally down.
-	var held, circuit map[Key]bool
-	var busy map[string]bool
-	if w.cfg.Held != nil {
-		held = w.cfg.Held()
-	}
-	if w.cfg.CircuitOpen != nil {
-		circuit = w.cfg.CircuitOpen()
-	}
-	if w.cfg.BusyApps != nil {
-		busy = w.cfg.BusyApps()
-	}
+	// intentionally down. A service skipped only for its open circuit still has copies removed
+	// (shedOpenCircuit) and its running copies reserved.
+	held, circuit, busy := sets.held, sets.circuit, sets.busy
 	skip := func(k Key) bool { return held[k] || circuit[k] || busy[k.App] }
+	// shedOnly: skipped only because self-healing gave up on it. It still gets the removals of
+	// shedOpenCircuit and a reservation for its running copies; a held or busy service gets neither.
+	shedOnly := func(k Key) bool { return circuit[k] && !held[k] && !busy[k.App] }
 
 	// Drain any operator manual ±replica requests for this tick (applied per service in stepService,
-	// using this tick's fresh capacity ceiling).
+	// using this tick's fresh capacity ceiling). On a capped list they stay pending.
 	w.mu.Lock()
-	w.nudges = w.pendingNudge
-	w.pendingNudge = map[Key]int{}
+	w.nudges = nil
+	if !snap.Truncated {
+		w.nudges = w.pendingNudge
+		w.pendingNudge = map[Key]int{}
+	}
 	w.mu.Unlock()
 
 	lb := &liveBudget{}
 	for k, p := range policies {
+		if shedOnly(k) {
+			// Intentional: its running copies, not its desired count: nothing starts a copy of it, and the
+			// copies it runs use memory and CPU whatever self-healing makes of them.
+			n := groups[k].running
+			if snap.Truncated {
+				// Intentional: a capped list may leave out running copies of k; its desired count covers them.
+				n = max(n, w.desired(k, groups[k], p))
+			}
+			lb.mem = adjust(lb.mem, n, p.PerReplicaMem)
+			lb.cpu = adjust(lb.cpu, n, p.PerReplicaCPU)
+			continue
+		}
 		if skip(k) {
 			continue // don't reserve capacity for a service that's intentionally down
 		}
 		d := w.desired(k, groups[k], p)
 		lb.mem = adjust(lb.mem, d, p.PerReplicaMem)
 		lb.cpu = adjust(lb.cpu, d, p.PerReplicaCPU)
+	}
+
+	// Removals first, so the room they free is seen by every service stepped after them.
+	for _, k := range sortedKeys(policies) {
+		if shedOnly(k) {
+			w.shedOpenCircuit(ctx, snap, k, policies[k], groups[k], lb, now)
+		}
 	}
 
 	w.upWant = map[Key]bool{}
@@ -436,6 +509,107 @@ func (w *Watcher) Tick(ctx context.Context) {
 // a long-running autoscaled service (Config.Restorable).
 func (w *Watcher) restorable(snap *monitor.Snapshot, k Key) bool {
 	return !snap.Truncated && snap.AppByProject(k.App) != nil && w.cfg.Restorable != nil && w.cfg.Restorable(k.App, k.Service)
+}
+
+// skipSets is what Config.Held, CircuitOpen, BusyApps and SelfHealBusy returned this tick.
+type skipSets struct {
+	held, circuit, shBusy map[Key]bool
+	busy                  map[string]bool
+}
+
+// readSets reads the skip sets, failing on the first callback that returns an error.
+func (w *Watcher) readSets() (skipSets, error) {
+	var s skipSets
+	var err error
+	if w.cfg.Held != nil {
+		if s.held, err = w.cfg.Held(); err != nil {
+			return skipSets{}, fmt.Errorf("held services: %w", err)
+		}
+	}
+	if w.cfg.CircuitOpen != nil {
+		if s.circuit, err = w.cfg.CircuitOpen(); err != nil {
+			return skipSets{}, fmt.Errorf("services self-healing gave up on: %w", err)
+		}
+	}
+	if w.cfg.BusyApps != nil {
+		if s.busy, err = w.cfg.BusyApps(); err != nil {
+			return skipSets{}, fmt.Errorf("apps with a running deploy or action: %w", err)
+		}
+	}
+	if w.cfg.SelfHealBusy != nil {
+		if s.shBusy, err = w.cfg.SelfHealBusy(); err != nil {
+			return skipSets{}, fmt.Errorf("services self-healing is working on: %w", err)
+		}
+	}
+	return s, nil
+}
+
+// setsWarnEvery spaces the warnings of a tick that scales nothing because the policies or the skip sets can't be
+// read, and those of a tick on a capped container list.
+const setsWarnEvery = 5 * 60
+
+// failClosed logs msg, at most once every setsWarnEvery seconds, for a tick that did nothing because the policies
+// or the skip sets can't be read. The two messages share the limit: one database outage, one line every 5 minutes.
+func (w *Watcher) failClosed(now int64, msg string, err error) {
+	if w.setsWarnAt != 0 && now-w.setsWarnAt < setsWarnEvery {
+		return
+	}
+	w.setsWarnAt = now
+	w.cfg.Log.Warn(msg, "err", err)
+}
+
+// SelfHealReader is what the skip sets are read from (*selfheal.Store).
+type SelfHealReader interface {
+	ActiveHeld() (map[selfheal.Key]bool, error)
+	LoadAll() (map[selfheal.Key]selfheal.FSM, error)
+	ActiveExpectedDown(now int64) (map[string]bool, error)
+}
+
+// HeldFrom is a Config.Held: the services st holds (service_held).
+func HeldFrom(st SelfHealReader) func() (map[Key]bool, error) {
+	return func() (map[Key]bool, error) {
+		h, err := st.ActiveHeld()
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[Key]bool, len(h))
+		for k := range h {
+			out[Key{App: k.App, Service: k.Service}] = true
+		}
+		return out, nil
+	}
+}
+
+// CircuitOpenFrom is a Config.CircuitOpen: the services whose self-heal phase in st is CIRCUIT_OPEN.
+func CircuitOpenFrom(st SelfHealReader) func() (map[Key]bool, error) {
+	return inPhase(st, selfheal.CircuitOpen)
+}
+
+// SelfHealBusyFrom is a Config.SelfHealBusy: the services whose self-heal phase in st is REMEDIATING,
+// WAITING_ON_DEPENDENCY or UNHEALTHY.
+func SelfHealBusyFrom(st SelfHealReader) func() (map[Key]bool, error) {
+	return inPhase(st, selfheal.Remediating, selfheal.WaitingOnDependency, selfheal.Unhealthy)
+}
+
+func inPhase(st SelfHealReader, phases ...selfheal.Phase) func() (map[Key]bool, error) {
+	return func() (map[Key]bool, error) {
+		all, err := st.LoadAll()
+		if err != nil {
+			return nil, err
+		}
+		out := map[Key]bool{}
+		for k, f := range all {
+			if slices.Contains(phases, f.Phase) {
+				out[Key{App: k.App, Service: k.Service}] = true
+			}
+		}
+		return out, nil
+	}
+}
+
+// BusyAppsFrom is a Config.BusyApps: the apps holding an unexpired expected_down lease in st.
+func BusyAppsFrom(st SelfHealReader) func() (map[string]bool, error) {
+	return func() (map[string]bool, error) { return st.ActiveExpectedDown(time.Now().Unix()) }
 }
 
 // liveBudget is the running cross-app reservation, mutated as services scale within
@@ -538,6 +712,14 @@ func (w *Watcher) desired(k Key, g replicaGroup, p PolicyRow) int {
 func (w *Watcher) stepService(ctx context.Context, snap *monitor.Snapshot, k Key, p PolicyRow, g replicaGroup, lb *liveBudget, now int64) {
 	st, ok := w.states[k]
 	if !ok || st.Replicas == 0 {
+		if snap.Truncated {
+			// Intentional: no decision at all, not only no save. With no saved count the current count would be
+			// the copies a capped list happens to show: seeded from them, a later load step targets fewer copies
+			// than run (compose removes the rest), and the min floor or the capacity guard pages on a count nobody
+			// knows. Nothing decided could run on such a list anyway (scaleGated). Returned before the deferred
+			// budget update, which would take the reservation Tick made for k out of lb.
+			return
+		}
 		st = State{Replicas: w.desired(k, g, p)}
 	}
 	oldDesired := st.Replicas
@@ -561,7 +743,7 @@ func (w *Watcher) stepService(ctx context.Context, snap *monitor.Snapshot, k Key
 			st.BreachSince = 0 // clear stale hysteresis so a later re-gain starts fresh
 			if st.Replicas > p.Min {
 				// Through the same gates as every other scale (write plane, pause, the one docker slot).
-				w.scaleGated(ctx, k, g, Decision{Target: p.Min, Action: ActDown, Reason: "lost candidacy: " + reason, Next: st}, now)
+				w.scaleGated(ctx, snap, k, g, Decision{Target: p.Min, Action: ActDown, Reason: "lost candidacy: " + reason, Next: st}, now)
 			} else {
 				w.save(ctx, k, st, now)
 			}
@@ -571,7 +753,13 @@ func (w *Watcher) stepService(ctx context.Context, snap *monitor.Snapshot, k Key
 
 	// Operator per-replica STOP: remove exactly the chosen container(s) and lower desired to match,
 	// before any load-based decision this tick (race-free — see removeReplicas).
-	if w.removeReplicas(ctx, snap, k, g, now) {
+	if consumed, _ := w.removeReplicas(ctx, snap, k, g, now); consumed {
+		// The ±1 drained this tick goes back for the next one (one docker call per tick, none on a view a
+		// removal made stale), as in shedOpenCircuit: the next drain would replace it.
+		if delta := w.nudges[k]; delta != 0 {
+			delete(w.nudges, k)
+			w.Nudge(k.App, k.Service, delta)
+		}
 		return
 	}
 
@@ -613,11 +801,11 @@ func (w *Watcher) stepService(ctx context.Context, snap *monitor.Snapshot, k Key
 		case target > g.running:
 			// Adding copies: record the new desired count at once; the copies are added one at a
 			// time as each settles (below and by the reconcile on later ticks).
-			if w.scaleGated(ctx, k, g, Decision{Target: target, Next: next, Reason: "manual scale"}, now) != scaleApplied {
+			if w.scaleGated(ctx, snap, k, g, Decision{Target: target, Next: next, Reason: "manual scale"}, now) != scaleApplied {
 				w.save(ctx, k, next, now)
 			}
 		default:
-			switch w.scaleGated(ctx, k, g, Decision{Target: target, Next: next, Reason: "manual scale"}, now) {
+			switch w.scaleGated(ctx, snap, k, g, Decision{Target: target, Next: next, Reason: "manual scale"}, now) {
 			case scaleDeferred:
 				w.Nudge(k.App, k.Service, delta) // couldn't act this tick (writes paused, docker busy): retry
 			case scaleFailed:
@@ -666,12 +854,12 @@ func (w *Watcher) stepService(ctx context.Context, snap *monitor.Snapshot, k Key
 		// desired. (A future manual "hold" on a service must also gate this, so a deliberately
 		// stopped replica is not relaunched.)
 		if g.running < d.Next.Replicas && d.Next.Replicas <= ceiling &&
-			w.scaleGated(ctx, k, g, Decision{Target: d.Next.Replicas, Next: d.Next, Reason: "reconcile running→desired"}, now) == scaleApplied {
+			w.scaleGated(ctx, snap, k, g, Decision{Target: d.Next.Replicas, Next: d.Next, Reason: "reconcile running→desired"}, now) == scaleApplied {
 			return
 		}
 		w.save(ctx, k, d.Next, now)
 	case ActUp, ActDown:
-		w.scaleGated(ctx, k, g, d, now)
+		w.scaleGated(ctx, snap, k, g, d, now)
 	case ActRefused:
 		w.emitRefused(ctx, k, nearOOM, capReason)
 		w.save(ctx, k, d.Next, now)
@@ -679,17 +867,32 @@ func (w *Watcher) stepService(ctx context.Context, snap *monitor.Snapshot, k Key
 }
 
 // removeReplicas applies any pending per-replica STOP for k: it removes exactly the chosen container(s)
-// and lowers desired to match, so the controller won't relaunch them. It returns true when it CONSUMED
-// a pending request (the caller then skips normal autoscaling for this service this tick); false when
-// there was nothing pending or it couldn't act yet (write plane closed / semaphore busy — the request
-// stays pending and retries next tick). Race-free: it runs in the tick goroutine, changing state and
-// containers together, so the running<desired reconcile can never relaunch the removed replica.
-func (w *Watcher) removeReplicas(ctx context.Context, snap *monitor.Snapshot, k Key, g replicaGroup, now int64) bool {
+// and lowers desired to match, so the controller won't relaunch them. consumed is true when it CONSUMED
+// a pending request (the caller then skips normal autoscaling for this service this tick, and makes no
+// other docker call for it); false when there was nothing pending or it couldn't act yet (write plane
+// closed / semaphore busy — the request stays pending and retries next tick). removed is the number of
+// running copies it removed. A call the app's lease stopped ran nothing, and a view taken before the last
+// removal of k's copies ended (freshAfterShed) is not acted on: both are consumed, and the request stays
+// pending. On a truncated list the request stays pending too, not consumed. Race-free: it runs in the tick
+// goroutine, changing state and containers together, so the running<desired reconcile can never relaunch the
+// removed replica.
+func (w *Watcher) removeReplicas(ctx context.Context, snap *monitor.Snapshot, k Key, g replicaGroup, now int64) (consumed bool, removed int) {
 	w.mu.Lock()
 	ids := w.pendingRemove[k]
 	w.mu.Unlock()
 	if len(ids) == 0 {
-		return false
+		return false, 0
+	}
+	if !w.freshAfterShed(snap, k) {
+		// An older view may still list a removed copy as running: the "one running copy stays" count and
+		// the new desired count would be planned on copies that are gone. The request waits for a later view.
+		return true, 0
+	}
+	if snap.Truncated {
+		// A capped list may leave out running copies of k (and the chosen one): the new desired count and the
+		// "one running copy stays" count would be planned on part of them. The request waits for a full list;
+		// the rest of the tick goes on as for any service on such a list.
+		return false, 0
 	}
 	clear := func() { w.mu.Lock(); delete(w.pendingRemove, k); w.mu.Unlock() }
 
@@ -703,41 +906,38 @@ func (w *Watcher) removeReplicas(ctx context.Context, snap *monitor.Snapshot, k 
 			valid = append(valid, id)
 		}
 	}
+	// Intentional: one running copy always stays — "Stop this copy" is offered only beside another
+	// running copy, and stopping every copy is "Stop service", which holds it.
+	if n := len(live) - 1; len(valid) > n {
+		valid = valid[:max(n, 0)]
+	}
 	if len(valid) == 0 {
 		clear()
-		return true
+		return true, 0
 	}
 	if w.cfg.RemoveContainers == nil || !w.writesAllowed() {
-		return false // can't act now; keep pending, don't freeze normal autoscaling
+		return false, 0 // can't act now; keep pending, don't freeze normal autoscaling
 	}
 	if !w.cfg.Sem.TryAcquire() {
-		return false // one docker child busy this tick — retry next tick
+		return false, 0 // one docker child busy this tick — retry next tick
 	}
 	defer w.cfg.Sem.Release()
-	// Intentional: no stop grace added (unlike a scale call): docker rm -f kills at once.
-	ctx, cancel := context.WithTimeout(ctx, scaleCallTimeout)
-	defer cancel()
+	if !w.freshAfterShed(snap, k) {
+		return true, 0 // self-healing removed copies of k since the check above (see freshAfterShed)
+	}
 
 	newDesired := g.running - len(valid)
 	if newDesired < 1 {
 		newDesired = 1
 	}
-	// Drain first: the edge stops dialing exactly these containers before they go, and — because the
-	// exclusion lives in the edge — a concurrent reconcile can't put them back in the meantime.
-	drainer, _ := w.cfg.Edge.(EdgeDrainer)
-	if drainer != nil {
-		_ = drainer.DrainContainers(ctx, valid)
-	}
-	if err := w.cfg.RemoveContainers(ctx, k.App, valid); err != nil {
-		w.cfg.Log.Warn("scale: per-replica stop failed", "app", k.App, "service", k.Service, "err", err)
-		if drainer != nil {
-			_ = drainer.UndrainContainers(ctx, valid) // still running: let it serve again
+	if err := w.removeCopies(ctx, k, valid, newDesired); err != nil {
+		if errors.Is(err, selfheal.ErrLeased) {
+			w.cfg.Log.Info("scale: not run (the app is being deployed or restarted)", "app", k.App, "service", k.Service)
+			return true, 0 // nothing ran: the request stays pending for the tick after the deploy
 		}
+		w.cfg.Log.Warn("scale: per-replica stop failed", "app", k.App, "service", k.Service, "err", err)
 		clear() // drop rather than loop on a failing removal
-		return true
-	}
-	if w.cfg.Edge != nil {
-		_ = w.cfg.Edge.ReconcilePool(ctx, k.App, k.Service, newDesired) // settle the pool on what is left
+		return true, 0
 	}
 	st := w.states[k]
 	st.Replicas = newDesired
@@ -745,7 +945,7 @@ func (w *Watcher) removeReplicas(ctx context.Context, snap *monitor.Snapshot, k 
 	w.save(ctx, k, st, now)
 	w.cfg.Log.Info("stopped replica(s)", "app", k.App, "service", k.Service, "removed", len(valid), "desired", newDesired)
 	clear()
-	return true
+	return true, len(valid)
 }
 
 // runningReplicaIDs is the set of running container ids for one service in the snapshot.
@@ -781,10 +981,16 @@ const (
 // outcome. Removing copies is never held back. Adding copies goes ONE copy at a time (compose
 // target running+1, while desired is persisted at d.Target so later ticks keep stepping) and only
 // once the service is ready for it: every copy running and inspected, none unhealthy or still
-// starting, self-heal not working on it, and the host-wide start gate admits the start.
-func (w *Watcher) scaleGated(ctx context.Context, k Key, g replicaGroup, d Decision, now int64) scaleOutcome {
+// starting, self-heal not working on it, and the host-wide start gate admits the start. A down-move
+// while a copy is stopped removes copies by id (removeDown), planned on snap. Nothing runs on a capped list.
+func (w *Watcher) scaleGated(ctx context.Context, snap *monitor.Snapshot, k Key, g replicaGroup, d Decision, now int64) scaleOutcome {
 	if !w.writesAllowed() {
 		return scaleDeferred // §0 write-plane gate closed, or writes paused — try next tick
+	}
+	if snap.Truncated {
+		// A capped list may leave out running copies of k: `compose up --scale <listed+1>` would remove the copies it
+		// doesn't list, and a down-move would be planned on part of them. Desired isn't lowered either.
+		return scaleDeferred
 	}
 	if f := w.failed[k]; now < f.until {
 		return scaleDeferred // backing off after a failed scale call
@@ -808,6 +1014,10 @@ func (w *Watcher) scaleGated(ctx context.Context, k Key, g replicaGroup, d Decis
 			return scaleDeferred
 		}
 		target = g.running + 1
+	}
+	if !up && g.stopped > 0 && w.cfg.RemoveContainers != nil {
+		// Intentional: by id, not `compose up --scale`, which starts the stopped copies it keeps.
+		return w.removeDown(ctx, snap, k, d, now)
 	}
 	if !w.cfg.Sem.TryAcquire() {
 		return scaleDeferred // never queue a docker child — skip this tick (plan §8A)
@@ -841,6 +1051,10 @@ func (w *Watcher) scaleGated(ctx context.Context, k Key, g replicaGroup, d Decis
 	ok, leased := w.act(ctx, k, target, next, now, d.Reason)
 	if leased {
 		return scaleDeferred // nothing ran: the next tick after the deploy tries again
+	}
+	if !up {
+		// Compose may have removed copies, failed or not: a view taken before now may still list them.
+		w.shedEnd[k] = time.Now()
 	}
 	if up {
 		delete(w.waits, k)

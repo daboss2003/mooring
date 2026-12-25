@@ -58,6 +58,9 @@ func setupYAML(slug, script, trigger string, produces ...string) string {
 // read-only and reports disabled (the default).
 func TestSetupSyncAndGet(t *testing.T) {
 	e := buildServer(t, []string{"127.0.0.1/32"}, false, nil, "")
+	if err := e.srv.gitStore.Save(context.Background(), gitstore.SaveInput{Project: "shop", RepoURL: "https://github.com/o/r.git", Ref: "refs/heads/main"}); err != nil { // an upload is saved for an app only
+		t.Fatal(err)
+	}
 	sess, csrf := e.authed(t)
 	cookies := []*http.Cookie{sess, csrf}
 
@@ -79,6 +82,9 @@ func TestSetupSyncAndGet(t *testing.T) {
 // The synced script is shown read-only on the page (no editor).
 func TestSetupScriptShownReadOnly(t *testing.T) {
 	e := buildServer(t, []string{"127.0.0.1/32"}, false, nil, "")
+	if err := e.srv.gitStore.Save(context.Background(), gitstore.SaveInput{Project: "shop", RepoURL: "https://github.com/o/r.git", Ref: "refs/heads/main"}); err != nil { // an upload is saved for an app only
+		t.Fatal(err)
+	}
 	sess, csrf := e.authed(t)
 	cookies := []*http.Cookie{sess, csrf}
 	yaml := setupYAML("shop", "#!/bin/sh\necho hello-marker\n", "on_demand")

@@ -36,7 +36,7 @@ func TestPreviewRefusesTheSlugOfAProvisionedApp(t *testing.T) {
 	if err == nil || err.Error() != want {
 		t.Fatalf("err = %v, want %q", err, want)
 	}
-	if _, ok, _ := e.srv.gitStore.Get("shop-pr7"); ok {
+	if _, ok, _ := e.srv.gitStore.Get(context.Background(), "shop-pr7"); ok {
 		t.Fatal("the provisioned app's slug was registered as a preview")
 	}
 	if a, ok, _ := e.srv.provStore.Get("shop-pr7"); !ok || a.SpecJSON != legacy.SpecJSON {
@@ -52,7 +52,7 @@ func TestPreviewRefusesTheSlugOfAProvisionedApp(t *testing.T) {
 	if err := e.srv.createOrUpdatePreview(ctx, "shop", 8, func(string) {}); err == nil || strings.Contains(err.Error(), "provisioned") {
 		t.Fatalf("pull request 8: %v", err)
 	}
-	if cfg, ok, _ := e.srv.gitStore.Get("shop-pr8"); !ok || cfg.PreviewOf != "shop" {
+	if cfg, ok, _ := e.srv.gitStore.Get(context.Background(), "shop-pr8"); !ok || cfg.PreviewOf != "shop" {
 		t.Fatalf("pull request 8's preview must be registered: %+v %v", cfg, ok)
 	}
 }

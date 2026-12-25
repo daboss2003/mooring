@@ -62,7 +62,7 @@ func (s *Server) handleLoginGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
-	// The UA rides on ctx so the lockout event recordFailure may write carries it too.
+	// The UA rides on ctx so the lockout event armFailure may write carries it too.
 	ctx := audit.WithUserAgent(r.Context(), r.UserAgent())
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
@@ -76,12 +76,27 @@ func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 
 	// Lockout check first (plan §5.2). A generic message — never reveal whether
 	// the username exists or whether the lock is peer- or user-scoped.
-	if s.locked(ctx, peer, username) {
-		_ = s.audit.Log(ctx, audit.Event{
-			Actor: username, IP: peer, Action: "login", Outcome: audit.Deny,
-			Level: audit.Security, Detail: "locked out", UA: r.UserAgent(),
-		})
-		s.renderLogin(w, r, "Too many attempts. Try again later.")
+	isLocked, err := s.locked(ctx, peer, username)
+	if err != nil {
+		s.loginUnavailable(ctx, w, r, peer, username, loginUnavailableLog, err)
+		return
+	}
+	if isLocked {
+		s.loginLocked(ctx, w, r, peer, username)
+		return
+	}
+	// Counted before the password is checked, so an attempt the lockout can't count is never checked.
+	att, over, err := s.recordAttemptOver(ctx, peer, username)
+	if err != nil {
+		s.loginUnavailable(ctx, w, r, peer, username, loginUnavailableLog, err)
+		return
+	}
+	if over {
+		// Intentional: refused as locked without its check, the right password included, and kept counted: it is
+		// past a threshold that concurrent attempts reached before the lock was armed, or counted while the lock
+		// runs (also while another attempt's check holds the lock it set again once this window's lock ended), so
+		// checking it would be a guess beyond the limit.
+		s.loginLocked(ctx, w, r, peer, username)
 		return
 	}
 
@@ -95,12 +110,16 @@ func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	// Bounded-concurrency gate around the expensive argon2id verify so a burst of
 	// concurrent logins can't OOM a tiny box (review #10). Acquire, verify,
 	// release immediately.
+	// Intentional: when the gate stays full, or the client leaves while waiting for it, the attempt's count is
+	// taken back, and a lock it set again given back (undoAttempt): its password was not checked, so it was no guess.
 	select {
 	case s.verifySem <- struct{}{}:
 	case <-time.After(2 * time.Second):
+		s.undoAttempt(ctx, att)
 		http.Error(w, "server busy, try again", http.StatusServiceUnavailable)
 		return
 	case <-ctx.Done():
+		s.undoAttempt(ctx, att)
 		return
 	}
 	pwOK, _ := crypto.VerifyPassword(hashToCheck, []byte(password))
@@ -114,26 +133,28 @@ func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	// TOTP, when configured. Only checked when the password already matched (&&
 	// short-circuits), so an attacker without the password can't burn the watermark.
 	if ok {
-		switch s.checkTOTPOnce(ctx, username, totp) {
+		res, terr := s.checkTOTPOnce(ctx, username, totp)
+		switch res {
 		case totpPassed:
 		case totpReplayed:
 			ok, why = false, "TOTP code already used"
 		case totpCheckFailed:
-			ok, why = false, "TOTP check failed"
+			// Intentional: refused as unavailable, not as a failure, and its count taken back: the password and the
+			// code were right, only their use could not be recorded (single-use watermark), so it was no guess.
+			s.undoAttempt(ctx, att)
+			s.loginUnavailable(ctx, w, r, peer, username, login2FAUnrecordedLog, terr)
+			return
 		default:
 			ok, why = false, "invalid TOTP code"
 		}
 	}
 
 	if !ok {
-		s.recordFailure(ctx, peer, username)
+		s.armFailure(ctx, peer, username, att)
 		// Intentional: the audit row says which check failed (so the SIEM can tell a guessed
 		// password from a stolen one missing its second factor); the response is the same for
 		// every reason, so it confirms neither a username nor a password.
-		_ = s.audit.Log(ctx, audit.Event{
-			Actor: username, IP: peer, Action: "login", Outcome: audit.Deny,
-			Level: audit.Security, Detail: why, UA: r.UserAgent(),
-		})
+		s.auditLoginDeny(ctx, r, peer, username, why)
 		s.renderLogin(w, r, "Invalid credentials.")
 		return
 	}
@@ -153,6 +174,71 @@ func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
+// loginLocked refuses a sign-in held by the lockout: locked, or counted past a threshold. A generic message — never
+// reveal whether the username exists or whether the lock is peer- or user-scoped.
+func (s *Server) loginLocked(ctx context.Context, w http.ResponseWriter, r *http.Request, peer, username string) {
+	s.auditLoginDeny(ctx, r, peer, username, "locked out")
+	s.renderLogin(w, r, "Too many attempts. Try again later.")
+}
+
+// auditLoginDeny writes the audit entry of a refused sign-in on a context of its own (afterAction): a client that
+// leaves during the password check still leaves the entry the security log's sign-in rules count.
+func (s *Server) auditLoginDeny(ctx context.Context, r *http.Request, peer, username, detail string) {
+	actx, cancel := afterAction(ctx)
+	defer cancel()
+	_ = s.audit.Log(actx, audit.Event{
+		Actor: username, IP: peer, Action: "login", Outcome: audit.Deny,
+		Level: audit.Security, Detail: detail, UA: r.UserAgent(),
+	})
+}
+
+// loginUnavailableMsg is the login page's answer (503) when Mooring's database failed the sign-in: the lockout could
+// not be read, the attempt counted, or the 2FA code's use recorded.
+const loginUnavailableMsg = "Sign-in is unavailable right now. Try again in a moment."
+
+// The log lines of loginUnavailable.
+const (
+	loginUnavailableLog   = "sign-in refused: the lockout could not be read or the attempt counted"
+	login2FAUnrecordedLog = "sign-in refused: the 2FA code's use could not be recorded"
+)
+
+// loginUnavailable refuses a sign-in that Mooring's database failed, logging msg: the database's error goes to
+// Mooring's log only, never to the page or the audit entry.
+func (s *Server) loginUnavailable(ctx context.Context, w http.ResponseWriter, r *http.Request, peer, username, msg string, err error) {
+	if clientGone(ctx, err) {
+		// Intentional: no audit entry, no warning and no page: the client left before the lockout answered, so nothing
+		// was checked and no database failed (owner 2026-12-25). A count already made stays.
+		s.log.Debug("sign-in: the client left before the lockout answered", "err", err)
+		return
+	}
+	s.log.Warn(msg, "err", err)
+	s.auditLoginDeny(ctx, r, peer, username, lockoutUnavailable)
+	s.renderLogin(&statusWriter{ResponseWriter: w, status: http.StatusServiceUnavailable}, r, loginUnavailableMsg)
+}
+
+// statusWriter answers status where the page written to it would answer 200: render sets no status. A status
+// written explicitly (render's 500 on a template error) is kept.
+type statusWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(w.status)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 // totpResult is the outcome of checkTOTPOnce.
 type totpResult int
 
@@ -160,7 +246,7 @@ const (
 	totpPassed      totpResult = iota // the code was valid and unused, or the user has no 2FA
 	totpWrong                         // unknown user, or a missing, malformed or wrong code
 	totpReplayed                      // a valid code whose step (or a later one) was already used
-	totpCheckFailed                   // the watermark write failed
+	totpCheckFailed                   // a valid code whose use (the watermark write) could not be recorded
 )
 
 // verifyTOTPOnce validates a TOTP code against the configured secret and atomically
@@ -170,22 +256,24 @@ const (
 // skew (plan §5.9). Callers must gate this behind a prior password match (&&-short-
 // circuit) so an attacker without the password can't burn the watermark.
 func (s *Server) verifyTOTPOnce(ctx context.Context, username, code string) bool {
-	return s.checkTOTPOnce(ctx, username, code) == totpPassed
+	res, _ := s.checkTOTPOnce(ctx, username, code)
+	return res == totpPassed
 }
 
-// checkTOTPOnce is verifyTOTPOnce reporting why a code was refused (for the audit row only).
-func (s *Server) checkTOTPOnce(ctx context.Context, username, code string) totpResult {
+// checkTOTPOnce is verifyTOTPOnce reporting why a code was refused; the error is the watermark write's, with
+// totpCheckFailed only.
+func (s *Server) checkTOTPOnce(ctx context.Context, username, code string) (totpResult, error) {
 	sec := s.security()
 	u, ok := sec.user(username)
 	if !ok {
-		return totpWrong // unknown user — fail closed
+		return totpWrong, nil // unknown user — fail closed
 	}
 	if u.totpSecret == "" {
-		return totpPassed // 2FA not configured for this user
+		return totpPassed, nil // 2FA not configured for this user
 	}
 	step, vok := crypto.ValidateTOTPStep(u.totpSecret, code, time.Now(), 1)
 	if !vok {
-		return totpWrong
+		return totpWrong, nil
 	}
 	// The single-use watermark is PER USER (a code is one secret's; one user's login must not
 	// burn another's watermark within the same 30s step).
@@ -194,12 +282,12 @@ func (s *Server) checkTOTPOnce(ctx context.Context, username, code string) totpR
 		 ON CONFLICT(key) DO UPDATE SET value = @s WHERE CAST(value AS INTEGER) < @s`,
 		sql.Named("k", totpLastStepKey+":"+username), sql.Named("s", int64(step))) // #nosec G115 -- step is the TOTP counter of time.Now() within one step (Unix seconds / 30), far below 2^63
 	if err != nil {
-		return totpCheckFailed
+		return totpCheckFailed, err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		return totpReplayed // n==0 → already consumed (replay)
+		return totpReplayed, nil // n==0 → already consumed (replay)
 	}
-	return totpPassed
+	return totpPassed, nil
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {

@@ -59,24 +59,24 @@ type Store struct {
 	db       *store.DB
 	cipher   *secret.Cipher
 	decrypts atomic.Int64
-	keepFor  func(project string) int
+	keepFor  func(ctx context.Context, project string) int
 }
 
 // New builds a Store.
 func New(db *store.DB, cipher *secret.Cipher) *Store { return &Store{db: db, cipher: cipher} }
 
-// SetKeepVersions makes the store keep keep(project) versions of project's environment, the current one
+// SetKeepVersions makes the store keep keep(ctx, project) versions of project's environment, the current one
 // included, instead of KeepVersions; a number below 1 or above KeepVersions means KeepVersions. keep is asked
-// once per save (Save, Update, Rollback), before the save's transaction begins, so it may read the database.
-// Set it before the store is used.
-func (s *Store) SetKeepVersions(keep func(project string) int) { s.keepFor = keep }
+// once per save (Save, Update, Rollback), before the save's transaction begins, so it may read the database; ctx
+// is the save's own, so a read it makes ends when the save's context does. Set it before the store is used.
+func (s *Store) SetKeepVersions(keep func(ctx context.Context, project string) int) { s.keepFor = keep }
 
-// keep is how many versions of project's environment a save keeps.
-func (s *Store) keep(project string) int {
+// keep is how many versions of project's environment a save on ctx keeps.
+func (s *Store) keep(ctx context.Context, project string) int {
 	if s.keepFor == nil {
 		return KeepVersions
 	}
-	if n := s.keepFor(project); n >= 1 && n <= KeepVersions {
+	if n := s.keepFor(ctx, project); n >= 1 && n <= KeepVersions {
 		return n
 	}
 	return KeepVersions
@@ -269,7 +269,7 @@ func (s *Store) Save(ctx context.Context, project string, entries []Entry, actor
 	if err != nil {
 		return 0, err
 	}
-	keep := s.keep(project)
+	keep := s.keep(ctx, project)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -293,7 +293,7 @@ func (s *Store) Save(ctx context.Context, project string, entries []Entry, actor
 // change runs while the transaction holds the database's only connection: it must be quick (no minting,
 // no I/O) and must not use the database.
 func (s *Store) Update(ctx context.Context, project, actor string, change func(cur []Entry) ([]Entry, bool)) (int, error) {
-	keep := s.keep(project)
+	keep := s.keep(ctx, project)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -434,7 +434,7 @@ type RollbackChange func(old []Entry, current func() ([]Entry, error)) (next []E
 // may be the one too large to read: a rollback is the way out of that); otherwise change's result is saved, and
 // its note ends the new version's actor text. A version the store doesn't keep is ErrVersionNotKept.
 func (s *Store) Rollback(ctx context.Context, project string, version int, actor string, change RollbackChange) (int, error) {
-	keep := s.keep(project)
+	keep := s.keep(ctx, project)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err

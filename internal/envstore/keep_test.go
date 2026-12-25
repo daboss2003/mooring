@@ -15,7 +15,7 @@ import (
 func keepThreeFor(t *testing.T, st *Store, project string) *int {
 	t.Helper()
 	asked := 0
-	st.SetKeepVersions(func(p string) int {
+	st.SetKeepVersions(func(_ context.Context, p string) int {
 		asked++
 		var one int
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -81,16 +81,16 @@ func TestKeepVersionsPerApp(t *testing.T) {
 func TestKeepVersionsOutOfRangeIsTheDefault(t *testing.T) {
 	for _, n := range []int{0, -1, KeepVersions + 1, 1 << 30} {
 		st := newStore(t)
-		st.SetKeepVersions(func(string) int { return n })
-		if got := st.keep("app"); got != KeepVersions {
+		st.SetKeepVersions(func(context.Context, string) int { return n })
+		if got := st.keep(context.Background(), "app"); got != KeepVersions {
 			t.Errorf("keep %d = %d, want %d", n, got, KeepVersions)
 		}
 	}
 	st := newStore(t)
-	if got := st.keep("app"); got != KeepVersions {
+	if got := st.keep(context.Background(), "app"); got != KeepVersions {
 		t.Errorf("no keep function = %d", got)
 	}
-	st.SetKeepVersions(func(string) int { return 1 })
+	st.SetKeepVersions(func(context.Context, string) int { return 1 })
 	ctx := context.Background()
 	for i := 0; i < 3; i++ {
 		if _, err := st.Save(ctx, "app", []Entry{ent("N", fmt.Sprint(i), false)}, "op"); err != nil {
@@ -102,12 +102,70 @@ func TestKeepVersionsOutOfRangeIsTheDefault(t *testing.T) {
 	}
 }
 
+// saveCtxKey marks the context a test's save runs on.
+type saveCtxKey struct{}
+
+// The keep count is asked on the save's own context (Save, Update, Rollback): a keep function that reads the
+// database while its only connection is held gives up when the save's context ends, and so does the save.
+func TestKeepIsAskedOnTheSaveContext(t *testing.T) {
+	st := newStore(t)
+	if _, err := st.Save(context.Background(), "app", []Entry{ent("N", "1", false)}, "op"); err != nil {
+		t.Fatal(err)
+	}
+	var marked []bool
+	st.SetKeepVersions(func(ctx context.Context, _ string) int {
+		marked = append(marked, ctx.Value(saveCtxKey{}) == "save")
+		var one int
+		_ = st.db.QueryRowContext(ctx, `SELECT 1`).Scan(&one) // as the web layer's preview check reads
+		return KeepVersions
+	})
+	saves := map[string]func(context.Context) error{
+		"Save": func(ctx context.Context) error {
+			_, err := st.Save(ctx, "app", []Entry{ent("N", "2", false)}, "op")
+			return err
+		},
+		"Update": func(ctx context.Context) error {
+			_, err := st.Update(ctx, "app", "op", func(cur []Entry) ([]Entry, bool) { return cur, true })
+			return err
+		},
+		"Rollback": func(ctx context.Context) error {
+			_, err := st.Rollback(ctx, "app", 1, "op", nil)
+			return err
+		},
+	}
+	for name, save := range saves {
+		marked = nil
+		tx, err := st.db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), saveCtxKey{}, "save"), 200*time.Millisecond)
+		done := make(chan error, 1)
+		go func() { done <- save(ctx) }()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Errorf("%s with the database held worked", name)
+			}
+		case <-time.After(5 * time.Second):
+			_ = tx.Rollback()
+			<-done
+			t.Fatalf("%s still waited for the database 5s after its context ended (the keep count was asked on another context)", name)
+		}
+		cancel()
+		_ = tx.Rollback()
+		if len(marked) != 1 || !marked[0] {
+			t.Errorf("%s asked the keep count %d time(s), on the save's context: %v", name, len(marked), marked)
+		}
+	}
+}
+
 // A rollback to a version the store doesn't keep is ErrVersionNotKept, whether it was deleted or never
 // existed; nothing is saved.
 func TestRollbackRefusalIsTyped(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
-	st.SetKeepVersions(func(string) int { return 2 })
+	st.SetKeepVersions(func(context.Context, string) int { return 2 })
 	for i := 1; i <= 4; i++ {
 		if _, err := st.Save(ctx, "app", []Entry{ent("N", fmt.Sprint(i), false)}, "op"); err != nil {
 			t.Fatal(err)

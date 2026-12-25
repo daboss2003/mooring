@@ -70,6 +70,10 @@ for new apps. The app-level form can also be set in the dashboard:
 4. Click **Save ops config**.
 
 The secret is stored encrypted and is not shown again. Saving needs the `deployer` or `owner` role.
+The ops settings of a protected project (Mooring's own projects and
+[`protected_projects`](./host-file.md)) can't be changed. Its **Ops config** page shows them
+without a form. A save sent anyway answers `403` with `protected project`, and an
+`ops_config_set` audit entry with outcome `deny` is written.
 
 The saved settings, without the secret's value, are also written into the app's stored
 `mooring.yaml`, when it has one. When another dashboard save or a deploy stores the app's

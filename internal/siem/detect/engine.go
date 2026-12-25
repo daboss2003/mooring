@@ -114,7 +114,7 @@ const (
 	// KindDetection is the kind of the security event each detection is emitted as.
 	KindDetection = "siem.detection"
 	// AlertKind is the alert kind of high and critical detections.
-	AlertKind = "security_detection"
+	AlertKind = alert.KindSecurityDetection
 	// TargetSIEM is the alert target of detections by the rules (an app /ops alert's target is
 	// "<app>/<service>").
 	TargetSIEM = "security-logs"

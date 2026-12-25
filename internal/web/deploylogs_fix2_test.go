@@ -438,7 +438,7 @@ func TestDeployAuditDetailIsMasked(t *testing.T) {
 	})
 	t.Run("API deploy", func(t *testing.T) {
 		e, sha := failingDeployEnv(t)
-		cfg, _, _ := e.srv.gitStore.Get("shop")
+		cfg, _, _ := e.srv.gitStore.Get(context.Background(), "shop")
 		e.srv.runAPIDeploy(context.Background(), cfg, sha, "api:tok-1", "198.51.100.7")
 		checkMaskedDetail(t, lastAuditDetail(t, e, "git_deploy"), maskedImageFailure)
 	})

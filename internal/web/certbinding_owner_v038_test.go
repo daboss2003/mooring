@@ -106,7 +106,7 @@ func TestDeployRefusesCertBindingBeforeBuild(t *testing.T) {
 			if err == nil || err.Error() != tc.want {
 				t.Fatalf("deploy = %v, want %q", err, tc.want)
 			}
-			if got, _, _ := e.srv.gitStore.Get("shop"); got.UpdateState != "update_blocked" {
+			if got, _, _ := e.srv.gitStore.Get(context.Background(), "shop"); got.UpdateState != "update_blocked" {
 				t.Errorf("state = %q, want update_blocked", got.UpdateState)
 			}
 			if _, serr := os.Stat(appComposeFile(e.srv, "shop")); serr == nil {

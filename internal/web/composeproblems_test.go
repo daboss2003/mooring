@@ -248,7 +248,7 @@ func TestAppRulesRecordRemovedWhenTheDefinitionIsFine(t *testing.T) {
 		t.Fatal("want a blocked record first")
 	}
 	fixed := strings.Replace(nestedBindsYAML, "data/uploads", "uploads", 1)
-	cfg, _, err := e.srv.gitStore.Get("shop")
+	cfg, _, err := e.srv.gitStore.Get(context.Background(), "shop")
 	if err != nil {
 		t.Fatal(err)
 	}

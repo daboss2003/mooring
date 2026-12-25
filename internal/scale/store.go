@@ -5,16 +5,29 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"sync/atomic"
+	"time"
 
 	"github.com/daboss2003/mooring/internal/store"
 )
 
 // Store persists scaling policies (operator opt-in + thresholds) and controller
 // state (desired replicas + hysteresis timers, recovered on restart).
-type Store struct{ db *store.DB }
+type Store struct {
+	db *store.DB
+	// edgeMetric is HasEdgeMetric's last answer read from the database; edgeWarnAt (unix sec) is when it last
+	// logged that the policies can't be read (0 after a successful read).
+	edgeMetric atomic.Bool
+	edgeWarnAt atomic.Int64
+	log        *slog.Logger // nil → slog.Default()
+}
 
 // NewStore builds a Store.
 func NewStore(db *store.DB) *Store { return &Store{db: db} }
+
+// SetLogger sets where the store's warnings go (nil → slog.Default()). Call it before the Store is used.
+func (s *Store) SetLogger(l *slog.Logger) { s.log = l }
 
 // Key identifies one scaled service.
 type Key struct{ App, Service string }
@@ -149,24 +162,45 @@ func (s *Store) EnabledPolicies() (map[Key]PolicyRow, error) {
 	return out, rows.Err()
 }
 
+// edgeMetricWarnEvery spaces HasEdgeMetric's "can't be read" warnings (seconds).
+const edgeMetricWarnEvery = 5 * 60
+
 // HasEdgeMetric reports whether ANY enabled scaling policy uses a source:edge metric. The edge
 // reconciler consults this each cycle to decide whether to render Caddy's per-request access log
 // (which feeds the latency aggregator) — so an edge with no such metric never pays for access
-// logging, and enabling one takes effect on the next reconcile with no restart. A query error is
-// treated as false (fail-safe: don't turn on logging we can't justify).
+// logging, and enabling one takes effect on the next reconcile with no restart. When the policies
+// can't be read it returns its last answer (false before any), and logs so at most every 5 minutes.
+// Safe from any goroutine.
 func (s *Store) HasEdgeMetric() bool {
 	pols, err := s.EnabledPolicies()
 	if err != nil {
-		return false
+		// Intentional: the last answer, not false: a database error must not turn the access log (and with it
+		// the request history, the Errors page and source: edge) off, nor turn it on before any answer was read.
+		last := s.edgeMetric.Load()
+		now := time.Now().Unix()
+		if prev := s.edgeWarnAt.Load(); now-prev >= edgeMetricWarnEvery && s.edgeWarnAt.CompareAndSwap(prev, now) {
+			s.logger().Warn("scale: the scaling policies can't be read; the edge access log keeps its last setting", "source_edge", last, "err", err)
+		}
+		return last
 	}
+	has := false
 	for _, pr := range pols {
 		for _, m := range pr.Metrics {
 			if m.Source == "edge" {
-				return true
+				has = true
 			}
 		}
 	}
-	return false
+	s.edgeMetric.Store(has)
+	s.edgeWarnAt.Store(0)
+	return has
+}
+
+func (s *Store) logger() *slog.Logger {
+	if s.log != nil {
+		return s.log
+	}
+	return slog.Default()
 }
 
 // PolicyFor returns the policy for one service (enabled flag included), or ok=false.

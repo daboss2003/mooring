@@ -22,6 +22,10 @@ type accessEntry struct {
 		// TLS is the connection's TLS state; Caddy logs the key only for a request that arrived with TLS.
 		TLS json.RawMessage `json:"tls"`
 	} `json:"request"`
+	// RespHeaders are the response's headers, which Caddy logs by default (resp_headers).
+	RespHeaders struct {
+		ContentType []string `json:"Content-Type"` // encoding/json matches the key case-insensitively
+	} `json:"resp_headers"`
 }
 
 // AccessRecord is the parsed, attribution-ready view of one access-log line (a superset of what
@@ -39,12 +43,27 @@ type AccessRecord struct {
 	DurMs    float64
 	// TLS reports a request that arrived with TLS (the line has request.tls); false is plain HTTP.
 	TLS bool
+	// ContentType is the response's first Content-Type value ("" when not logged).
+	ContentType string
 }
 
 // EdgeRedirect reports whether rec is the edge's own http:// → https:// redirect: a 308 to a request
 // that arrived without TLS. The app never saw such a request. (An app's own 308 on a route that
 // keeps plain HTTP, redirect_http: false, reads the same.)
 func (r AccessRecord) EdgeRedirect() bool { return r.Status == 308 && !r.TLS }
+
+// Stream reports a request whose log line is written when a long-lived connection ends — a WebSocket
+// (101; HTTP/2 and HTTP/3 extended CONNECT log CONNECT 2xx) or an event stream (text/event-stream) —
+// so its duration is the connection's life, not a latency. Streams count as requests but are not timed.
+func (r AccessRecord) Stream() bool {
+	return r.Status == 101 || (r.Method == "CONNECT" && r.Status >= 200 && r.Status < 300) || isEventStream(r.ContentType)
+}
+
+// isEventStream reports whether a Content-Type value is text/event-stream, whatever its parameters.
+func isEventStream(ct string) bool {
+	mt, _, _ := strings.Cut(ct, ";")
+	return strings.EqualFold(strings.TrimSpace(mt), "text/event-stream")
+}
 
 // ParseAccessFull parses one Caddy JSON access-log line into an AccessRecord. ok=false for any
 // non-access / malformed / host-less line (callers skip those). The TCP peer prefers request.
@@ -75,7 +94,12 @@ func ParseAccessFull(line []byte) (AccessRecord, bool) {
 		client = ip
 	}
 	tls := len(e.Request.TLS) > 0 && string(e.Request.TLS) != "null"
-	return AccessRecord{Host: host, Path: path, Method: e.Request.Method, RemoteIP: ip, ClientIP: client, Status: e.Status, DurMs: e.Duration * 1000.0, TLS: tls}, true
+	var ct string
+	if len(e.RespHeaders.ContentType) > 0 {
+		ct = e.RespHeaders.ContentType[0]
+	}
+	return AccessRecord{Host: host, Path: path, Method: e.Request.Method, RemoteIP: ip, ClientIP: client, Status: e.Status,
+		DurMs: e.Duration * 1000.0, TLS: tls, ContentType: ct}, true
 }
 
 // ParseAccess extracts (host, path, latency-ms, status) from one Caddy JSON access-log line. The

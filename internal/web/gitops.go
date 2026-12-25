@@ -12,11 +12,13 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daboss2003/mooring/internal/audit"
@@ -228,6 +230,7 @@ type gitDiffView struct {
 
 type gitView struct {
 	Configured          bool
+	Protected           bool // a protected project: no previews are offered (handlePreviewToggle refuses them)
 	Project             string
 	RepoURL             string
 	Ref                 string
@@ -308,7 +311,7 @@ func (s *Server) gitViewFor(ctx context.Context, project string) *gitView {
 	if s.gitStore == nil {
 		return nil
 	}
-	cfg, ok, err := s.gitStore.Get(project)
+	cfg, ok, err := s.gitStore.Get(ctx, project)
 	if err != nil || !ok {
 		return nil
 	}
@@ -339,7 +342,7 @@ func (s *Server) gitPageView(r *http.Request, project string) *gitView {
 			ComposePath: "docker-compose.yml", WriteDisabledReason: s.writeDisabledReason(),
 		}
 	}
-	if cfg, ok, err := s.gitStore.Get(project); err == nil && ok {
+	if cfg, ok, err := s.gitStore.Get(r.Context(), project); err == nil && ok {
 		gv.DockerfilePath = cfg.DockerfilePath
 		gv.PreviewEnabled = cfg.PreviewEnabled
 		// Reinstall-key is offered only when the OAuth app is set up AND this app points at a
@@ -443,6 +446,7 @@ func (s *Server) handleGitAutomation(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/apps/"+url.PathEscape(project)+"/git", http.StatusSeeOther)
 		return
 	}
+	gv.Protected = s.cfg.IsProtectedProject(project)
 	// Consume the one-time flash (opaque handle in the URL; the values only ever lived
 	// server-side). The take runs for any presenter, so a handle is spent whoever shows it; the
 	// values are rendered only to the session that rotated, and only while its role may rotate.
@@ -498,6 +502,12 @@ func (s *Server) handleGitSave(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "protected project", http.StatusForbidden)
 		return
 	}
+	// For a name with no repository yet this connects a new app: as every connect, it refuses a name that is an app
+	// deployed without mooring.yaml, and one that can't be checked (appNameTaken).
+	if _, err := s.appNameTaken(r.Context(), project); err != nil {
+		http.Error(w, err.Error(), nameRefusalStatus(err))
+		return
+	}
 	in := gitstore.SaveInput{
 		Project:    project,
 		RepoURL:    r.PostFormValue("repo_url"),
@@ -548,7 +558,7 @@ func (s *Server) handleGitWebhookRotate(w http.ResponseWriter, r *http.Request) 
 	}
 	_ = r.ParseForm()
 	project := r.PathValue("project")
-	if _, ok, _ := s.gitStore.Get(project); !ok {
+	if _, ok, _ := s.gitStore.Get(r.Context(), project); !ok {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -587,15 +597,21 @@ func (s *Server) handleGitFetch(w http.ResponseWriter, r *http.Request) {
 	// Run the fetch + audit on a BACKGROUND context: a fetch is a slow network op, so if the operator
 	// navigates away mid-fetch the request context cancels — which used to (a) mask the real fetch
 	// error with "context canceled" and (b) drop the audit record ("audit write failed"). doFetch
-	// keeps its own gitFetchTimeout bound, so background is still bounded. r stays the actor/IP source.
+	// keeps its own gitFetchTimeout bound, so background is still bounded; the audit entry is bounded
+	// as a record (recordWrite). r stays the actor/IP source.
 	bg := context.Background()
 	actor, ip := sessionUser(r), ClientIP(r.Context()).String()
 	_, _, err := s.doFetch(bg, project)
 	outcome := audit.OK
 	if err != nil {
 		outcome = audit.Error
+		// err is classified (never raw stderr or credentials), as pollOneRepo logs it. For a fetch stopped on a read
+		// the database did not answer, only this line says why: Last fetch error is not written then.
+		s.log.Warn("git fetch failed", "project", project, "via", "dashboard", "err", err.Error(), "git_stderr", git.RawStderr(err))
 	}
-	_ = s.audit.Log(bg, audit.Event{Actor: actor, IP: ip, Action: "git_fetch", Target: project, Outcome: outcome, Level: audit.Security})
+	_ = recordWrite(bg, func(c context.Context) error {
+		return s.audit.Log(c, audit.Event{Actor: actor, IP: ip, Action: "git_fetch", Target: project, Outcome: outcome, Level: audit.Security})
+	})
 	// Redirect either way; the page surfaces last_fetch_error / the new diff.
 	http.Redirect(w, r, "/apps/"+project+"/git", http.StatusSeeOther)
 }
@@ -605,14 +621,27 @@ func (s *Server) handleGitFetch(w http.ResponseWriter, r *http.Request) {
 // Credentials never touch the URL argv and a failure records only a CLASSIFIED
 // error (never raw git stderr). It mutates only refs/objects + the DB row.
 func (s *Server) doFetch(ctx context.Context, project string) (gitstore.Config, string, error) {
-	bg := context.Background() // DB bookkeeping must persist even if ctx is cancelled
-	cfg, ok, err := s.gitStore.Get(project)
-	if err != nil || !ok {
+	// The caller holds the gitDeploy gate: the repository's settings and credentials are read as its records are
+	// written, each waiting for the database at most its bound (heldRepo, heldCreds).
+	cfg, ok, err := s.heldRepo(ctx, project)
+	if err != nil {
+		return gitstore.Config{}, "", fmt.Errorf("could not read the repository settings: %w", lateRead(err))
+	}
+	if !ok {
 		return gitstore.Config{}, "", errors.New("repository not configured")
 	}
-	creds, err := s.gitStore.Creds(project)
+	// The fetch's records persist even if ctx is cancelled, and wait for the database at most their bound
+	// (recordWrite).
+	creds, err := s.heldCreds(ctx, project)
+	if err = lateRead(err); dbLate(err) {
+		// Intentional: no fetch-error record, as for a settings read that gave up. The database did not answer this
+		// read within its bound, and the record would wait for it another bound with the gate held.
+		return cfg, "", fmt.Errorf("could not read the credentials: %w", err)
+	}
 	if err != nil {
-		s.gitStore.SetFetchError(bg, project, "could not load credentials")
+		_ = recordWrite(ctx, func(c context.Context) error {
+			return s.gitStore.SetFetchError(c, project, "could not load credentials")
+		})
 		return cfg, "", errors.New("could not load credentials")
 	}
 	repo, err := git.Open(s.gitObjectDir(project))
@@ -625,7 +654,7 @@ func (s *Server) doFetch(ctx context.Context, project string) (gitstore.Config, 
 	stagedSha, ferr := repo.Fetch(fctx, cfg.RepoURL, cfg.Ref, creds)
 	fcancel()
 	if ferr != nil {
-		s.gitStore.SetFetchError(bg, project, ferr.Error()) // already classified
+		_ = recordWrite(ctx, func(c context.Context) error { return s.gitStore.SetFetchError(c, project, ferr.Error()) }) // already classified
 		return cfg, "", ferr
 	}
 	deployed := repo.RefSha(ctx, git.DeployedRef)
@@ -648,7 +677,7 @@ func (s *Server) doFetch(ctx context.Context, project string) (gitstore.Config, 
 			state = "history_rewritten"
 		}
 	}
-	s.gitStore.SetFetchResult(bg, project, stagedSha, behind, state)
+	_ = recordWrite(ctx, func(c context.Context) error { return s.gitStore.SetFetchResult(c, project, stagedSha, behind, state) })
 	cfg.StagedCommit = stagedSha
 	cfg.UpdateState = state
 	cfg.CommitsBehind = behind
@@ -674,7 +703,7 @@ func (s *Server) handleGitDeploy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, reason, http.StatusForbidden)
 		return
 	}
-	cfg, ok, err := s.gitStore.Get(project)
+	cfg, ok, err := s.gitStore.Get(r.Context(), project)
 	if err != nil || !ok {
 		http.Error(w, "repository not configured", http.StatusNotFound)
 		return
@@ -683,7 +712,7 @@ func (s *Server) handleGitDeploy(w http.ResponseWriter, r *http.Request) {
 	atOnce := r.URL.Query().Get("now") == "1" // "all at once": skip the paced one-service-at-a-time rollout
 
 	if !s.gitDeploy.TryAcquire() {
-		http.Error(w, "a deploy is already in progress — it continues in the background even if you leave this page; refresh the app to see the result", http.StatusConflict)
+		s.deployBusy(w, project)
 		return
 	}
 
@@ -694,9 +723,9 @@ func (s *Server) handleGitDeploy(w http.ResponseWriter, r *http.Request) {
 	if atOnce {
 		opening += " (all at once)"
 	}
-	s.streamDeploy(w, opening, func(bg context.Context, emit func(string)) {
+	s.streamDeploy(w, project, opening, func(bg context.Context, emit func(string)) {
 		defer s.resetDeployMasks(cfg.Project) // first, so it runs last: after the audit entry, and after a panic
-		problems, err := s.deployRepoApp(bg, cfg, sha, "manual", actor, false, atOnce, emit)
+		problems, err := s.deployRepoApp(bg, cfg, sha, "manual", actor, false, atOnce, escapeVerdictLookalikes(emit))
 		mask := s.deployTextMasker(project)
 		outcome, detail := deployVerdict(emit, atOnce, problems, err, mask)
 		if err != nil {
@@ -717,6 +746,71 @@ func (s *Server) auditDeployEnd(ctx context.Context, e audit.Event) {
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deployAuditWait)
 	defer cancel()
 	_ = s.audit.Log(actx, e)
+}
+
+// recordWrite runs write, one record write of a git fetch or deploy (the app's update state, the fetch result, its
+// deploys row, its expected_down lease, the deployed commit, an audit entry), on a context of its own
+// (afterAction): detached from ctx, as the client may leave and the deploy's deadline may pass, and bounded by
+// lifecycleAfterWait. It returns nil when write did: the record was made. Otherwise its error says why, for a
+// deploy's warning lines and audit entries: errRecordLate when the bound passed first, else the database's own error
+// (its text never carries the record's values). A write whose store doesn't return its error (the deploys row, the
+// expected_down lease) returns nil: nothing reads those results.
+// Intentional: bounded per write. A fetch and a deploy hold the gitDeploy gate, and the database has one
+// connection: a write that waited for it without end (a statement left open, a stuck reader) would keep every
+// later deploy and fetch from running. Past the bound the write is not made.
+func recordWrite(ctx context.Context, write func(context.Context) error) error {
+	rctx, cancel := afterAction(ctx)
+	defer cancel()
+	err := write(rctx)
+	if err != nil && rctx.Err() != nil {
+		return errRecordLate
+	}
+	return err
+}
+
+// recordLate is why a record write did not end within its bound (recordWrite), for a deploy's warning lines.
+const recordLate = "Mooring's database did not answer in time"
+
+// errRecordLate is recordWrite's error for a write that did not end within its bound.
+//
+//lint:ignore ST1005 its text is recordLate, a whole sentence on a deploy's warning lines
+var errRecordLate = errors.New(recordLate)
+
+// lateRead is err, the error of a read made with the gitDeploy gate held (heldRepo, heldCreds), with errRecordLate
+// added when the read gave up at its bound, so that dbLate tells it. The read's context is detached from the
+// caller's, so its only deadline is the bound.
+func lateRead(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, errRecordLate) {
+		return fmt.Errorf("%w (%w)", errRecordLate, err)
+	}
+	return err
+}
+
+// dbLate reports whether err says that Mooring's database did not answer in time: a record write (recordWrite) or a
+// read made with the gate held (lateRead) gave up at its bound. A fetch's own error is never one: a git fetch that
+// timed out wraps context.DeadlineExceeded, not errRecordLate.
+func dbLate(err error) bool { return errors.Is(err, errRecordLate) }
+
+// setRepoState sets slug's update state (recordWrite).
+func (s *Server) setRepoState(ctx context.Context, slug, state string) {
+	_ = recordWrite(ctx, func(c context.Context) error { return s.gitStore.SetState(c, slug, state) })
+}
+
+// heldRepo is gitStore.Get for a caller that holds the gitDeploy gate. The read runs on a context of its own
+// (afterAction), as the gate's records are written (recordWrite): detached from ctx, as the client may leave, and
+// bounded by lifecycleAfterWait, so a database that stays busy can't keep every later deploy and fetch from
+// running. A read that runs out of time is an error, never "not configured".
+func (s *Server) heldRepo(ctx context.Context, project string) (gitstore.Config, bool, error) {
+	rctx, cancel := afterAction(ctx)
+	defer cancel()
+	return s.gitStore.Get(rctx, project)
+}
+
+// heldCreds is gitStore.Creds for a caller that holds the gitDeploy gate, read as heldRepo reads.
+func (s *Server) heldCreds(ctx context.Context, project string) (git.Creds, error) {
+	rctx, cancel := afterAction(ctx)
+	defer cancel()
+	return s.gitStore.Creds(rctx, project)
 }
 
 // errDeployPanic is what a deploy that panicked returns: the panic itself is in the Mooring log.
@@ -752,33 +846,93 @@ func (s *Server) logDeployPanic(where, project string, rec any, attrs ...any) {
 	s.log.Error("deploy panic recovered", append(args, "panic", class, "stack", string(debug.Stack()))...)
 }
 
-// streamKeepalive is how long a deploy stream may stay silent before streamDeploy writes a progress line,
-// so a proxy or browser doesn't drop the response during a long quiet phase (an image export, a wait).
-var streamKeepalive = 20 * time.Second
+// deployLogIDWait is the longest streamDeploy waits for the deploy's log id before its first byte.
+var deployLogIDWait = 5 * time.Second
 
-// streamDeploy runs a write-plane deploy/rollback in a background goroutine and streams its
+// deployStreamItem is one emit of a streamed deploy.
+type deployStreamItem struct {
+	text    string
+	skipped int // lines dropped before this one (the client was slow)
+}
+
+// deployOwnLineRe matches the lines streamDeploy writes itself; a deploy line that reads the same is written with a
+// leading space.
+var deployOwnLineRe = regexp.MustCompile(`^… (still working \(|[0-9]+ lines? not shown here)`)
+
+// deployVerdictLikeRe matches a line the page takes for a deploy's result (app.js deployVerdictRe).
+var deployVerdictLikeRe = regexp.MustCompile(`^\[(done|failed)`)
+
+// escapeVerdictLookalikes is emit for the lines a dashboard deploy or rollback writes before its result
+// (deployRepoApp's, repository output among them): a line that reads like the result ("[done…", "[failed…") is
+// written with a leading space, so a page whose connection drops after it doesn't take the deploy for over. The
+// saved log keeps the line as written (deployRepoApp's tee writes it before this), as for deployOwnLineRe: the page
+// still counts it as one line. The result itself (deployVerdict) is written with emit.
+func escapeVerdictLookalikes(emit func(string)) func(string) {
+	return func(text string) {
+		if !strings.Contains(text, "[done") && !strings.Contains(text, "[failed") {
+			emit(text)
+			return
+		}
+		lines := strings.Split(text, "\n")
+		for i, l := range lines {
+			if deployVerdictLikeRe.MatchString(l) {
+				lines[i] = " " + l
+			}
+		}
+		emit(strings.Join(lines, "\n"))
+	}
+}
+
+// streamDeploy runs a write-plane deploy/rollback of project in a background goroutine and streams its
 // output to the client best-effort. The CALLER must already hold the s.gitDeploy single-flight
 // semaphore — streamDeploy releases it when the work finishes. The work runs on a background
 // context (a client disconnect never cancels a build); auditing is the work function's job.
-func (s *Server) streamDeploy(w http.ResponseWriter, opening string, run func(bg context.Context, emit func(string))) {
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Accel-Buffering", "no")
-	clearWriteDeadline(w) // deploy stream can run minutes (build + ACME) — exempt from WriteTimeout
-	flusher, _ := w.(http.Flusher)
-
-	lines := make(chan string, 512)
+//
+// The response carries the path of the deploy's saved log (deployLogHeader), so the page can follow the log
+// from the line it reached when the connection drops: streamDeploy waits at most deployLogIDWait for the log
+// before its first byte. Lines the client was too slow to take are dropped and counted (skippedLinesLine), so
+// the page's count of lines stays the log's.
+func (s *Server) streamDeploy(w http.ResponseWriter, project, opening string, run func(bg context.Context, emit func(string))) {
+	lines := make(chan deployStreamItem, 512)
+	notice := make(chan int64, 1)
+	ended := make(chan struct{})
+	var (
+		emitMu   sync.Mutex
+		pending  int  // lines dropped since the last item that went in; guarded by emitMu
+		shut     bool // lines is closed; guarded by emitMu
+		trailing atomic.Int64
+	)
+	emit := func(text string) {
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		if shut { // a line written after the work returned (a reader goroutine it left behind)
+			return
+		}
+		select {
+		case lines <- deployStreamItem{text: text, skipped: pending}:
+			pending = 0
+		default: // client gone / slow — drop rather than block the deploy
+			pending += strings.Count(text, "\n") + 1
+		}
+	}
 	go func() {
 		defer s.gitDeploy.Release()
-		defer close(lines)
+		defer func() {
+			emitMu.Lock()
+			defer emitMu.Unlock()
+			shut = true
+			trailing.Store(int64(pending))
+			close(lines)
+		}()
+		defer close(ended)
 		bg, cancel := context.WithTimeout(context.Background(), s.repoDeployTimeout())
 		defer cancel()
-		emit := func(line string) {
+		bg = withDeployLogNotice(bg, func(id int64) {
 			select {
-			case lines <- line:
-			default: // client gone / slow — drop rather than block the deploy
+			case notice <- id:
+			default: // the first one counts
 			}
-		}
+		})
 		// Registered last so it runs first: the failure line is written before lines is closed.
 		defer s.recoverDeploy("deploy stream", "", emit)
 		if opening != "" {
@@ -787,30 +941,48 @@ func (s *Server) streamDeploy(w http.ResponseWriter, opening string, run func(bg
 		run(bg, emit)
 	}()
 
+	// The header goes out with the first byte, so the log's id is waited for first (Begin is the deploy's first
+	// step); the lines meanwhile wait in the channel.
+	var id int64
+	if s.deployLogs != nil {
+		wait := time.NewTimer(deployLogIDWait)
+		select {
+		case id = <-notice:
+		case <-ended:
+			select {
+			case id = <-notice: // the deploy began its log and ended before this ran
+			default:
+			}
+		case <-wait.C:
+		}
+		wait.Stop()
+	}
+	saved := id > 0
+	if saved {
+		w.Header().Set(deployLogHeader, deployLogPath(project, id))
+	}
+
 	// Stream until the work finishes (lines closed) or the client disconnects (write error).
 	// On disconnect we just stop reading — the goroutine above keeps running in the background.
-	// Every write happens here, so the keepalive line never races a deploy line.
-	start := time.Now()
-	idle := time.NewTimer(streamKeepalive)
-	defer idle.Stop()
-	for {
-		var line string
-		select {
-		case l, ok := <-lines:
-			if !ok {
-				return
-			}
-			line = l
-		case <-idle.C:
-			line = fmt.Sprintf("… still working (%s)", time.Since(start).Round(time.Second))
-		}
-		if _, werr := fmt.Fprintln(w, line); werr != nil {
+	sw := newLineStream(w)
+	defer sw.Close()
+	for item := range lines {
+		if item.skipped > 0 && !sw.Line(skippedLinesLine(item.skipped, saved)) {
 			return
 		}
-		if flusher != nil {
-			flusher.Flush()
+		for _, line := range strings.Split(item.text, "\n") {
+			if deployOwnLineRe.MatchString(line) {
+				// Intentional: a deploy line that reads like a keepalive or a skipped-lines line is written with a
+				// leading space, so the page counts it as the one line of the log it is.
+				line = " " + line
+			}
+			if !sw.Line(line) {
+				return
+			}
 		}
-		idle.Reset(streamKeepalive)
+	}
+	if n := trailing.Load(); n > 0 {
+		sw.Line(skippedLinesLine(int(n), saved))
 	}
 }
 
@@ -843,7 +1015,7 @@ func (s *Server) handleVersionRollback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid version id", http.StatusBadRequest)
 		return
 	}
-	cfg, ok, err := s.gitStore.Get(project)
+	cfg, ok, err := s.gitStore.Get(r.Context(), project)
 	if err != nil || !ok {
 		http.Error(w, "repository not configured", http.StatusNotFound)
 		return
@@ -857,7 +1029,7 @@ func (s *Server) handleVersionRollback(w http.ResponseWriter, r *http.Request) {
 	atOnce := r.URL.Query().Get("now") == "1" // "all at once": skip the paced one-service-at-a-time rollout
 
 	if !s.gitDeploy.TryAcquire() {
-		http.Error(w, "a deploy is already in progress — it continues in the background even if you leave this page; refresh the app to see the result", http.StatusConflict)
+		s.deployBusy(w, project)
 		return
 	}
 
@@ -865,9 +1037,9 @@ func (s *Server) handleVersionRollback(w http.ResponseWriter, r *http.Request) {
 	if atOnce {
 		opening += " (all at once)"
 	}
-	s.streamDeploy(w, opening, func(bg context.Context, emit func(string)) {
+	s.streamDeploy(w, project, opening, func(bg context.Context, emit func(string)) {
 		defer s.resetDeployMasks(cfg.Project) // first, so it runs last: after the audit entry, and after a panic
-		problems, err := s.deployRepoApp(bg, cfg, commit, "rollback", actor, true, atOnce, emit)
+		problems, err := s.deployRepoApp(bg, cfg, commit, "rollback", actor, true, atOnce, escapeVerdictLookalikes(emit))
 		mask := s.deployTextMasker(project)
 		outcome, detail := deployVerdict(emit, atOnce, problems, err, mask)
 		if err != nil {
@@ -946,7 +1118,14 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		}()
 		s.finishDeployLog(dlog, cfg.Project, retProblems, retErr)
 	}()
-	bg := context.Background() // FSM/DB writes persist even if the client disconnects
+	// A dashboard deploy's stream names the log in its response (streamDeploy): it waits for this.
+	s.noticeDeployLog(ctx, dlog)
+	// The deploy's records (its state, its deploys row, its lease, the deployed commit) persist even if the client
+	// disconnects or the deploy's deadline passes, each waiting for the database at most its bound (recordWrite,
+	// setRepoState). detached is the context of the docker and git calls that must run then too: the volume
+	// ownership roll-back, the pin of the deployed ref, the build-cache prune (its own timeout). They are not
+	// records: a chown of a large volume can take longer than a record's bound.
+	detached := context.WithoutCancel(ctx)
 	defer s.beginForeground()()
 	// Whatever the outcome, the record of what keeps the app from running or deploying follows the deploy (a
 	// failed deploy leaves the previous definition deployed). Registered before the recover below, so it runs
@@ -961,8 +1140,18 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 				s.logDeployPanic("app rules record", cfg.Project, rec)
 			}
 		}()
-		nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		nctx, cancel := afterAction(ctx)
 		defer cancel()
+		// Intentional: noteAppRules reads the definition, env and provisioned-app stores without a context (its
+		// repository read is bounded by nctx), so with the single database connection busy it would wait for it
+		// without end, holding the gate. It runs only when the database answers within the bound; otherwise the
+		// record stays as it was until the next deploy or start.
+		if s.db != nil {
+			if err := s.db.PingContext(nctx); err != nil {
+				s.log.Warn(appRulesNotUpdated, "app", cfg.Project, "err", err)
+				return
+			}
+		}
 		s.noteAppRules(nctx, cfg.Project)
 	}()
 	// What the mount stop step (below) stops or finds dormant, and its end. Created and deferred before any of the
@@ -990,10 +1179,10 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		}
 		s.logDeployPanic("deploy", cfg.Project, rec)
 		// Bounded: if the panic left the single DB connection busy, give up instead of waiting on it.
-		wctx, cancel := context.WithTimeout(bg, 5*time.Second)
+		wctx, cancel := context.WithTimeout(detached, 5*time.Second)
 		defer cancel()
 		if s.gitStore != nil {
-			s.gitStore.SetState(wctx, cfg.Project, "update_blocked")
+			_ = s.gitStore.SetState(wctx, cfg.Project, "update_blocked")
 		}
 		if depID != 0 && s.db != nil {
 			_, _ = s.db.ExecContext(wctx, `UPDATE deploys SET finished_at=?, exit_code=-1, outcome='error' WHERE id=? AND finished_at=0`, time.Now().Unix(), depID)
@@ -1027,7 +1216,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	if !rollback {
 		stagedNow := repo.RefSha(ctx, git.StagedRef)
 		if stagedNow != sha || cfg.StagedCommit != sha {
-			s.gitStore.SetState(bg, slug, "update_blocked")
+			s.setRepoState(ctx, slug, "update_blocked")
 			return nil, errors.New("the staged commit moved since it was reviewed; fetch and re-review before deploying")
 		}
 	}
@@ -1044,7 +1233,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		derr = definition.ValidateForSubmit(def) // rules for new input only (e.g. a depends_on cycle)
 	}
 	if derr != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		// The deploy output also gets the offending line with a caret and the hint (the returned
 		// error stays one line).
 		if detail := definitionDetail(derr); detail != "" {
@@ -1062,7 +1251,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	if cfg.PreviewOf != "" {
 		baseNamespace, nerr := s.basePreviewNamespace(cfg.PreviewOf)
 		if nerr != nil {
-			s.gitStore.SetState(bg, slug, "update_blocked")
+			s.setRepoState(ctx, slug, "update_blocked")
 			return nil, nerr
 		}
 		applyPreviewPrefix(def, slug, baseNamespace)
@@ -1073,31 +1262,31 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	// The DNS advisory runs first, while the subdomains are still present.
 	s.adviseSubdomainDNS(ctx, def, onLine)
 	if err := s.expandSubdomains(def); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, err
 	}
 	// A route on the dashboard hostname fails the deploy before anything is built (applyRoutes, which
 	// runs after the rollout, re-checks on every ingest path).
 	if err := s.dashboardRouteConflict(def); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, err
 	}
 	// So does a route on a hostname another app has a cert binding for.
 	if err := s.routesCertBindingConflict(ctx, slug, def); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, err
 	}
 	// So does a cert binding on the dashboard hostname or on another app's (registerCertBindings and every
 	// key copy check again). The app's own routes are the ones it deploys: they are stored after the rollout.
 	if err := s.defCertBindingConflict(ctx, slug, def); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, err
 	}
 	// A catch-all needs its namespace's DNS plugin for its wildcard certificate: refuse ADDING one while
 	// the plugin is known missing, before anything is built (applyRoutes re-checks on every ingest path).
 	catchAllWarns, cerr := s.catchAllWildcardCheck(slug, def)
 	if cerr != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, cerr
 	}
 	for _, w := range catchAllWarns {
@@ -1106,13 +1295,13 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	// A listener another app's L4 route holds fails the deploy here, before anything starts (applyRoutes
 	// stores the routes only after the rollout).
 	if err := s.checkL4Collisions(ctx, slug, def); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, err
 	}
 	// So does every other refusal applyDefinition (after the rollout) would make: a scaling or ops_interface
 	// entry those stores refuse, and the rest of the route checks.
 	if err := s.checkApply(ctx, slug, def); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, err
 	}
 	composeSrc, l4Dropped := s.composeDef(def)
@@ -1121,14 +1310,14 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	}
 	composeBytes, gerr := definition.ComposeBytesAt(composeSrc, sha)
 	if gerr != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, fmt.Errorf("generate compose: %w", gerr)
 	}
 	// Mint any `generate:` secrets that don't exist yet (idempotent — never
 	// overwrites a live value), BEFORE the env is read so freshly-minted values
 	// flow into validation and the deploy --env-file.
 	if err := s.ensureGeneratedSecrets(ctx, slug, def, onLine); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, fmt.Errorf("secrets: %w", err)
 	}
 	env, envEntries := s.repoComposeEnvEntries(ctx, repo, sha, cfg)
@@ -1139,7 +1328,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	// .env values too large once filled in, as Mooring reads the file or as docker compose does, or too costly
 	// for compose to fill in, alone or in this compose file. renderEnvFile checks again on the run dir's files.
 	if err := s.envFileRefusal(cfg.Project, env, deployDotEnv(ctx, repo, sha, rd), composeBytes); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, err
 	}
 	res := compose.ValidateBytes(composeBytes, env, rd, s.composeOptions())
@@ -1153,31 +1342,31 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		if review {
 			onLine("compose_validation.mode: review doesn't waive these: they limit the work of filling in variables")
 		}
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, fmt.Errorf("compose validation failed (%d finding(s))", len(refusing))
 	} else if !res.OK() {
 		onLine(fmt.Sprintf("WARNING (review mode): %d validator finding(s); proceeding.", len(res.Violations)))
 	}
 
-	s.gitStore.SetState(bg, slug, "deploying")
+	s.setRepoState(ctx, slug, "deploying")
 
 	// The deploy must be observable and must target the daemon Mooring watches: refuse while the
 	// container view is down or stale, or while the read and write planes reach different daemons.
 	if err := s.preDeployPlaneCheck(ctx, onLine); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, err
 	}
 	// Before anything is written into the run dir, stop the running containers that could swap part of a bind
 	// source of the new release for a symlink, or whose bind sources the new release could swap (mountguard.go).
 	// This deploy replaces them; if it ends before it starts the new release, they are started again.
 	if merr := s.stopMountConflicts(ctx, mounts, composeBytes, onLine); merr != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, merr
 	}
 
 	// (3) archive-extract the pinned tree (Mooring-owned run dir).
 	if err := os.MkdirAll(rd, 0o700); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, err
 	}
 	// The run dir is REUSED across deploys, and `git archive | tar` only adds/overwrites —
@@ -1198,7 +1387,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	}
 	onLine("extracting " + shortSha(sha) + " → run dir")
 	if err := repo.ArchiveTo(ctx, sha, rd, mooringOwnedPath); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, fmt.Errorf("checkout: %w", err)
 	}
 
@@ -1217,7 +1406,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	defer s.renewLeaseEvery(slug, deployLeaseEvery)()
 	prevCompose, werr := s.replaceComposeFile(ctx, slug, composeBytes)
 	if werr != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, fmt.Errorf("write generated compose: %w", werr)
 	}
 	// A compose file an earlier version wrote into the run dir is never read again.
@@ -1241,20 +1430,20 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	}()
 	nonrootSvcs, dfErr := s.writeGeneratedDockerfiles(ctx, repo, sha, rd, def, onLine)
 	if dfErr != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, fmt.Errorf("generate Dockerfile: %w", dfErr)
 	}
 	// Pre-create bind-mount source dirs (Mooring-owned, confined) so Docker doesn't
 	// create a missing one as root.
 	if err := materializeBindDirs(rd, defBindSources(def)); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, err
 	}
 	// Render managed config files + secret files into the run dir (the read-only bind
 	// mounts are already in the generated compose).
 	// It hands the masks the store's values it fills the files in from (publishDeployMasks).
 	if err := s.materializeManaged(ctx, repo, sha, rd, slug, def); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, err
 	}
 	// The cert-binding rows before this deploy registers its own. The clean-up of a failure below keeps their
@@ -1263,14 +1452,14 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	// these values back (this deploy may have rewritten it: a changed CA).
 	prevRecords, herr := s.certBindingRecordsOf(slug)
 	if herr != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, certBindingsUnreadable(herr)
 	}
 	// Register cert_bindings so the managed edge issues each hostname's cert, then
 	// sync the issued leaf into the run dir (blocks until issued). Replaces the
 	// docker.sock cert-reloader: no container holds the socket.
 	if err := s.registerCertBindings(ctx, slug, def, onLine); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, err
 	}
 	// newVersionRuns is set once a container of this deploy's version may run (or start from its compose file
@@ -1298,26 +1487,26 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	// then copy the leaf in. This makes one deploy self-complete instead of failing
 	// closed and forcing a manual re-deploy.
 	if err := s.waitForCertBindings(ctx, def, onLine); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, err
 	}
 	if err := s.syncCertBindings(rd, def); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, err
 	}
 	app, aerr := s.composeApp(slug, nil)
 	if aerr != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, aerr
 	}
 	if err := s.materializeConfigFiles(app, env); err != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		return nil, fmt.Errorf("config-file materialization: %w", err)
 	}
 	envFile, cleanup, ferr := s.renderEnvFile(app, env)
 	defer cleanup()
 	if ferr != nil {
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		s.setRepoState(ctx, slug, "update_blocked")
 		// The error names a key, never a value.
 		return nil, fmt.Errorf("could not render env file: %w", ferr)
 	}
@@ -1332,11 +1521,20 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	// Scheduled-only services are never force-recreated: naming one in `up … -- <svc>` would start it.
 	changed := withoutScheduled(def, changedServices(prevDigests, newDigests))
 
-	depID = s.recordRepoDeployStart(bg, slug, source, actor, "git_deploy")
+	_ = recordWrite(ctx, func(c context.Context) error {
+		depID = s.recordRepoDeployStart(c, slug, source, actor, "git_deploy")
+		return nil
+	})
+	if depID == 0 {
+		// Intentional: the deploy goes on without its deploys row (the database failed, or didn't answer within the
+		// bound), as it always did on a failed write: the row is Mooring's own record (only the pause of API deploys
+		// after a rollback reads it), and the deploy's result still says what happened to the app.
+		s.log.Warn("git deploy: its deploy record could not be written; the deploy goes on", "project", slug)
+	}
 	// The self-healing supervisor stays off this app until the deploy ends (plan §8.5; the lease taken before the
 	// compose file was written): the build can starve the running app of CPU and the up recreates it — neither
 	// may read as a crash loop. The build gets a full lease.
-	s.renewExpectedDown(bg, slug)
+	_ = recordWrite(ctx, func(c context.Context) error { s.renewExpectedDown(c, slug); return nil })
 	declared := declaredServiceSet(def)
 	upJob := target
 	upJob.EnvFile = envFile
@@ -1379,8 +1577,8 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 					s.restoreRelease(ctx, *rel, false, onLine)
 				}
 				code, outcome := classifyExit(berr)
-				s.recordDeployFinish(bg, depID, code, outcome)
-				s.gitStore.SetState(bg, slug, "update_blocked")
+				_ = recordWrite(ctx, func(c context.Context) error { s.recordDeployFinish(c, depID, code, outcome); return nil })
+				s.setRepoState(ctx, slug, "update_blocked")
 				return nil, fmt.Errorf("docker compose build failed: %w", berr)
 			}
 		}
@@ -1388,7 +1586,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		bcancel()
 	}
 	// A long build can use up most of the expected_down lease; the start of the new version gets a full one.
-	s.renewExpectedDown(bg, slug)
+	_ = recordWrite(ctx, func(c context.Context) error { s.renewExpectedDown(c, slug); return nil })
 
 	// Heal data-volume ownership BEFORE `up`. A named volume left owned by a since-drifted build UID
 	// (or the one-time UID-pin transition) would otherwise leave the app silently unable to write its
@@ -1401,8 +1599,8 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	// once the edge is verified below.
 	failed := func(err error) error {
 		code, outcome := classifyExit(err)
-		s.recordDeployFinish(bg, depID, code, outcome)
-		s.gitStore.SetState(bg, slug, "update_blocked")
+		_ = recordWrite(ctx, func(c context.Context) error { s.recordDeployFinish(c, depID, code, outcome); return nil })
+		s.setRepoState(ctx, slug, "update_blocked")
 		return err
 	}
 	digests := newDigests
@@ -1428,7 +1626,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		// A dependency the job started already runs the new version with its current files.
 		changed = withoutServices(changed, rr.started)
 		relProblems, relStarted = rr.problems, rr.started
-		s.renewExpectedDown(bg, slug)
+		_ = recordWrite(ctx, func(c context.Context) error { s.renewExpectedDown(c, slug); return nil })
 	}
 	// Intentional: L4 routes are normally stored after the rollout (applyDefinition), but a proxy route this
 	// deploy turns into forward: kernel is still bound by nginx, and Docker can't publish a held port. So
@@ -1437,7 +1635,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	// unserved until a deploy succeeds (owner decision, 2026-11-24).
 	if err := s.switchL4ToKernel(ctx, slug, def, onLine); err != nil {
 		// Nothing of the new version started: undo as for a rollout where nothing started.
-		s.rollbackVolumeOwnership(bg, volumesNotUsedBy(def, slug, reconciledVols, relStarted), onLine)
+		s.rollbackVolumeOwnership(detached, volumesNotUsedBy(def, slug, reconciledVols, relStarted), onLine)
 		return nil, failed(err)
 	}
 	startedNew = true // from here on containers of the new version may run
@@ -1486,7 +1684,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 			if len(left) == 0 {
 				mounts.newReleaseNotStarted()
 			}
-			s.rollbackVolumeOwnership(bg, volumesNotUsedBy(def, slug, reconciledVols, relStarted), onLine)
+			s.rollbackVolumeOwnership(detached, volumesNotUsedBy(def, slug, reconciledVols, relStarted), onLine)
 			if rel == nil && !mayRun {
 				s.putBackCompose(ctx, prevCompose, "", onLine)
 			}
@@ -1514,7 +1712,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 		// A service that failed to start still runs its old container: give back the old owner of a
 		// volume only such services use (one a started service uses keeps the new owner).
 		if stuck := out.failedToStart(out.steps); len(stuck) > 0 && len(reconciledVols) > 0 {
-			s.rollbackVolumeOwnership(bg, volumesOnlyFor(def, slug, reconciledVols, stuck), onLine)
+			s.rollbackVolumeOwnership(detached, volumesOnlyFor(def, slug, reconciledVols, stuck), onLine)
 		}
 		digests = keepDeployDigests(newDigests, prevDigests, out.failedToStart(changed))
 	} else {
@@ -1557,7 +1755,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 			// be left unable to write its own data until a deploy eventually succeeds. Detached context so
 			// it runs even if the request was cancelled. A volume a dependency the job started uses keeps
 			// the new owner: that dependency runs the new image.
-			s.rollbackVolumeOwnership(bg, volumesNotUsedBy(def, slug, reconciledVols, relStarted), onLine)
+			s.rollbackVolumeOwnership(detached, volumesNotUsedBy(def, slug, reconciledVols, relStarted), onLine)
 			s.streamOOMHint(ctx, slug, declared, onLine)
 			return nil, failed(fmt.Errorf("docker compose up failed: %w", runErr))
 		}
@@ -1607,22 +1805,34 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	// (6) pin the deployed commit (ref keeps gc from pruning it; DB drives the FSM). The new containers
 	// are running this commit from here on, so it is recorded even if the edge check below fails (cert
 	// renewal and the next deploy work from the deployed commit).
-	if err := repo.SetDeployedRef(bg, sha); err != nil {
+	if err := repo.SetDeployedRef(detached, sha); err != nil {
 		onLine("warning: could not pin deployed ref: " + err.Error())
 	}
+	// A record the database didn't take (recordWrite: it refused the write, or didn't answer within the bound) gets
+	// a warning line that says why: the deploy's result must not stand for it.
+	var deployedErr error
 	if rollback {
 		// A rollback moves the deployed commit BACKWARD while the branch tip is still ahead.
 		// Record the true "behind" state (not a false up_to_date), and PAUSE auto-deploy so the
 		// next webhook can't silently re-promote the commit the operator just rolled away from.
 		behind, _ := repo.CommitsBehind(ctx, sha, cfg.StagedCommit)
-		s.gitStore.SetDeployedBehind(bg, slug, sha, behind)
+		deployedErr = recordWrite(ctx, func(c context.Context) error { return s.gitStore.SetDeployedBehind(c, slug, sha, behind) })
 		if cfg.AutoDeploy {
-			s.gitStore.SetAutoDeploy(bg, slug, false)
-			onLine("auto-deploy paused (rolled back below the branch tip) — re-enable it on the repo page once resolved")
-			_ = s.audit.Log(bg, audit.Event{Actor: actor, IP: "", Action: "auto_deploy_paused", Target: slug, Outcome: audit.OK, Level: audit.Security, Detail: "rollback to " + shortSha(sha)})
+			pauseErr := recordWrite(ctx, func(c context.Context) error { return s.gitStore.SetAutoDeploy(c, slug, false) })
+			ev := audit.Event{Actor: actor, IP: "", Action: "auto_deploy_paused", Target: slug, Outcome: audit.OK, Level: audit.Security, Detail: "rollback to " + shortSha(sha)}
+			if pauseErr == nil {
+				onLine("auto-deploy paused (rolled back below the branch tip) — re-enable it on the repo page once resolved")
+			} else {
+				onLine("warning: could not pause auto-deploy: " + pauseErr.Error() + " — turn it off on the repo page")
+				ev.Outcome, ev.Detail = audit.Error, ev.Detail+"; not recorded: "+pauseErr.Error()
+			}
+			_ = recordWrite(ctx, func(c context.Context) error { return s.audit.Log(c, ev) })
 		}
 	} else {
-		s.gitStore.SetDeployed(bg, slug, sha)
+		deployedErr = recordWrite(ctx, func(c context.Context) error { return s.gitStore.SetDeployed(c, slug, sha) })
+	}
+	if deployedErr != nil {
+		onLine("warning: could not record the deployed commit: " + deployedErr.Error() + "; the repository page shows the previous one until the next deploy")
 	}
 
 	// Confirm the edge serves exactly what was just deployed: every route dials only this app's running
@@ -1651,7 +1861,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	if len(problems) > 0 {
 		outcome = "problems"
 	}
-	s.recordDeployFinish(bg, depID, 0, outcome)
+	_ = recordWrite(ctx, func(c context.Context) error { s.recordDeployFinish(c, depID, 0, outcome); return nil })
 	onLine("deployed " + shortSha(sha))
 	if len(problems) == 0 {
 		s.resolveDeployProblems(slug) // any clean deploy clears an open "deployed with problems" alert
@@ -1663,7 +1873,7 @@ func (s *Server) deployRepoApp(ctx context.Context, cfg gitstore.Config, sha, so
 	// cache warm. The app is already up, so this only extends the deploy log briefly.
 	if gcOn, keep := s.buildCacheKeep(); defHasBuild(def) && gcOn {
 		onLine("$ docker builder prune (reclaiming build cache, keeping " + keep + " of recent)")
-		pctx, pcancel := context.WithTimeout(bg, 15*time.Minute)
+		pctx, pcancel := context.WithTimeout(detached, 15*time.Minute)
 		if perr := s.runner.PruneBuildCache(pctx, keep, onLine); perr != nil {
 			onLine("build-cache prune skipped: " + perr.Error())
 		}
@@ -1801,13 +2011,26 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "replay rejected", http.StatusConflict)
 		return
 	}
+	// A protected project is never fetched or deployed from Mooring (the poller and the API refuse it too). Checked
+	// after the signature, so only a caller that holds the signing secret learns that the project is protected.
+	if s.cfg.IsProtectedProject(project) {
+		s.log.Warn("webhook: not fetched: protected project", "project", project)
+		s.auditWebhookDeny(r, project, "protected project")
+		http.Error(w, "protected project", http.StatusForbidden)
+		return
+	}
 	// Single-flight: acquire BEFORE spawning so a webhook flood can't pile up
 	// goroutines (queuing children is the OOM vector, plan §4). When another git
 	// operation holds the gate, the webhook is QUEUED (one entry per app — the
 	// fetch that eventually runs picks up the newest commit) and runs once the
 	// gate frees, instead of being dropped.
 	if !s.gitDeploy.TryAcquire() {
-		if _, ok, _ := s.gitStore.Get(project); !ok {
+		if _, ok, err := s.gitStore.Get(r.Context(), project); err != nil || !ok {
+			if err != nil {
+				s.log.Warn("webhook: the repository settings could not be read", "project", project, "err", err)
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
 			notFound(w)
 			return
 		}
@@ -1817,13 +2040,19 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("queued\n"))
 		return
 	}
-	if _, ok, _ := s.gitStore.Get(project); !ok {
+	// The gate is held from here on: the read waits for the database at most its bound (heldRepo).
+	if _, ok, err := s.heldRepo(r.Context(), project); err != nil || !ok {
 		s.gitDeploy.Release()
+		if err != nil {
+			s.log.Warn("webhook: the repository settings could not be read", "project", project, "err", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
 		notFound(w)
 		return
 	}
 	s.auditWebhook(r, project, audit.OK, "accepted")
-	go func() {
+	go func() { // #nosec G118 -- the fetch and deploy outlive the request (the caller has its 202), bounded by repoDeployTimeout
 		defer s.gitDeploy.Release()
 		defer s.recoverDeploy("webhook deploy", project, nil) // a webhook deploy runs on untrusted repo content
 		ctx, cancel := context.WithTimeout(context.Background(), s.repoDeployTimeout())
@@ -1840,15 +2069,24 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 // poller both do). It is the shared core of the webhook trigger and the background
 // poller, so both honor the auto_deploy flag identically.
 func (s *Server) fetchAndMaybeDeploy(ctx context.Context, project, actor string) {
+	// Also here, in the core of every webhook run (a queued one included), so no caller fetches a protected project.
+	if s.cfg.IsProtectedProject(project) {
+		s.log.Warn("webhook: not fetched: protected project", "project", project, "via", actor)
+		return
+	}
 	_, staged, err := s.doFetch(ctx, project)
 	if err != nil {
-		s.log.Warn("git fetch failed", "project", project, "via", actor)
+		s.log.Warn("git fetch failed", "project", project, "via", actor, "err", err.Error(), "git_stderr", git.RawStderr(err)) // classified, as in pollOneRepo
 		return
 	}
 	// Re-read the config AFTER the fetch so a mid-fetch toggle of auto_deploy (or any
 	// edit) is honored — never auto-deploy against a flag captured before the
 	// (possibly slow) network fetch.
-	fresh, ok, _ := s.gitStore.Get(project)
+	fresh, ok, err := s.heldRepo(ctx, project)
+	if err != nil {
+		s.log.Warn("git auto-deploy not started: the repository settings could not be read after the fetch", "project", project, "via", actor, "err", err)
+		return
+	}
 	if !ok || !fresh.AutoDeploy {
 		return // fetch-only; the operator deploys manually
 	}

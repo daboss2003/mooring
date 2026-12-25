@@ -222,7 +222,7 @@ func (r *Runner) maybePage(ctx context.Context, a AppScan) {
 	o := alert.Outbox{
 		RuleID:     0,
 		Target:     a.Project,
-		Kind:       "image_vulnerabilities",
+		Kind:       alert.AppKindImageVulnerabilities,
 		Level:      level,
 		Transition: "firing",
 		Summary:    summary,

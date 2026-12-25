@@ -22,7 +22,7 @@ import (
 func registerPreview(t *testing.T, e *testEnv, base, slug string) {
 	t.Helper()
 	ctx := context.Background()
-	if _, ok, _ := e.srv.gitStore.Get(base); !ok {
+	if _, ok, _ := e.srv.gitStore.Get(context.Background(), base); !ok {
 		if err := e.srv.gitStore.Save(ctx, gitstore.SaveInput{Project: base, RepoURL: "https://nonexistent.invalid/o/r.git",
 			Ref: "refs/heads/main", ComposePath: "docker-compose.yml", BuildPolicy: "never"}); err != nil {
 			t.Fatal(err)
@@ -200,7 +200,7 @@ func TestPreviewKeepsItsLastThreeEnvVersions(t *testing.T) {
 	if n := envVersionCount(t, e, base); n != envstore.KeepVersions {
 		t.Fatalf("the base app keeps %d versions, want %d", n, envstore.KeepVersions)
 	}
-	if got := EnvKeepVersions(e.srv.gitStore)(slug); got != previewKeepVersions || previewKeepVersions != 3 {
+	if got := EnvKeepVersions(e.srv.gitStore)(context.Background(), slug); got != previewKeepVersions || previewKeepVersions != 3 {
 		t.Fatalf("a preview's keep count = %d (previewKeepVersions %d), the owner's number is 3", got, previewKeepVersions)
 	}
 	atMostThree := func(step string) {

@@ -92,6 +92,9 @@ func header(m Meta) string {
 	return oneLine(b.String())
 }
 
+// LeftOutLine is the line a log holds where n lines were left out: "… n lines left out …".
+func LeftOutLine(n int) string { return leftOutLine(n) }
+
 // leftOutLine stands where the lines between the head and the kept tail were.
 func leftOutLine(n int) string {
 	if n == 1 {

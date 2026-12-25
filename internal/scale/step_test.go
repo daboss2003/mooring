@@ -148,7 +148,7 @@ func TestAddingACopyWaitsForSelfHeal(t *testing.T) {
 	var clock int64 = 1000
 	sc := &fakeScaler{}
 	w := newWatcher(t, st, &snap, &clock, sc, nil)
-	w.cfg.SelfHealBusy = func() map[Key]bool { return map[Key]bool{{App: "shop", Service: "web"}: true} }
+	w.cfg.SelfHealBusy = func() (map[Key]bool, error) { return map[Key]bool{{App: "shop", Service: "web"}: true}, nil }
 	w.states[Key{App: "shop", Service: "web"}] = State{Replicas: 2}
 	snap = copies(time.Now(), "healthy")
 	w.Tick(context.Background())

@@ -72,7 +72,14 @@ A due task stays due and starts at a later check when:
 - another task, or self-healing, is using Docker at that moment;
 - the [start gate](./scaling-and-self-healing.md#start-pacing) holds it back while other
   containers are still starting or the server's CPU is busy. It waits for this at most `max_wait`
-  (10 minutes by default).
+  (10 minutes by default);
+- Mooring can't read from its database whether a deploy or an action on its app is running. The
+  log has `scheduled task not started: the app's expected_down lease can't be read`;
+- its app has no compose file, and Mooring can't read the app's repository settings to tell
+  whether the app was deployed. The read waits at most a minute. The log has
+  `scheduled task not started: the app's repository settings can't be read`.
+
+The last two record nothing in the run history.
 
 A deploy that starts while a task is running waits for the task to end.
 

@@ -306,7 +306,7 @@ func TestReleaseJobRunsBeforeAnyServiceIsReplaced(t *testing.T) {
 	if rmi := callIndex(calls, "rmi -- shop-api:mooring-previous"); rmi < 0 || rmi < run {
 		t.Errorf("the backup tag must be dropped at the end of the deploy:\n%s", all)
 	}
-	if cfg, _, _ := p.e.srv.gitStore.Get("shop"); cfg.DeployedCommit != p.sha {
+	if cfg, _, _ := p.e.srv.gitStore.Get(context.Background(), "shop"); cfg.DeployedCommit != p.sha {
 		t.Errorf("deployed commit %q, want %q", cfg.DeployedCommit, p.sha)
 	}
 }
@@ -363,7 +363,7 @@ func TestReleaseJobFailureKeepsThePreviousRelease(t *testing.T) {
 			t.Errorf("deploy log lacks %q:\n%s", want, p.output())
 		}
 	}
-	if cfg, _, _ := p.e.srv.gitStore.Get("shop"); cfg.UpdateState != "update_blocked" || cfg.DeployedCommit == p.sha {
+	if cfg, _, _ := p.e.srv.gitStore.Get(context.Background(), "shop"); cfg.UpdateState != "update_blocked" || cfg.DeployedCommit == p.sha {
 		t.Errorf("a failed job: state %q deployed %q", cfg.UpdateState, cfg.DeployedCommit)
 	}
 	if got := p.lastDeployOutcome(t); got != "error" {

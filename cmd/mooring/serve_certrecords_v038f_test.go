@@ -20,7 +20,7 @@ func TestServeRegistersCertBindingRecordsFirst(t *testing.T) {
 		t.Fatalf("cmd_serve.go has %q %d times, want once", call, strings.Count(s, call))
 	}
 	at := strings.Index(s, call)
-	for _, before := range []string{"srv, err := web.New(", "edgeRecon.SetPoolDiscoverer(srv.DiscoverEdgePools)", "edgeRecon.SetStatusHook(srv.OnEdgeRouteStatus)"} {
+	for _, before := range []string{"srv, err := web.New(", "edgeRecon.SetPoolDiscoverer(edgeIdxOnReconcile(refreshEdgeIdx, srv.DiscoverEdgePools))", "edgeRecon.SetStatusHook(srv.OnEdgeRouteStatus)"} {
 		if i := strings.Index(s, before); i < 0 || i > at {
 			t.Errorf("%q (at %d) must come before %q (at %d)", before, i, call, at)
 		}

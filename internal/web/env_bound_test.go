@@ -351,7 +351,7 @@ func TestDeployRefusesAnExpansionBombBeforeItStopsOrWrites(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(m.rd, "mooring.yaml")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("the commit was extracted into the run dir: %v", err)
 	}
-	if cfg, _, err := m.e.srv.gitStore.Get("shop"); err != nil || cfg.UpdateState != "update_blocked" {
+	if cfg, _, err := m.e.srv.gitStore.Get(context.Background(), "shop"); err != nil || cfg.UpdateState != "update_blocked" {
 		t.Fatalf("state = %q %v, want update_blocked", cfg.UpdateState, err)
 	}
 }

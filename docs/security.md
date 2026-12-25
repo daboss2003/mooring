@@ -82,8 +82,12 @@ Exemptions from the allowlist:
 | No registration or password reset | Operators exist only in `config.yaml` (`auth` and `users`). No dashboard route creates a user or changes a password. |
 | Password hashing | argon2id. `mooring hash-password` and `mooring config init` use 19 MiB of memory, 2 iterations, 1 thread (`--memory-mib` changes the memory). A hash made with another cost, such as the 8 MiB default before v0.38.0, keeps working. Every user's hash must have the owner's cost. |
 | No username probing | A sign-in for an unknown username verifies against a dummy hash of the same cost and returns the same message. |
-| Bounded verification | At most 2 password verifications run at once. A third waits up to 2s, then gets `503`. |
-| Lockout | 5 failures for one username from one address within 15 minutes lock that pair for 15 minutes. 50 failures for one username from any address within 1 hour lock the username for 30 minutes. |
+| Bounded verification | At most 2 password verifications run at once. A third waits up to 2s. A sign-in then gets `503` `server busy, try again`. The password check of app delete and provisioned app delete then answers `503` `server busy — app not deleted; try again`; a `security` settings save answers `503` `The server is busy. Try again in a moment. Nothing was saved.` (Restart Mooring: `… Mooring was not restarted.`), audited as `deny` with `server busy`. None of these is checked or counted toward the lockout. |
+| Lockout | 5 failures for one username from one address within 15 minutes lock that pair for 15 minutes. 50 failures for one username from any address within 1 hour lock the username for 30 minutes. Each attempt is counted before its password is checked; the right password and code clear the count. The password checks of app delete, provisioned app delete, a `security` settings save and Restart Mooring count toward the same lockout. |
+| Past the limit | An attempt counted past either limit within its window (the 6th from one address within 15 minutes, the 51st from any address within 1 hour) is refused without its password being checked, the right password included, and stays counted, until the lock of that window ends. This covers attempts sent at the same time, before the lock is set. When the lock ends before its window does (a username lock set within 30 minutes of the window's first counted attempt), one attempt at a time is checked until the window ends: while it is checked, the lock is set again and other attempts are refused the same way. The right password signs in and clears the lock, a wrong one keeps it, and one that is not counted toward the lockout gives it back. When the window ends first, the next attempt starts a new window. When no lock is set in a window (its lock could not be written, or attempts past the limit were counted while the attempt that reached it waited and was then not counted), attempts past the limit are refused until the window ends (15 minutes, or 1 hour, after its first counted attempt), the right password included. Sign-in answers `Too many attempts. Try again later.`; the password checks of app delete, provisioned app delete, a `security` settings save and Restart Mooring answer `429`. Each refusal is audited as `deny` with `locked out`. |
+| Lockout records | A successful sign-in or password check removes the username's record and the record of the username from that address. The audit retention pass (`retention.interval`, default `6h`) removes the others once an hour has passed since their first counted failure and their lock has ended, also while audit retention is paused. |
+| Lockout records unavailable | When Mooring can't read its lockout records, or can't record an attempt, nothing is checked. When it can't record the use of a right 2FA code (sent with the right password), the attempt is not counted. Sign-in answers `503` `Sign-in is unavailable right now. Try again in a moment.` App delete and provisioned app delete answer `503` `Mooring's database could not be read or written — app not deleted; try again`. A `security` settings save answers `503` `Mooring could not check the sign-in lockout. Try again in a moment. Nothing was saved.` (Restart Mooring: `… Mooring was not restarted.`). Each refusal is audited as `deny` with `lockout unavailable`; the database error is in `journalctl -u mooring`. The [sign-in rules](./security-detections.md#built-in-rules) `mooring.login_bruteforce`, `mooring.login_spray` and `mooring.login_success_after_failures` do not count these refusals. |
+| Refusal audit events | A sign-in that was not checked because the server was busy (`server busy, try again`), or whose client disconnected while it waited for the check, writes no audit event. Neither does a sign-in or password check whose client disconnected before the lockout records answered. Every other refused sign-in or password check writes one, also when the client disconnects during the check. These events, and the `login_lockout` event of a lock they set, carry the browser's User-Agent. Each waits at most a minute for the database. |
 | TOTP | Checked after the password when `totp_secret` is set for the user. A code is accepted one time step either side of the current one and can be used once. |
 
 Opt-in:
@@ -110,7 +114,7 @@ Each state-changing route requires a role. The check runs on the server after au
 | `deployer` | Deploy, roll back, start and stop, read the deploy logs, edit env, config files, scaling and alert channels. |
 | `viewer` | Read only, except the deploy logs. |
 
-Deleting an app also requires the owner's password again, and a TOTP code when the owner has one.
+Deleting an app, including one deployed without `mooring.yaml`, requires the owner's password again, and a TOTP code when the owner has one.
 
 A test (`internal/web/authz_posture_test.go`) fails when a route has no authentication gate, when a state-changing route has no CSRF check, or when an owner-only route lacks the `admin` permission.
 
@@ -578,6 +582,32 @@ Setup scripts are off by default (`setup.enabled: false`). When enabled, an owne
 | Self-test before each run | A probe container with the same flags must report no capabilities, no network interface other than loopback and a read-only root. Otherwise the run is refused. |
 | Start check | With `setup.enabled: true` and no usable sandbox, `mooring serve` exits with status 78. |
 | Captured output | Captured env keys and values are validated, and captured file paths are confined to the app's run dir. Output is capped by `setup.output_cap_kb`. |
+
+A setup run continues when the page is closed. It waits at most 10 minutes for another docker action to finish; past that the run is refused and recorded as blocked. The self-test and the script together then run for at most `setup.wall_clock` plus 2 minutes. Other docker actions wait while the self-test and the script run, not while the run saves its captured outputs.
+
+A setup run and a delete of its app:
+
+- While the app is being deleted, a run is refused with `409` and `the app is being deleted`. The script does not run.
+- When a delete of the app begins while a run waits for another docker action, the run runs neither the self-test nor the script once the wait ends. It ends with `[refused: the app is being deleted; nothing was run]` and is not recorded.
+- When a delete of the app begins during a run, the run saves nothing its script produced. It ends with `[capture refused: the app is being deleted; nothing was saved]` and is recorded as failed.
+- A run refused after its 10-minute wait, or whose self-test fails, is not recorded as blocked when a delete of the app began during the run.
+- A delete that begins while a run saves its captured outputs waits for the save to end, then deletes them with the app. After 2 minutes it gives up with `409` and deletes nothing.
+
+Uploading the setup script (**Sync from mooring.yaml** on the app's **Setup script** page) saves nothing in these cases:
+
+| Case | Answer |
+|---|---|
+| The app is being deleted. | `409`, `the app is being deleted` |
+| No app has that name: no repository app, no app deployed without `mooring.yaml`, and none running. | `404`, `app not found` |
+| The app's repository settings can't be read, so whether the app auto-deploys is not known. | `503`, `the app's repository settings could not be read; try again` |
+| Mooring's database refuses the read of whether the app is one deployed without `mooring.yaml`. | `503`, `could not check whether the app exists; try again` |
+| Mooring's database stays busy for a minute, while the upload reads the app's settings, checks that the app exists, or saves the script. | `503`, `Mooring's database stayed busy, so the setup script was not saved; try again` |
+
+An upload goes on when the page is closed. A delete that begins while an upload saves the script waits for the save to end, then deletes the script with the app.
+
+While a setup run is in progress, its script and its save included, **Restart Mooring** on the Settings page is refused ([restart](./settings.md#restart-mooring)).
+
+A `setup_run` audit entry with outcome `error` is written when the sandbox run fails, the script exits non-zero (`script exited <n>`), the capture is rejected (`capture rejected`), the scratch directory can't be created, or the run is refused or saves nothing because the app is being deleted (`the app is being deleted`). The checks that refuse a run before its script runs write `deny`. A `setup_sync` audit entry with outcome `error` is written when an upload is refused because the app is being deleted (`the app is being deleted`), its repository settings can't be read (`the app's repository settings could not be read`), the database refuses the read of whether the app is one deployed without `mooring.yaml` (`the app could not be checked`) or the database stays busy (`the database stayed busy`). One with outcome `deny` is written when no app has that name (`app not found`).
 
 ## Vulnerability scanning
 

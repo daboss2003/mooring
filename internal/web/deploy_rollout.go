@@ -543,7 +543,7 @@ func keepDeployDigests(next, prev map[string]string, failed []string) map[string
 }
 
 // deployProblemsKind is the infra alert a deploy raises when it leaves services that didn't start or settle.
-const deployProblemsKind = "deploy_problems"
+const deployProblemsKind = alert.AppKindDeployProblems
 
 // reportDeployProblems streams one "⚠ <service>: <reason>" line per rollout problem and raises the app's
 // WARNING deploy_problems alert.
