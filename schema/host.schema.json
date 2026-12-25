@@ -1,0 +1,112 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://daboss2003.github.io/mooring/schema/host.schema.json",
+  "title": "Mooring host definition",
+  "description": "The host-level definition file, kind: Host. `mooring validate` is the authority on what is accepted.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": {
+      "type": ["string", "null"],
+      "enum": ["mooring/v1", null]
+    },
+    "kind": {
+      "type": ["string", "null"],
+      "enum": ["Host", null]
+    },
+    "spec": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "apps": {
+          "type": ["array", "null"],
+          "items": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "properties": {
+              "slug": {
+                "type": ["string", "number", "boolean", "null"]
+              },
+              "source": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "properties": {
+                  "repo": {
+                    "type": ["string", "number", "boolean", "null"]
+                  },
+                  "ref": {
+                    "type": ["string", "number", "boolean", "null"]
+                  },
+                  "path": {
+                    "type": ["string", "number", "boolean", "null"]
+                  },
+                  "managed": {
+                    "type": ["boolean", "string", "null"],
+                    "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+                  }
+                }
+              },
+              "enabled": {
+                "type": ["boolean", "string", "null"],
+                "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+              }
+            }
+          }
+        },
+        "defaults": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "scaling": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "properties": {
+                "max": {
+                  "type": ["integer", "null"]
+                },
+                "min": {
+                  "type": ["integer", "null"]
+                }
+              }
+            },
+            "self_healing": {
+              "type": ["boolean", "string", "null"],
+              "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+            },
+            "auto_deploy": {
+              "type": ["boolean", "string", "null"],
+              "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+            }
+          }
+        },
+        "orchestration": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "deploy_order": {
+              "type": ["array", "null"],
+              "items": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "properties": {
+                  "deploy": {
+                    "type": ["string", "number", "boolean", "null"]
+                  },
+                  "after": {
+                    "type": ["string", "number", "boolean", "null"]
+                  }
+                }
+              }
+            },
+            "setup_order": {
+              "type": ["array", "null"],
+              "items": {
+                "type": ["string", "number", "boolean", "null"]
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
