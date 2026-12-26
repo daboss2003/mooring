@@ -1059,6 +1059,7 @@ var acmeTargets = []struct {
 var acmeGuarded = map[string]bool{
 	"/.well-known/acme-challenge/..;/..;/admin": true, `/.well-known/acme-challenge/..\..\admin`: true,
 	"/.well-known/acme-challenge/..%5c..%5cadmin": true, "/.well-known/acme-challenge/..%5C..%5Cadmin": true,
+	"/.well-known/acme-challenge/;": true,
 }
 
 // Abuse test: under the ACME challenge directory only a single token is left to the app over plain

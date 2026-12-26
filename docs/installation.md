@@ -910,7 +910,7 @@ Upgrading from a version before v0.42.0:
   without a deploy. Requests for hidden files and folders (except `/.well-known/`), database dumps
   and backups, editor leftovers, private key names and Mooring or Compose definition files get
   `404` from the edge, before the app. So do paths with a `.` or `..` segment followed by `;` or
-  `\` (`/x/..;/y`), and request targets that don't start with `/` (`GET x:dump.sql`), on every
+  `\`, a segment that starts with `;`, or a `.` or `..` segment after a `\` (`/x/..;/y`), and request targets that don't start with `/` (`GET x:dump.sql`), on every
   route, `path_guard: false` included, and on every other hostname, the dashboard hostname
   included, for every address
   ([Dot segments with a semicolon or backslash](./edge-and-tls.md#dot-segments-with-a-semicolon-or-backslash),

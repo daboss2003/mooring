@@ -402,7 +402,7 @@ query string. `redirect_http: false` on a route serves that route's hostname and
 | HTTPS, hostname and path of a route | Proxied to the app. |
 | HTTP, hostname and path of a route | `308` redirect to `https://`. |
 | HTTP, hostname and path of a route with `redirect_http: false` | Proxied to the app over plain HTTP. |
-| HTTP, exactly `/.well-known/acme-challenge/<token>` on a route | Not redirected. The token is letters, digits, `-` and `_`, with no further path and no query string. A token the edge is validating is answered by the edge; another token goes to the app. Anything else under that directory gets `308`, except a `.` or `..` segment followed by `;` or `\` (`/.well-known/acme-challenge/..;/..;/x`, `..\..\x`, `..%5c..%5cx`), which gets the [path guard](#dot-segments-with-a-semicolon-or-backslash)'s `404` over `http://` and `https://`. |
+| HTTP, exactly `/.well-known/acme-challenge/<token>` on a route | Not redirected. The token is letters, digits, `-` and `_`, with no further path and no query string. A token the edge is validating is answered by the edge; another token goes to the app. Anything else under that directory gets `308`, except a `.` or `..` segment followed by `;` or `\`, a segment that starts with `;`, or a `.` or `..` segment after a `\` (`/.well-known/acme-challenge/..;/..;/x`, `..\..\x`, `..%5c..%5cx`), which gets the [path guard](#dot-segments-with-a-semicolon-or-backslash)'s `404` over `http://` and `https://`. |
 | HTTP, hostname of a route, path no route serves | `308` redirect to `https://`. |
 | HTTPS, hostname of a route, path no route serves | `404`. |
 | HTTPS, the dashboard hostname, from an address in `ip_allowlist` | Proxied to the dashboard. |
@@ -410,7 +410,7 @@ query string. `redirect_http: false` on a route serves that route's hostname and
 | HTTPS, the dashboard hostname, `POST` to exactly `/api/v1/apps/<app>/deploy` with no query string, from an address range of an active token with `deploy:write` | Proxied to the dashboard. |
 | HTTPS, the dashboard hostname, anything else | `404`. |
 | HTTP, the dashboard hostname | `308` redirect to `https://`. |
-| HTTP or HTTPS, any hostname, the dashboard hostname included, from any address: a request target that doesn't start with `/` (`GET x:dump.sql`), or a path with a `.` or `..` segment followed by `;` or `\` | `404` from the edge ([Targets without a leading slash](#targets-without-a-leading-slash), [Dot segments with a semicolon or backslash](#dot-segments-with-a-semicolon-or-backslash)). Not redirected, not proxied. A blocked address gets this `404` too. |
+| HTTP or HTTPS, any hostname, the dashboard hostname included, from any address: a request target that doesn't start with `/` (`GET x:dump.sql`), or a path with a `.` or `..` segment followed by `;` or `\`, a segment that starts with `;`, or a `.` or `..` segment after a `\` | `404` from the edge ([Targets without a leading slash](#targets-without-a-leading-slash), [Dot segments with a semicolon or backslash](#dot-segments-with-a-semicolon-or-backslash)). Not redirected, not proxied. A blocked address gets this `404` too. |
 | HTTP or HTTPS, from a [blocked address](#requests-from-blocked-addresses), any other request | `403`. |
 | HTTP or HTTPS, hostname of a route, a [guarded path](#path-guard) the route serves | `404` from the edge. Not redirected, not proxied. |
 | HTTP, a hostname without a route | `404`. |
@@ -446,7 +446,7 @@ headers itself, the response carries both values.
 
 The edge answers `404` itself, before the app, for requests whose path names a hidden file or
 folder, a database dump or backup, an editor leftover, a private key file, or a Mooring or Compose
-definition file, for requests whose path has a `.` or `..` segment followed by `;` or `\`
+definition file, for requests whose path has a `.` or `..` segment followed by `;` or `\`, a segment that starts with `;`, or a `.` or `..` segment after a `\`
 ([Dot segments with a semicolon or backslash](#dot-segments-with-a-semicolon-or-backslash)), and
 for request targets that don't start with `/`
 ([Targets without a leading slash](#targets-without-a-leading-slash)). The guard is on for every
@@ -500,10 +500,15 @@ request.
 
 ### Dot segments with a semicolon or backslash
 
-On every hostname the edge also answers `404` for a request whose path has a `.` or `..` segment
-followed by `;` or `\`: `/.well-known/..;/.env`, `/.well-known/.;/../.env`,
-`/downloads/%2e%2e;/x`, `/x/..\y`. Servers such as Tomcat and Jetty drop `;` parameters, and some
-backends split a path at `\`, so to them such a path names a file outside its folder.
+On every hostname the edge also answers `404` for a request whose path has:
+
+- a `.` or `..` segment followed by `;` or `\`: `/.well-known/..;/.env`, `/.well-known/.;/../.env`,
+  `/downloads/%2e%2e;/x`, `/x/..\y`;
+- a segment that starts with `;`: `/.well-known/;/../.env`, `/.well-known/;x=1/../.env`;
+- a `.` or `..` segment after a `\` that ends the path or a `/`: `/.well-known/x%5c../../.env`.
+
+Servers such as Tomcat and Jetty drop `;` parameters, and some backends split a path at `\`, so to
+them such a path names a file outside its folder.
 
 - The path is compared as the client sent it, in any letter case, without the query string. `%2e`
   counts as `.`, `%3b` as `;` and `%5c` as `\`; the separator before the segment is `/`, `\`,
@@ -520,8 +525,8 @@ backends split a path at `\`, so to them such a path names a file outside its fo
 - The rule is in every configuration the edge loads: on an edge without app routes, and while
   Caddy runs its start-up configuration after a start of the Caddy process. Its answers are not
   marked in the start-up configuration.
-- Not refused by this rule: `/a..;`, `/x.;y`, `/a;b`, a `;` or `\` in the query string, and the
-  double-encoded `/%252e%252e;/x`.
+- Not refused by this rule: `/a..;`, `/x.;y`, `/a;b`, `/a/x;/b`, `/a%5c..b`, a `;` or `\` in the
+  query string, and the double-encoded `/%252e%252e;/x`.
 - The answer and its access-log marker are those of the rest of the guard
   ([Guard answers in the logs](#guard-answers-in-the-logs)): such requests count for the
   `edge.guarded_path` rule. With the marker on, the `404` a blocked address gets is marked too,

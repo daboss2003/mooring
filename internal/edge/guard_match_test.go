@@ -134,6 +134,14 @@ var guardCases = []guardCase{
 	g(gApp, `/.well-known/..\.env`), g(gApp, `/.well-known/..\..\.env`), g(gApp, "/.well-known/..%5c.env"), g(gApp, "/.well-known/%2e%2e%5C.env"),
 	g(gApp, `/.well-known\..\.env`), g(gApp, "/.well-known%2f..;/.env"), g(gApp, "/.well-known/x/..;/../.env"), g(gApp, "/.well-known/.;"),
 	g(gApp, "/static/..;/index.html"), g(gApp, "/a/.;/b"), g(gApp, "//..;/x"),
+	// A segment that is only ";" parameters (Tomcat drops it, so ".." then climbs above /.well-known/), and a
+	// "." or ".." segment after a "\" that ends the path or a "/" (a backend splitting at "\" reads "..").
+	g(gApp, "/.well-known/;/../.env"), g(gApp, "/.well-known/;x=1/../.env"), g(gApp, "/.well-known/%3b/../.env"),
+	g(gApp, "/.well-known/%3B/../.env"), g(gApp, "/.well-known/acme-challenge/;/../../.env"), g(gApp, "/a/;"),
+	g(gApp, "/.well-known/x%5c../../.env"), g(gApp, "/.well-known/x%5C../../.env"), g(gApp, `/.well-known/x\../../.env`),
+	g(gApp, "/.well-known/x%5c%2e%2e/../.env"), g(gApp, "/.well-known/x%5c.."), g(gApp, "/.well-known/x%5c..?q=1"),
+	g(gApp, "/.well-known/x%5c.%2f../.env"),
+	p(gApp, "/a%5cb/c"), p(gApp, `/a\b`), p(gApp, "/a/x;/b"), p(gApp, "/a/b;c"),
 	p(gApp, "/a..;/x"), p(gApp, "/x.;y"), p(gApp, "/a;b/c"), p(gApp, "/index.html;jsessionid=1"), p(gApp, "/.well-known/security.txt;x"),
 	p(gApp, "/x?p=/..;/.env"), p(gApp, "/%252e%252e;/x"), g(gApp, "/.well-known/..;/x?{http.request.host}"),
 	{host: gApp, target: "http://app.example.com/.well-known/..;/.env", refused: true, h1Only: true},
@@ -196,6 +204,7 @@ var guardCases = []guardCase{
 	g(gAllow, "/downloads/..;/.env"), g(gAllow, "/downloads/..;/dump.sql"), g(gAllow, "/downloads/.;/../.env"), g(gAllow, "/downloads/%2e%2e;/.env"),
 	g(gAllow, "/DOWNLOADS/..;/.env"), g(gAllow, `/downloads/..\.env`), g(gAllow, "/downloads/..%5c.env"), g(gAllow, "/downloads/a/..;/..;/x.sql"),
 	g(gAllow, "/.within.website/..;/.env"), g(gAllow, "/export.sql/..;/..;/.env"),
+	g(gAllow, "/downloads/;/../dump.sql"), g(gAllow, "/downloads/;x=1/../.env"), g(gAllow, "/downloads/x%5c../../dump.sql"),
 	p(gAllow, "/downloads/a;b.sql"), p(gAllow, "/downloads/x.;y.sql"),
 
 	// A path prefix: only its own path set; the rest is another route's (here: none, the default 404).
@@ -220,6 +229,8 @@ var guardCases = []guardCase{
 	// route next to it.
 	g(gSib, "/static/..;/.env"), g(gSib, "/static/..;/.git/config"), g(gSib, "/static/.;/../.env"), g(gSib, "/static/%2e%2e;/dump.sql"),
 	g(gSib, `/static/..\.env`), g(gSib, "/STATIC/..;/.env"), g(gSib, "/.env"), g(gSib, "/.well-known/..;/.env"),
+	g(gSib, "/static/;/../.env"), g(gSib, "/static/%3b/../dump.sql"), g(gSib, "/static/x%5c../../.env"),
+	p(gSib, "/static/a%5c..b"), p(gSib, "/static/a%5c.b/c"), p(gSib, "/static/a/x;/b"),
 	p(gSib, "/static/.env"), p(gSib, "/static/app.js"), p(gSib, "/"), p(gSib, "/static/../index.html"),
 	g(gSib2, "/static/assets/..;/.env"), g(gSib2, "/static/assets/..;/..;/dump.sql"), g(gSib2, "/static/x.sql"), g(gSib2, "/static/..;/.env"),
 	p(gSib2, "/static/assets/x.sql"), p(gSib2, "/static/app.js"), p(gSib2, "/"),
@@ -332,8 +343,8 @@ func TestGuardPatternCompiles(t *testing.T) {
 }
 
 // guardDotSegmentRe is the dot-segment block in decoded form: a "." or ".." segment followed by ";"
-// or "\".
-var guardDotSegmentRe = regexp.MustCompile(`[/\\]\.\.?[;\\]`)
+// or "\", a segment that starts with ";", or a "." or ".." segment after a "\" that ends the path or a "/".
+var guardDotSegmentRe = regexp.MustCompile(`[/\\]\.\.?[;\\]|[/\\];|\\\.\.?(?:/|$)`)
 
 // guardTraversalAgrees checks GuardTraversalPattern, matched on the target as Caddy's
 // {http.request.uri} holds it, against what it means: the target is not in origin form (Go keeps the

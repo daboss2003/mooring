@@ -29,9 +29,11 @@ const GuardPattern = `(?i)(?:[/\\]\.|\.(?:sql(?:\.(?:gz|bz2|xz|zst|zip|7z))?|dum
 //     "GET dump.sql" on, and a redirect copies the target into its Location ("GET x:.evil.example/"
 //     to https://<host>.evil.example/). Over HTTP/2 Caddy 2.11.9 resets a stream whose :path is not
 //     in origin form; Caddy 2.6.2 and 2.7.6 take it, and this pattern answers it;
-//   - a "." or ".." segment followed by ";" or "\", in the path part. Caddy reads such a segment as
-//     a name, while a backend that drops ";" parameters (Tomcat, Jetty) or splits at "\" resolves it
-//     as a dot segment, so /.well-known/..;/.env would reach /.env past every exemption.
+//   - in the path part, a "." or ".." segment followed by ";" or "\", a segment that starts with ";"
+//     (only parameters), or a "." or ".." segment after a "\" that ends the path or a "/". Caddy reads
+//     each as a name, while a backend that drops ";" parameters (Tomcat, Jetty) or splits at "\"
+//     resolves a dot segment or drops an empty one, so /.well-known/..;/.env, /.well-known/;/../.env
+//     and /.well-known/x\../../.env would reach /.env past every exemption.
 //
 // It has no exemption: under /.well-known/, allow entries, path_guard: false, on every host, for an
 // allowlisted dashboard peer and a blocked address, and in every document Render emits (the boot floor
@@ -43,7 +45,7 @@ const GuardPattern = `(?i)(?:[/\\]\.|\.(?:sql(?:\.(?:gz|bz2|xz|zst|zip|7z))?|dum
 //
 // Intentional: "*" passes. Go's server answers "OPTIONS *" itself over HTTP/1.1 and HTTP/2 before
 // any route; over HTTP/3 it reaches the routes and goes on as before. "*" names no file.
-const GuardTraversalPattern = `(?i)^(?:[^/*]|\*.|[^?]*(?:[/\\]|%2f|%5c)(?:\.|%2e){1,2}(?:[;\\]|%3b|%5c))`
+const GuardTraversalPattern = `(?i)^(?:[^/*]|\*.|[^?]*(?:[/\\]|%2f|%5c)(?:(?:\.|%2e){1,2}(?:[;\\]|%3b|%5c)|;|%3b)|[^?]*(?:\\|%5c)(?:\.|%2e){1,2}(?:[/?]|%2f|$))`
 
 // The access-log marker of a guard answer: a top-level field of Caddy's access log line, written by
 // the log_append handler, which Caddy has since 2.8.0. Only the edge writes it; a response header of
