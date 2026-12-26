@@ -501,6 +501,12 @@ func (g *guardServed) examine(rt *guardRoutes, line []byte) {
 	if !ok {
 		return // Go's server answers such a target 400: it never reached an app
 	}
+	if strings.HasPrefix(cleaned, "/") && edge.GuardTargetRefused(p) && !guardScanRefuses(*r, cleaned) {
+		// Intentional: refused only by the dot-segment rule, so named as sent. Resolved, /x/../index.html
+		// would be /index.html, a path the guard does not refuse; no allow entry lets the rule's paths
+		// through. A spelling of a guarded file (/x/../.env) keeps the cleaned name and joins its pair.
+		cleaned = p
+	}
 	id := g.routeID(r)
 	sum := guardPairHash(id, cleaned)
 	info := g.pairs[sum]
@@ -609,9 +615,9 @@ func guardScanSum(s string) uint32 {
 	return h.Sum32()
 }
 
-// guardScanCleanPath is the path of a request target (as sent) as the edge's path matchers see it:
-// decoded, dot segments resolved, slashes merged, a trailing slash kept (Caddy's cleanPath, as in
-// internal/edge's guard). False for a target Go's server refuses.
+// guardScanCleanPath is the path of a request target (as sent, without the query) as the edge's path
+// matchers see it: decoded, dot segments resolved, slashes merged, a trailing slash kept (Caddy's
+// cleanPath, as in internal/edge's guard). False for a target Go's server refuses.
 func guardScanCleanPath(raw string) (string, bool) {
 	u, err := url.ParseRequestURI(raw)
 	if err != nil {

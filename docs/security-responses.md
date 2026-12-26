@@ -470,9 +470,9 @@ check.
 
 ## What a blocked client gets
 
-A request from a blocked address whose path has a `.` or `..` segment followed by `;` or `\`, a segment that starts with `;`, or a `.` or `..` segment after a `\`, or
+A request from a blocked address whose path has a `..` segment, a `.` segment followed by `;` or `\`, a segment that starts with `;`, or a `.` segment after a `\`, or
 whose target doesn't start with `/`, gets the path guard's `404`
-([Dot segments with a semicolon or backslash](./edge-and-tls.md#dot-segments-with-a-semicolon-or-backslash)).
+([Dot segments](./edge-and-tls.md#dot-segments)).
 Every other HTTP and HTTPS request through the edge from a blocked address is answered:
 
 ```

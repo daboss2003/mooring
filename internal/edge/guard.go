@@ -29,11 +29,13 @@ const GuardPattern = `(?i)(?:[/\\]\.|\.(?:sql(?:\.(?:gz|bz2|xz|zst|zip|7z))?|dum
 //     "GET dump.sql" on, and a redirect copies the target into its Location ("GET x:.evil.example/"
 //     to https://<host>.evil.example/). Over HTTP/2 Caddy 2.11.9 resets a stream whose :path is not
 //     in origin form; Caddy 2.6.2 and 2.7.6 take it, and this pattern answers it;
-//   - in the path part, a "." or ".." segment followed by ";" or "\", a segment that starts with ";"
-//     (only parameters), or a "." or ".." segment after a "\" that ends the path or a "/". Caddy reads
-//     each as a name, while a backend that drops ";" parameters (Tomcat, Jetty) or splits at "\"
-//     resolves a dot segment or drops an empty one, so /.well-known/..;/.env, /.well-known/;/../.env
-//     and /.well-known/x\../../.env would reach /.env past every exemption.
+//   - in the path part, any ".." segment (ended by "/", "\", ";", the query or the end), a "." segment
+//     followed by ";" or "\", a segment that starts with ";" (only parameters), or a "." segment after
+//     a "\" that ends the path or a "/". Caddy reads ";" and "\" as part of a name, while a backend
+//     that drops ";" parameters (Tomcat, Jetty) or splits at "\" resolves a dot segment or drops an
+//     empty one, so /.well-known/..;/.env, /.well-known/;/../.env and /.well-known/%5c/../.env would
+//     reach /.env past every exemption. Every such escape needs a ".." segment as sent; browsers and
+//     HTTP clients resolve ".." before sending, so the rule refuses every one (owner decision).
 //
 // It has no exemption: under /.well-known/, allow entries, path_guard: false, on every host, for an
 // allowlisted dashboard peer and a blocked address, and in every document Render emits (the boot floor
@@ -45,7 +47,7 @@ const GuardPattern = `(?i)(?:[/\\]\.|\.(?:sql(?:\.(?:gz|bz2|xz|zst|zip|7z))?|dum
 //
 // Intentional: "*" passes. Go's server answers "OPTIONS *" itself over HTTP/1.1 and HTTP/2 before
 // any route; over HTTP/3 it reaches the routes and goes on as before. "*" names no file.
-const GuardTraversalPattern = `(?i)^(?:[^/*]|\*.|[^?]*(?:[/\\]|%2f|%5c)(?:(?:\.|%2e){1,2}(?:[;\\]|%3b|%5c)|;|%3b)|[^?]*(?:\\|%5c)(?:\.|%2e){1,2}(?:[/?]|%2f|$))`
+const GuardTraversalPattern = `(?i)^(?:[^/*]|\*.|[^?]*(?:[/\\]|%2f|%5c)(?:(?:\.|%2e){1,2}(?:[;\\]|%3b|%5c)|;|%3b|(?:\.|%2e){2}(?:[/?]|%2f|$))|[^?]*(?:\\|%5c)(?:\.|%2e){1,2}(?:[/?]|%2f|$))`
 
 // The access-log marker of a guard answer: a top-level field of Caddy's access log line, written by
 // the log_append handler, which Caddy has since 2.8.0. Only the edge writes it; a response header of
@@ -206,6 +208,14 @@ func GuardRefuses(r Route, rawPath string) bool {
 		return false
 	}
 	return len(r.GuardAllow) == 0 || !caddyPathMatch(r.GuardAllow, u)
+}
+
+// GuardTargetRefused reports whether the dot-segment and target-form rule (GuardTraversalPattern)
+// answers 404 for a request to rawPath (the target as sent), on every route and host whatever its
+// guard settings. False for a target Go's server answers 400.
+func GuardTargetRefused(rawPath string) bool {
+	u, err := url.ParseRequestURI(rawPath)
+	return err == nil && guardTraversalRe.MatchString(u.RequestURI())
 }
 
 // RouteTakesPath reports whether a request to rawPath (the target's path as sent) is inside r's own

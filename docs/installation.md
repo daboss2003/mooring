@@ -909,11 +909,10 @@ Upgrading from a version before v0.42.0:
 - The edge's [path guard](./edge-and-tls.md#path-guard) is on for every route after the upgrade,
   without a deploy. Requests for hidden files and folders (except `/.well-known/`), database dumps
   and backups, editor leftovers, private key names and Mooring or Compose definition files get
-  `404` from the edge, before the app. So do paths with a `.` or `..` segment followed by `;` or
-  `\`, a segment that starts with `;`, or a `.` or `..` segment after a `\` (`/x/..;/y`), and request targets that don't start with `/` (`GET x:dump.sql`), on every
+  `404` from the edge, before the app. So do paths with a `..` segment, a `.` segment followed by `;` or `\`, a segment that starts with `;`, or a `.` segment after a `\` (`/x/..;/y`), and request targets that don't start with `/` (`GET x:dump.sql`), on every
   route, `path_guard: false` included, and on every other hostname, the dashboard hostname
   included, for every address
-  ([Dot segments with a semicolon or backslash](./edge-and-tls.md#dot-segments-with-a-semicolon-or-backslash),
+  ([Dot segments](./edge-and-tls.md#dot-segments),
   [Targets without a leading slash](./edge-and-tls.md#targets-without-a-leading-slash)).
   Check the apps that must serve such paths: a `/.nojekyll`,
   an `/export.sql` download, a code host that shows repository files (`.github/`, `.gitignore`),
@@ -933,7 +932,10 @@ Upgrading from a version before v0.42.0:
     slashes merged, letter case ignored. Each path counts once per route, whatever its spelling
     and whichever hostname of a catch-all asked for it; the cleaned path is the one shown. A
     target that doesn't start with `/` (`GET x:dump.sql`) is shown as the app received it
-    (`dump.sql`), and the alert names it as `<host> dump.sql`.
+    (`dump.sql`), and the alert names it as `<host> dump.sql`. A path that only the
+    [dot-segment rule](./edge-and-tls.md#dot-segments) refuses is shown as sent
+    (`/x/../index.html`); a `..` spelling of a guarded name counts as that name (`/x/../.env` is
+    `/.env`).
   - A hostname with a route of its own, a hostname of a cert binding and the dashboard hostname
     are never counted for a catch-all route.
   - Each hostname and path found is logged at level `WARN`, with `host`, `path`, `app`,

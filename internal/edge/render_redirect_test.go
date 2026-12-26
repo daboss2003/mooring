@@ -1055,11 +1055,15 @@ var acmeTargets = []struct {
 }
 
 // acmeGuarded are the acmeTargets an app route's path guard answers 404 for, over http:// and
-// https://, before any redirect: a ".." segment with ";" or "\" after it (GuardTraversalPattern).
+// https://, before any redirect: a ".." segment, a "." segment with ";" or "\" after it, or a segment
+// that starts with ";" (GuardTraversalPattern).
 var acmeGuarded = map[string]bool{
 	"/.well-known/acme-challenge/..;/..;/admin": true, `/.well-known/acme-challenge/..\..\admin`: true,
 	"/.well-known/acme-challenge/..%5c..%5cadmin": true, "/.well-known/acme-challenge/..%5C..%5Cadmin": true,
-	"/.well-known/acme-challenge/;": true,
+	"/.well-known/acme-challenge/;":  true,
+	"/.well-known/acme-challenge/..": true, "/.well-known/acme-challenge/x/../..": true, "/.well-known/acme-challenge/x/../y": true,
+	"/.well-known/acme-challenge/a/b/../../../../etc": true, "/.well-known/acme-challenge/%2e%2e/%2e%2e/admin": true,
+	"/a/../.well-known/acme-challenge/x": true,
 }
 
 // Abuse test: under the ACME challenge directory only a single token is left to the app over plain

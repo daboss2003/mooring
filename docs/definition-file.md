@@ -515,7 +515,7 @@ Entries of `spec.edge.routes`. A deploy replaces the app's routes with the file'
 | `hsts` | bool | `false` | Send `Strict-Transport-Security: max-age=31536000; includeSubDomains` on HTTPS responses, and the two `security_headers` headers. |
 | `security_headers` | bool | `false` | Send `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. |
 | `redirect_http` | bool | `true` | `false` serves `http://` requests for this route's hostname and path instead of redirecting them to `https://`. |
-| `path_guard` | bool | `true` | `false` turns the edge's [path guard](./edge-and-tls.md#path-guard) off for this route: requests for hidden files, dumps, backups, key files and definition files reach the app. A `.` or `..` segment followed by `;` or `\`, and a request target that doesn't start with `/`, still get `404` ([Dot segments with a semicolon or backslash](./edge-and-tls.md#dot-segments-with-a-semicolon-or-backslash)). |
+| `path_guard` | bool | `true` | `false` turns the edge's [path guard](./edge-and-tls.md#path-guard) off for this route: requests for hidden files, dumps, backups, key files and definition files reach the app. A `.` or `..` segment followed by `;` or `\`, and a request target that doesn't start with `/`, still get `404` ([Dot segments](./edge-and-tls.md#dot-segments)). |
 | `path_guard_allow` | list of strings | none | Paths the path guard lets through on this route: an exact path (`/.nojekyll`) or a folder and every path under it (`/downloads/*`). Refused together with `path_guard: false`. See [Path guard entries](#path-guard-entries). |
 | `upstream_scheme` | string | `http` | `http` or `https`: how the edge connects to the service. |
 | `ca` | string | `edge.acme_ca` | Name of a CA from `config.yaml` `edge.cas`. An undefined name fails the deploy. A CA removed from `edge.cas` after the deploy leaves the hostname not served ([Hostnames the edge leaves out](./edge-and-tls.md#hostnames-the-edge-leaves-out)). Ignored on a catch-all route. |
@@ -576,7 +576,7 @@ Rules for the entries of `path_guard_allow`:
   `/api/docs/*`.
 - An entry is compared like the guard: letter case ignored, on the resolved path. It does not
   exempt a path from the
-  [dot-segment rule](./edge-and-tls.md#dot-segments-with-a-semicolon-or-backslash).
+  [dot-segment rule](./edge-and-tls.md#dot-segments).
 - `path_guard_allow: []` is the same as no list.
 - A stored route whose entries break a rule is guarded with no list until its app is deployed
   with entries that pass ([Turn the guard off or let paths through](./edge-and-tls.md#turn-the-guard-off-or-let-paths-through)).

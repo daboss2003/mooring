@@ -229,7 +229,7 @@ All built-in rules are on by default. The default responses of the rules that ha
 Caddy 2.8.0 or later only; with an older Caddy the rule sees none
 ([Guard answers in the logs](./edge-and-tls.md#guard-answers-in-the-logs)). An app's own `404` is
 never counted. The answers of the
-[dot-segment rule](./edge-and-tls.md#dot-segments-with-a-semicolon-or-backslash) and of targets
+[dot-segment rule](./edge-and-tls.md#dot-segments) and of targets
 that don't start with `/` count on every hostname, the dashboard hostname included, and from a
 blocked address too, except while Caddy runs its start-up configuration, where they are not
 marked.

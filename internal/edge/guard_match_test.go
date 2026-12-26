@@ -120,7 +120,7 @@ var guardCases = []guardCase{
 	// /.well-known/ is exempt, the whole subtree; only the cleaned path counts.
 	p(gApp, "/.well-known/acme-challenge/abc"), p(gApp, "/.well-known/security.txt"), p(gApp, "/.WELL-KNOWN/security.txt"),
 	p(gApp, "/.well-known"), p(gApp, "/.well-known/"), p(gApp, "/.well-known/.git/config"), p(gApp, "/%2ewell-known/security.txt"),
-	p(gApp, "/a/../.well-known/x"), p(gApp, "//.well-known/x"),
+	g(gApp, "/a/../.well-known/x"), p(gApp, "//.well-known/x"),
 	g(gApp, "/.well-known/../.env"), g(gApp, "/.well-known/%2e%2e/.env"), g(gApp, "/.well-known%2f..%2f.env"),
 	g(gApp, "/.well-knownx/.env"), g(gApp, "/.well-known.env"), g(gApp, "/x/.well-known/y"),
 	// A "." or ".." segment with ";" parameters or a "\" after it is refused on every route, under
@@ -186,9 +186,12 @@ var guardCases = []guardCase{
 	p(gApp, "/"), p(gApp, "/index.html"), p(gApp, "/assets/app.js"), p(gApp, "/api/v1/users"), p(gApp, "/img/logo.png"),
 	p(gApp, "/robots.txt"), p(gApp, "/a/b/c/"), p(gApp, "/search?q=.env"), p(gApp, "/x?file=dump.sql"),
 	p(gApp, "/releases/app-1.0.zip"), p(gApp, "/a.b.c"), p(gApp, "/v1.2/x"), p(gApp, "/x..y"), p(gApp, "/x."),
-	// Dot segments are resolved before the pattern sees the path: none of these names a hidden file.
-	p(gApp, "/x/../index.html"), p(gApp, "/a/.."), p(gApp, "/.git/.."), p(gApp, "/./"), p(gApp, "/x/./y"),
-	p(gApp, "/static/%2e%2e/app.js"), p(gApp, "/.env/../index.html"),
+	// "." segments are resolved before the pattern sees the path; a ".." segment as sent is refused by the
+	// dot-segment block whatever it names (browsers and HTTP clients resolve ".." before sending).
+	p(gApp, "/./"), p(gApp, "/x/./y"), p(gApp, "/x/y.."), p(gOff, "/x/.../y"), p(gOff, "/x/..y"), p(gOff, "/x/y../z"),
+	g(gApp, "/x/../index.html"), g(gApp, "/a/.."), g(gApp, "/.git/.."), g(gApp, "/static/%2e%2e/app.js"),
+	g(gApp, "/.env/../index.html"), g(gApp, "/x/..?q=1"), g(gApp, "/x/%2E%2E/y"), g(gApp, "/x/.%2e/y"),
+	g(gApp, "/.well-known/%5c/../.env"), g(gApp, "/.well-known/%5c%5c/../.env"), g(gApp, "/.well-known//../.env"),
 	// Absolute form: the path is what counts.
 	{host: gApp, target: "http://app.example.com/.env", refused: true, h1Only: true},
 	{host: gApp, target: "http://app.example.com/index.html", served: true, h1Only: true},
@@ -205,20 +208,21 @@ var guardCases = []guardCase{
 	g(gAllow, "/DOWNLOADS/..;/.env"), g(gAllow, `/downloads/..\.env`), g(gAllow, "/downloads/..%5c.env"), g(gAllow, "/downloads/a/..;/..;/x.sql"),
 	g(gAllow, "/.within.website/..;/.env"), g(gAllow, "/export.sql/..;/..;/.env"),
 	g(gAllow, "/downloads/;/../dump.sql"), g(gAllow, "/downloads/;x=1/../.env"), g(gAllow, "/downloads/x%5c../../dump.sql"),
+	g(gAllow, "/downloads/%5c/../dump.sql"),
 	p(gAllow, "/downloads/a;b.sql"), p(gAllow, "/downloads/x.;y.sql"),
 
 	// A path prefix: only its own path set; the rest is another route's (here: none, the default 404).
 	g(gPre, "/api/.env"), g(gPre, "/api/x/dump.sql"), g(gPre, "/API/.env"), g(gPre, "/api%2f.env"), g(gPre, "/x/../api/.env"),
 	g(gPre, "/api/..;/.env"), g(gPre, "/api/.;/../x"),
 	p(gPre, "/api"), p(gPre, "/api/users"), p(gPre, "/api/"),
-	strayG(gPre, "/.env"), strayG(gPre, "/apiv2/.env"), strayG(gPre, "/api/../.env"), passOut(gPre, "/"),
+	strayG(gPre, "/.env"), strayG(gPre, "/apiv2/.env"), g(gPre, "/api/../.env"), passOut(gPre, "/"),
 	g(gPre, "/.well-known/..;/.env"), g(gPre, "/x/..;/api/.env"), // the dot-segment block covers every path of every host
 
 	// path_guard: false turns off the file list, not the ";" / "\" dot-segment block.
 	p(gOff, "/.env"), p(gOff, "/dump.sql"), p(gOff, "/.git/config"), p(gOff, "/"),
 	g(gOff, "/.well-known/..;/.env"), g(gOff, "/static/..;/.env"), g(gOff, "/..;/.env"), g(gOff, "/x/.;/../.env"), g(gOff, `/x/..\.env`),
 	g(gOff, "/x/%2e%2e%3b/.env"), g(gOff, "/x/.%3B/y"), g(gOff, "/X/%2E;/y"), g(gOff, `/x\..\y`),
-	p(gOff, "/x/../.env"), p(gOff, "/...;/x"), p(gOff, "/..x;/y"), p(gOff, "/a;b"), p(gOff, `/x\.env`), p(gOff, "/x/..%2f.env"),
+	g(gOff, "/x/../.env"), p(gOff, "/...;/x"), p(gOff, "/..x;/y"), p(gOff, "/a;b"), p(gOff, `/x\.env`), g(gOff, "/x/..%2f.env"),
 	p(gOff, "/x.;/y"), p(gOff, "/x?p=/..;/"),
 
 	// A catch-all and a route with no container are guarded like any route.
@@ -231,7 +235,7 @@ var guardCases = []guardCase{
 	g(gSib, `/static/..\.env`), g(gSib, "/STATIC/..;/.env"), g(gSib, "/.env"), g(gSib, "/.well-known/..;/.env"),
 	g(gSib, "/static/;/../.env"), g(gSib, "/static/%3b/../dump.sql"), g(gSib, "/static/x%5c../../.env"),
 	p(gSib, "/static/a%5c..b"), p(gSib, "/static/a%5c.b/c"), p(gSib, "/static/a/x;/b"),
-	p(gSib, "/static/.env"), p(gSib, "/static/app.js"), p(gSib, "/"), p(gSib, "/static/../index.html"),
+	p(gSib, "/static/.env"), p(gSib, "/static/app.js"), p(gSib, "/"), g(gSib, "/static/../index.html"), g(gSib, "/static/%5c/../.env"),
 	g(gSib2, "/static/assets/..;/.env"), g(gSib2, "/static/assets/..;/..;/dump.sql"), g(gSib2, "/static/x.sql"), g(gSib2, "/static/..;/.env"),
 	p(gSib2, "/static/assets/x.sql"), p(gSib2, "/static/app.js"), p(gSib2, "/"),
 
@@ -344,7 +348,7 @@ func TestGuardPatternCompiles(t *testing.T) {
 
 // guardDotSegmentRe is the dot-segment block in decoded form: a "." or ".." segment followed by ";"
 // or "\", a segment that starts with ";", or a "." or ".." segment after a "\" that ends the path or a "/".
-var guardDotSegmentRe = regexp.MustCompile(`[/\\]\.\.?[;\\]|[/\\];|\\\.\.?(?:/|$)`)
+var guardDotSegmentRe = regexp.MustCompile(`[/\\]\.\.?[;\\]|[/\\];|\\\.\.?(?:/|$)|[/\\]\.\.(?:/|$)`)
 
 // guardTraversalAgrees checks GuardTraversalPattern, matched on the target as Caddy's
 // {http.request.uri} holds it, against what it means: the target is not in origin form (Go keeps the

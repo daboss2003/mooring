@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/daboss2003/mooring/internal/edge"
 )
 
 // A target without a leading "/" (GET x:dump.sql: Go keeps it in URL.Opaque, Path empty) is shown as
@@ -43,5 +45,30 @@ func TestGuardScanReportsAnOpaqueTarget(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "host=a.example.com path=dump.sql") {
 		t.Errorf("log:\n%s", buf.String())
+	}
+}
+
+// A path refused only by the dot-segment rule is named as sent: resolved, /x/../index.html would read as
+// /index.html, which the guard does not refuse. A ".." spelling of a guarded file keeps its cleaned name.
+func TestGuardScanNamesADotSegmentPathAsSent(t *testing.T) {
+	gsSetup(t)
+	guardScanRefuses = edge.GuardRefuses
+	st, db := gsStore(t), gsDB(t)
+	now := gsNow()
+	gsPut(t, st, gsSized(now.Add(-2*time.Hour), "a.example.com", "/x/../index.html", 200, 5123))
+	gsPut(t, st, gsSized(now.Add(-time.Hour), "a.example.com", "/y/../.env", 200, 77))
+	alerts := &fakeInfra{}
+	log, _ := textLog()
+
+	guardScan(context.Background(), st, db, gsRoutes(gsRoute("a.example.com", "")), alerts, log, now)
+
+	sum := gsFired(t, alerts)
+	for _, want := range []string{"a.example.com/x/../index.html", "a.example.com/.env"} {
+		if !strings.Contains(sum, want) {
+			t.Errorf("summary lacks %q: %s", want, sum)
+		}
+	}
+	if strings.Contains(sum, "a.example.com/index.html") || strings.Contains(sum, "/y/../.env") {
+		t.Errorf("summary: %s", sum)
 	}
 }

@@ -348,10 +348,10 @@ func TestRenderGuardHostless(t *testing.T) {
 		for _, q := range []rdReq{
 			{host: "nobody.example.net", path: "/"},
 			{host: "nobody.example.net", path: "/.well-known/acme-challenge/x"},
-			{host: "nobody.example.net", path: "/.well-known/../.envx/x", tls: true},
+			{host: "nobody.example.net", path: "/x/./.envx/x", tls: true},
 		} {
 			res := rdServe(t, out, q)
-			if q.path == "/.well-known/../.envx/x" {
+			if q.path == "/x/./.envx/x" {
 				if c.want != res.guard {
 					t.Errorf("%s: guard=%v, want %v", q.path, res.guard, c.want)
 				}
@@ -549,7 +549,8 @@ func TestRenderGuardOff(t *testing.T) {
 		for _, c := range []struct {
 			path, kind, dial string
 		}{
-			{"/.env", "proxy", "172.18.0.5:8080"}, {"/dump.sql", "proxy", "172.18.0.5:8080"}, {"/x/../.env", "proxy", "172.18.0.5:8080"},
+			{"/.env", "proxy", "172.18.0.5:8080"}, {"/dump.sql", "proxy", "172.18.0.5:8080"}, {"/x/./.env", "proxy", "172.18.0.5:8080"},
+			{"/x/../.env", "404", ""}, {"/static/%5c/../api/.env", "404", ""},
 			{"/static/.env", "proxy", "172.18.0.7:8080"}, {"/static/a;b", "proxy", "172.18.0.7:8080"},
 			{"/api/.env", "404", ""}, {"/api/..;/x", "404", ""}, {"/static/../api/.env", "404", ""},
 			{"/.well-known/..;/.env", "404", ""}, {"/..;/.env", "404", ""}, {"/static/..;/api/.env", "404", ""},
