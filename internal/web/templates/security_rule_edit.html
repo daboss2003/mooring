@@ -105,7 +105,7 @@
 {{if .RespShown}}
 <fieldset class="sec-fieldset">
   <legend>Automated response</legend>
-  <p class="muted small">What Mooring does about this rule's detections when <code>security_logs.response.mode</code> is <code>recommend</code> (recorded for you to apply on the Responses page) or <code>enforce</code>.</p>
+  <p class="muted small">What Mooring does about this rule's detections, by <code>security_logs.response.mode</code>: <code>block</code> (the default) makes a block and records a sign-out for you to apply on the Responses page; <code>enforce</code> makes both; <code>recommend</code> records both for you to apply.</p>
   <label>Response
     <select name="response">
       {{range .RespActions}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}

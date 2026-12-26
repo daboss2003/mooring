@@ -537,6 +537,8 @@ func edgeRouteOf(r definition.Route) edge.Route {
 		HSTS:            r.HSTS,
 		SecurityHeaders: r.SecurityHeaders,
 		PlainHTTP:       !r.RedirectsHTTP(),
+		GuardOff:        !r.GuardsPaths(),
+		GuardAllow:      r.GuardAllowList(),
 		Enabled:         true,
 		CA:              r.CA,
 		LB:              r.LB,

@@ -29,6 +29,7 @@ import (
 	"github.com/daboss2003/mooring/internal/docker"
 	"github.com/daboss2003/mooring/internal/edge"
 	"github.com/daboss2003/mooring/internal/siem/hostlog"
+	"github.com/daboss2003/mooring/internal/store"
 )
 
 // cmd_doctor.go is the host-prerequisites helper. Mooring's RUNTIME service is
@@ -568,7 +569,7 @@ func ownedCaddyStep(apply bool, cfg *config.Config, caddyBin string, systemCaddy
 	if st, known := caddyBuildStatus(cfg); known && st.State == edge.BinRefused && cfg.Edge.Mode == config.EdgeManaged {
 		need, refused = true, true
 	}
-	if !need && len(caddyMinNeeds(cfg)) > 0 {
+	if !need && (len(caddyMinNeeds(cfg)) > 0 || caddyMinDefault(cfg)) {
 		switch {
 		case systemCaddy == caddyPkgUpgrade && caddyBin != owned:
 			desc := ownedCaddyIfOldStepPrefix + owned + " if the system Caddy is still older than " + edge.MinCaddyVersion.String() +
@@ -932,9 +933,66 @@ func preflight(l4 bool, cfg *config.Config, src config.Sources, runtimeChecks bo
 		r.add(checkSocketProxy(cfg))
 		r.add(checkDaemonMatch(cfg))
 		r.results = append(r.results, checkAppRules(cfg)...)
-		r.results = append(r.results, edgeDatabaseChecks(cfg)...)
+		r.results = append(r.results, doctorEdgeDatabase(cfg)...)
 	}
 	return r
+}
+
+// doctorEdgeDatabase is edgeDatabaseChecks, or one skip line when mooring.db is from an older Mooring
+// or was never set up: the service migrates it when it starts, and until then it lacks what the
+// edge lines read.
+func doctorEdgeDatabase(cfg *config.Config) []result {
+	if cfg == nil || cfg.Edge.Mode != config.EdgeManaged {
+		return nil
+	}
+	if x, ok := doctorDBNotUpgraded(filepath.Join(doctorDataDir(cfg), "mooring.db")); ok {
+		return []result{x}
+	}
+	return edgeDatabaseChecks(cfg)
+}
+
+// doctorDBNotUpgraded is the skip line for a database at dbPath that the service has not migrated
+// to this version yet, read-only. ok=false when it is current, or doesn't exist or can't be read
+// (edgeDatabaseChecks says so).
+func doctorDBNotUpgraded(dbPath string) (result, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const name = "edge hosts"
+	fix := "start the service (" + restartCommand + "), then run doctor again"
+	var have int
+	migrated := true
+	err := cliSettingsReadOnly(ctx, dbPath, func(db *store.DB) error {
+		var err error
+		if migrated, err = store.Migrated(ctx, db.DB); err != nil || !migrated {
+			return err
+		}
+		return db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_meta`).Scan(&have)
+	})
+	switch {
+	case err != nil:
+		return result{}, false
+	case !migrated:
+		return result{name, "skip", dbPath + ": " + settingsNotMigratedText, fix}, true
+	}
+	want, err := binarySchemaVersion()
+	if err != nil || have >= want {
+		return result{}, false
+	}
+	return result{name, "skip", fmt.Sprintf("%s is from an older version of Mooring (schema version %d; this version's is %d): "+
+		"the service upgrades it when it starts, and these checks need it", dbPath, have, want), fix}, true
+}
+
+// binarySchemaVersion is the schema version this binary migrates a database to: the version of an
+// in-memory database it migrated (nothing is written to disk).
+func binarySchemaVersion() (int, error) {
+	db, err := store.Open(":memory:")
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	var v int
+	err = db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_meta`).Scan(&v)
+	return v, err
 }
 
 // l4Checks are the --l4 checks. serve runs the L4 load balancer only with the managed edge, and setup
@@ -1018,11 +1076,21 @@ func caddyMinNeeds(cfg *config.Config) []string {
 	if catchAll {
 		why = append(why, "catch_all")
 	}
-	// Automated response refuses QUIC 0-RTT at the edge (allow_0rtt), which needs Caddy 2.11.
-	if cfg.SecurityResponseMode() != "off" {
+	// Automated response refuses QUIC 0-RTT at the edge (allow_0rtt), which needs Caddy 2.11. Only a
+	// mode the operator set counts; the default (unset: block) is caddyMinDefault.
+	if cfg.SecurityLogs.Response.Mode != "" && cfg.SecurityResponseMode() != "off" {
 		why = append(why, "security_logs.response")
 	}
 	return why
+}
+
+// caddyMinDefault reports whether automated response runs in its default mode (security_logs.
+// response.mode unset: block) on an edge Mooring runs. On a Caddy older than edge.MinCaddyVersion
+// every automatic block is then refused (blocklist.RefuseOldCaddy). Intentional (owner, v0.42.0): it
+// is not one of caddyMinNeeds, so an old Caddy fails no doctor check; doctor warns, and setup
+// installs a current Caddy as it does for a set mode.
+func caddyMinDefault(cfg *config.Config) bool {
+	return cfg != nil && cfg.Edge.Mode != config.EdgeExternal && cfg.SecurityResponseModeDefault()
 }
 
 // checkCaddy reports the Caddy the edge runs (doctorCaddyBin: the Mooring-owned build when it is a
@@ -1053,7 +1121,7 @@ func checkCaddy(cfg *config.Config) result {
 		detail := fmt.Sprintf("v%s at %s is older than %s", v, where, edge.MinCaddyVersion)
 		// setup upgrades a system caddy below the minimum whatever the config says, except with
 		// edge.mode external (no setup fix then); it reinstalls the owned build only when a setting
-		// needs the minimum.
+		// needs the minimum, or automated response runs in its default mode.
 		fix, warnFix := systemCaddyUpgradeFix, systemCaddyUpgradeFix
 		switch {
 		case bin == owned:
@@ -1064,6 +1132,10 @@ func checkCaddy(cfg *config.Config) result {
 		}
 		if needs := caddyMinNeeds(cfg); len(needs) > 0 {
 			return result{"caddy", "fail", detail + " — needed by the configured " + strings.Join(needs, ", "), fix}
+		}
+		if caddyMinDefault(cfg) {
+			return result{"caddy", "warn", detail + " — automatic blocks are refused until the edge runs Caddy " + edge.MinCaddyVersion.String() +
+				" or newer (security_logs.response.mode is block by default)", fix}
 		}
 		why := "nothing configured needs it"
 		if cfg == nil {

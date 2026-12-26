@@ -12,9 +12,11 @@
 package builder
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // Spec is the declarative build input (projected from the definition Build).
@@ -116,8 +118,37 @@ func Resolve(s Spec, files map[string]bool) (Builder, error) {
 	return nil, fmt.Errorf("unsupported build language %q (one of: %s)", lang, strings.Join(SupportedLanguages(), "|"))
 }
 
+// BuildPathProblem is why p, a service's build.dir or build.output (field), can't go into a generated Dockerfile,
+// "" when it can. A COPY line ends a path at white space, expands $ variables and \ escapes in it and removes
+// quotes from it (`${X:-.}`, `\.` and `'.'` are the whole build context), and reads a first word that starts
+// with "--" as an option. build.dir is that first word; build.output follows "/app/" on its line.
+func BuildPathProblem(field, p string) string {
+	switch {
+	case strings.IndexFunc(p, unicode.IsSpace) >= 0:
+		return fmt.Sprintf("%s %q contains white space, which the generated Dockerfile's COPY would read as more than one path: rename the folder so its path has none", field, p)
+	case strings.Contains(p, "$"):
+		return fmt.Sprintf("%s %q contains $, which Docker reads as a variable in a COPY path: rename the folder so its path has none", field, p)
+	case strings.Contains(p, `\`):
+		return fmt.Sprintf(`%s %q contains \, which Docker reads as an escape in a COPY path: rename the folder so its path has none`, field, p)
+	case strings.ContainsAny(p, `'"`):
+		return fmt.Sprintf("%s %q contains a quote, which Docker removes from a COPY path: rename the folder so its path has none", field, p)
+	case field == "build.dir" && strings.HasPrefix(p, "--"):
+		return fmt.Sprintf("%s %q starts with \"--\", which the generated Dockerfile's COPY would read as an option: rename the folder so its path doesn't start with \"--\"", field, p)
+	}
+	return ""
+}
+
 // Generate resolves a builder and renders the Dockerfile.
 func Generate(s Spec, files map[string]bool) (string, error) {
+	// Intentional: refused here although mooring.yaml refuses them too (definition's validateNewInput), for every
+	// language, build.output where no builder uses it included: a definition stored before that rule still
+	// reaches this, and COPY reads `public .` as two sources, the second the whole repository, and `${X:-.}`, `\.`
+	// or `'.'` as the whole repository.
+	for _, p := range [...][2]string{{"build.dir", s.Dir}, {"build.output", s.Output}} {
+		if why := BuildPathProblem(p[0], p[1]); why != "" {
+			return "", errors.New(why)
+		}
+	}
 	b, err := Resolve(s, files)
 	if err != nil {
 		return "", err

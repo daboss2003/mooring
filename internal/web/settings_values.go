@@ -301,7 +301,7 @@ var settingsLabels = map[string]string{
 	"security_logs.detection.patterns.enabled":         "Log pattern learning",
 	"security_logs.detection.patterns.max_cpu_percent": "Pattern learning CPU (% of one core)",
 	"security_logs.detection.patterns.exclude_apps":    "Apps left out of pattern learning",
-	"security_logs.response.mode":                      "Automated responses (off, recommend or enforce)",
+	"security_logs.response.mode":                      "Automated responses (off, recommend, block or enforce)",
 	"security_logs.response.max_blocks_per_hour":       "Most automatic blocks per hour",
 	"security_logs.response.max_revokes_per_hour":      "Most automatic sign-outs per hour",
 	"security_logs.response.max_block_duration":        "Longest automatic block",

@@ -83,6 +83,7 @@ to overwrite an existing file, and `--out` must be a relative path.
 | Unknown keys | Refused at every level. |
 | Duplicate keys | Refused. |
 | Anchors, aliases, merge keys | `&name`, `*name` and `<<` are refused. |
+| Tags | An explicit YAML tag other than `!!str` (`!!binary`, `!!int`, `!custom`, …) is refused at its line and column: `YAML tags (!!binary) are not allowed in a definition: write the plain value instead`. A long or unusual tag is shown as `!tag`. `!!str`, its long form `!<tag:yaml.org,2002:str>` and a bare `!` are accepted. The same applies to a `kind: Host` file. An app deployed before v0.42.0 from a file with a tag keeps running; its next deploy is refused until the tag is removed. A [rollback](./gitops.md#roll-back) to a commit whose file has a tag is refused. |
 | Variables (`$`) | Any `$`, `$$` included, is refused in a volume's `source` and `target` and in a `config_files` or `cert_bindings` `mount`. See [where a variable is not allowed](./config-files-and-secrets.md#where-a-variable-is-not-allowed). In `command` and `healthcheck` arguments, `${NAME}` is filled in by Docker Compose and counts toward the [limits of the compose file](./config-files-and-secrets.md#limits-of-the-compose-file) and the [work limits](./config-files-and-secrets.md#work-limits). |
 | Path length | A volume's `source` and `target` and a `config_files` or `cert_bindings` `mount`: at most 4096 bytes, and 255 bytes between slashes. |
 | Booleans | `true` or `false` without quotes. `"true"` and `1` are refused. |
@@ -152,10 +153,8 @@ decides whether a file is valid. The two differ:
   - A fraction under a whole-number key (`replicas: 2.5`). Mooring drops the fraction.
   - A number written with `_` between digits or in binary (`8_080`, `0b1010`). The editor reads it
     as text.
-  - A `!!binary` value under a key with a fixed set of values (`kind`, `restart`). Mooring decodes
-    the base64. The editor reads the text as written.
-  - A value with a custom tag (`kind: !custom App`). Mooring ignores the tag. The editor reports
-    an unresolved tag.
+- An explicit YAML tag (`!!binary`, `!custom`) is refused by `mooring validate`
+  ([File rules](#file-rules)), whatever the editor shows for it.
 
 The schema accepts a key with no value (`env:`, `routes: ~`), an unquoted number or boolean under a
 text key (`ref: 1.2`, `mem_limit: 1073741824`), and `yes`, `no`, `on` and `off` for a `bool`. A
@@ -237,14 +236,14 @@ Keys of `services.<name>.build`. Mooring generates the Dockerfile.
 |---|---|---|---|
 | `language` | string | `auto` | `auto`, `node`, `python`, `go`, `ruby`, `php`, `static` or `generic`. `auto` detects the runtime from the files in `dir`. |
 | `version` | string | per runtime | The runtime version, used as the base image tag (`"22"`). |
-| `dir` | string | repository root | Subfolder to build from. Relative, no `..`. |
+| `dir` | string | repository root | Subfolder to build from. Relative, no `..`. No white space, `$`, `\` or quotes, and no `--` at the start ([Build paths](#build-paths)). |
 | `base` | string | — | Base image. Required with `generic`, refused with any other language. |
 | `install` | string | per runtime | Dependency install command. One line. |
 | `build` | string | per runtime | Build command. One line. |
 | `start` | list of strings | per runtime | The image's start command, as an argument list. |
 | `env` | mapping | none | Variables set in the image (`ENV`). Values are strings, one line each. |
 | `packages` | list of strings | none | OS packages to install. A name matches `^[A-Za-z0-9][A-Za-z0-9.+_-]*$`. |
-| `output` | string | `dist` | `static` with `install` or `build` set: the folder the build writes, which the image serves. Without them the image serves `dir` as is. Relative, no `..`. |
+| `output` | string | `dist` | `static` with `install` or `build` set: the folder the build writes, which the image serves. Without them the image serves `dir` as is, and the deploy log warns about `.env` files, SQL dumps and private keys in it ([Static files served as committed](./app-guide.md#static-files-served-as-committed)). Relative, no `..`. No white space, `$`, `\` or quotes ([Build paths](#build-paths)). |
 | `run_as_nonroot` | bool | `true` | Run the image as user `app` (UID and GID 10001). `php` and `static` images ignore it. |
 
 Runtime defaults:
@@ -276,6 +275,29 @@ base image's own command unless `start` is set.
 A `node` image drops development dependencies after the build when the install command starts with
 the detected package manager (`pnpm prune --prod`, `yarn install --production`,
 `npm prune --omit=dev`). Yarn with `.yarnrc.yml` does not prune.
+
+#### Build paths
+
+`build.dir` and `build.output` go into the generated Dockerfile's `COPY` lines. `mooring validate`
+and a deploy refuse a value with white space, `$`, `\` or a quote (`'` or `"`), and a `build.dir`
+that starts with `--`, at its key:
+
+```text
+mooring.yaml:12:16: service "site" build.dir "public ." contains white space, which the generated Dockerfile's COPY would read as more than one path: rename the folder so its path has none
+mooring.yaml:12:16: service "site" build.dir "${NOPE:-.}" contains $, which Docker reads as a variable in a COPY path: rename the folder so its path has none
+mooring.yaml:12:16: service "site" build.dir "\\." contains \, which Docker reads as an escape in a COPY path: rename the folder so its path has none
+mooring.yaml:12:16: service "site" build.dir "'.'" contains a quote, which Docker removes from a COPY path: rename the folder so its path has none
+mooring.yaml:12:16: service "site" build.dir "--chown=0:0" starts with "--", which the generated Dockerfile's COPY would read as an option: rename the folder so its path doesn't start with "--"
+```
+
+- `build.output` gets the first four messages, with `build.output`. It has no rule for `--`.
+- A single leading `-` is accepted (`-site`, `./-x`).
+- A definition stored before these rules fails its next deploy when the Dockerfile is generated,
+  for every `language`, with the same text after `service "site": `
+  (`generate Dockerfile: service "site": build.dir "public ." contains white space, …`). No
+  Dockerfile is written.
+- A [rollback](./gitops.md#roll-back) to a commit whose `mooring.yaml` breaks these rules is
+  refused.
 
 ### Ports
 
@@ -493,6 +515,8 @@ Entries of `spec.edge.routes`. A deploy replaces the app's routes with the file'
 | `hsts` | bool | `false` | Send `Strict-Transport-Security: max-age=31536000; includeSubDomains` on HTTPS responses, and the two `security_headers` headers. |
 | `security_headers` | bool | `false` | Send `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. |
 | `redirect_http` | bool | `true` | `false` serves `http://` requests for this route's hostname and path instead of redirecting them to `https://`. |
+| `path_guard` | bool | `true` | `false` turns the edge's [path guard](./edge-and-tls.md#path-guard) off for this route: requests for hidden files, dumps, backups, key files and definition files reach the app. A `.` or `..` segment followed by `;` or `\`, and a request target that doesn't start with `/`, still get `404` ([Dot segments with a semicolon or backslash](./edge-and-tls.md#dot-segments-with-a-semicolon-or-backslash)). |
+| `path_guard_allow` | list of strings | none | Paths the path guard lets through on this route: an exact path (`/.nojekyll`) or a folder and every path under it (`/downloads/*`). Refused together with `path_guard: false`. See [Path guard entries](#path-guard-entries). |
 | `upstream_scheme` | string | `http` | `http` or `https`: how the edge connects to the service. |
 | `ca` | string | `edge.acme_ca` | Name of a CA from `config.yaml` `edge.cas`. An undefined name fails the deploy. A CA removed from `edge.cas` after the deploy leaves the hostname not served ([Hostnames the edge leaves out](./edge-and-tls.md#hostnames-the-edge-leaves-out)). Ignored on a catch-all route. |
 | `lb` | string | `least_conn` | How a copy is chosen when the service runs several: `least_conn`, `round_robin`, `ip_hash` or `cookie`. |
@@ -534,6 +558,53 @@ A deploy fails before the build when a route's hostname:
 | The dashboard hostname | `route "…" is the dashboard hostname — pick a different one` |
 | A cert binding of another app, and not already a hostname of this app's routes | `route "…" is a cert binding of app "…" — pick a different one` |
 | A catch-all (`subdomain: "*"`) the app does not have yet, while another app has a cert binding exactly one label below its base domain and has no route on that hostname | `catch-all route "*.…" would serve "…", a cert binding of app "…" — remove that binding first or pick a different namespace` |
+
+#### Path guard entries
+
+Rules for the entries of `path_guard_allow`:
+
+- At most 32 entries. Each starts with `/` and is at most 256 bytes of UTF-8.
+- An exact path, or a folder followed by `/*` for every path under it. A `*` anywhere else is
+  refused, and so is an entry that covers every path of the route: a bare `/*`, or the route's
+  `path_prefix` followed by `/*` in any letter case (use `path_guard: false`).
+- None of `%` `{` `}` `?` `[` `]` `\` `;` `,`, no empty segment (`//`), no `.` or `..` segment.
+- No control or invisible character: C0 and C1 control characters, `DEL`, U+2028, U+2029, and
+  format characters such as U+200B, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069, U+061C,
+  U+FEFF, U+00AD, U+2060 and the tag characters. U+200C (zero-width non-joiner) and U+200D
+  (zero-width joiner) are accepted.
+- Inside the route's `path_prefix`: on a route with `path_prefix: /api`, `/api/export.sql` or
+  `/api/docs/*`.
+- An entry is compared like the guard: letter case ignored, on the resolved path. It does not
+  exempt a path from the
+  [dot-segment rule](./edge-and-tls.md#dot-segments-with-a-semicolon-or-backslash).
+- `path_guard_allow: []` is the same as no list.
+- A stored route whose entries break a rule is guarded with no list until its app is deployed
+  with entries that pass ([Turn the guard off or let paths through](./edge-and-tls.md#turn-the-guard-off-or-let-paths-through)).
+
+`mooring validate` and a deploy refuse an entry that breaks a rule, at its line:
+
+```text
+mooring.yaml:23:41: edge route "shop.example.com": path_guard_allow entry "/a%2e" contains "%" (none of % { } ? [ ] \ ; , may be used)
+mooring.yaml:32:9: edge route "files.example.com": path_guard_allow can't be used with path_guard: false — the guard is off for the whole route; remove one of them
+```
+
+| Message after `edge route "<host>": ` | Cause |
+|---|---|
+| `path_guard_allow has 33 entries; at most 32 are allowed` | Too many entries. |
+| `path_guard_allow entry "…" must start with "/"` | A relative entry. |
+| `path_guard_allow entry "…" is longer than 256 bytes` | The entry is too long. |
+| `path_guard_allow entry "…" is not valid UTF-8` | Bytes that are not UTF-8. |
+| `path_guard_allow entry "…" contains the control or invisible character U+0009` | A tab, a newline, another control character or an invisible format character; the message names its code point. |
+| `path_guard_allow entry "…" contains "%" (none of % { } ? [ ] \ ; , may be used)` | A refused character; the message names it. |
+| `path_guard_allow entry "/*" would let every path through; use path_guard: false to turn the guard off` | A bare `/*`. |
+| `path_guard_allow entry "/api/*" would let every path of the route through; use path_guard: false to turn the guard off` | The route's `path_prefix` followed by `/*`, in any letter case. |
+| `path_guard_allow entry "…" may use "*" only as a trailing "/*"` | A `*` that is not one trailing `/*`. |
+| `path_guard_allow entry "…" has an empty segment ("//")` | Two slashes in a row. |
+| `path_guard_allow entry "…" has a ".." segment` | A `.` or `..` segment; the message names it. |
+| `path_guard_allow entry "…" is outside the route's path_prefix "/api"` | The entry is not the route's `path_prefix` or a path under it. |
+| `path_guard_allow can't be used with path_guard: false — the guard is off for the whole route; remove one of them` | Both keys on one route. |
+
+`<host>` is the route's `hostname`, or its `subdomain`.
 
 ### L4 routes
 

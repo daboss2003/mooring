@@ -8,6 +8,8 @@ import (
 	"path"
 	"reflect"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -27,12 +29,14 @@ type rdRanges struct {
 type rdMatch struct {
 	Host       []string            `json:"host"`
 	Path       []string            `json:"path"`
+	PathRegexp *rdRegexp           `json:"path_regexp"`
 	RemoteIP   *rdRanges           `json:"remote_ip"`
 	ClientIP   *rdRanges           `json:"client_ip"`
 	Method     []string            `json:"method"`
 	Protocol   string              `json:"protocol"`
 	Header     map[string][]string `json:"header"`
-	VarsRegexp map[string]rdRegexp `json:"vars_regexp"`
+	Expression string              `json:"expression"`
+	Vars       map[string][]string `json:"vars"`
 	Not        []rdMatch           `json:"not"`
 }
 
@@ -40,17 +44,35 @@ type rdRegexp struct {
 	Pattern string `json:"pattern"`
 }
 
-// rdACMEExemption is the one matcher a redirect leaves ACME HTTP-01 fetches out with.
-var rdACMEExemption = rdMatch{VarsRegexp: map[string]rdRegexp{
-	"{http.request.uri}": {Pattern: `^/\.well-known/acme-challenge/[A-Za-z0-9_-]+$`},
-}}
+// rdACMEExemption is the one matcher a redirect leaves ACME HTTP-01 fetches out with: the variable the
+// ACME flag route (rdACMEFlag, the server's first route) sets.
+var rdACMEExemption = rdMatch{Vars: map[string][]string{"mooring_acme_challenge": {"1"}}}
+
+// rdACMEFlag is the ACME flag route, exactly: a plain-HTTP request whose target as sent is the
+// challenge directory and one token gets the variable; nothing is answered.
+const rdACMEFlag = `{"match":[{"protocol":"http","expression":"{http.request.uri}.matches(\"^/\\\\.well-known/acme-challenge/[A-Za-z0-9_-]+$\")"}],` +
+	`"handle":[{"handler":"vars","mooring_acme_challenge":"1"}]}`
 
 // rdWebhookURI is the only request target the dashboard hostname takes from an address outside
 // ip_allowlist: /webhook/<token> or /webhook/pr/<token>, compared with the target as sent.
 const rdWebhookURI = `^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$`
 
-// rdWebhookMatch is the vars_regexp both webhook routes carry.
-var rdWebhookMatch = map[string]rdRegexp{"{http.request.uri}": {Pattern: rdWebhookURI}}
+// rdWebhookMatch is the expression both webhook routes carry.
+const rdWebhookMatch = `{http.request.uri}.matches("` + rdWebhookURI + `")`
+
+// rdExprRe is the one form of expression the renderer emits (uriMatches): the request target as sent
+// against one regular expression, in a CEL string literal whose only escapes are \\ and \".
+var rdExprRe = regexp.MustCompile(`^\{http\.request\.uri\}\.matches\(("(?:[^"\\]|\\[\\"])*")\)$`)
+
+// rdExprPattern is the regular expression of an expression matcher; ok is false for any other form.
+func rdExprPattern(expr string) (string, bool) {
+	m := rdExprRe.FindStringSubmatch(expr)
+	if m == nil {
+		return "", false
+	}
+	re, err := strconv.Unquote(m[1]) // only \\ and \" escapes, which Go reads as CEL does
+	return re, err == nil
+}
 
 // rdTok has the form of a URL token gitstore issues: unpadded URL-safe base64 of 32 bytes.
 const rdTok = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE"
@@ -100,6 +122,8 @@ type rdHandler struct {
 	Upstreams []struct {
 		Dial string `json:"dial"`
 	} `json:"upstreams"`
+	Key   string `json:"key"` // log_append
+	Value string `json:"value"`
 }
 
 // rdReq is one request: tls false = it arrived on port 80. client is the address Caddy derives
@@ -111,6 +135,7 @@ type rdReq struct {
 	tls          bool
 	peer, client string
 	hdr          map[string]string
+	vars         map[string]string // set by a vars handler of a route before (rdServe, rdWithVars)
 }
 
 // rdResult is what answered: kind is "redirect", "proxy", "403", "404", "503" or "default" (the
@@ -122,6 +147,8 @@ type rdResult struct {
 	dial     string
 	location string
 	set      map[string][]string // response headers the route sets
+	guard    bool                // answered by a path-guard matcher set (rdIsGuardSet)
+	marked   bool                // the answer carries the guard's access-log field (log_append)
 }
 
 func (r *rdRoute) decode(t *testing.T) {
@@ -196,7 +223,23 @@ func rdCleanPath(t *testing.T, raw string) string {
 	return c
 }
 
+// rdRegexpPath is the path Caddy's path_regexp matcher compares (Caddy 2.11 MatchPathRE): the
+// percent-decoded path, cleaned like rdCleanPath but NOT lower-cased.
+func rdRegexpPath(t *testing.T, raw string) string {
+	t.Helper()
+	u, err := url.ParseRequestURI(raw)
+	if err != nil {
+		t.Fatalf("request target %q: %v", raw, err)
+	}
+	c := path.Clean(u.Path)
+	if strings.HasSuffix(u.Path, "/") && c != "/" {
+		c += "/"
+	}
+	return c
+}
+
 func rdPathMatches(pattern, cleaned string) bool {
+	pattern = strings.ToLower(pattern) // Caddy lower-cases a pattern without a placeholder when it loads it
 	if prefix, ok := strings.CutSuffix(pattern, "*"); ok {
 		return strings.HasPrefix(cleaned, prefix)
 	}
@@ -213,6 +256,9 @@ func rdMatches(t *testing.T, m rdMatch, q rdReq) bool {
 		if !slicesAny(m.Path, func(p string) bool { return rdPathMatches(p, cleaned) }) {
 			return false
 		}
+	}
+	if m.PathRegexp != nil && !regexp.MustCompile(m.PathRegexp.Pattern).MatchString(rdRegexpPath(t, q.path)) {
+		return false
 	}
 	if len(m.Method) > 0 {
 		method := q.method
@@ -254,11 +300,18 @@ func rdMatches(t *testing.T, m rdMatch, q rdReq) bool {
 			return false
 		}
 	}
-	for key, re := range m.VarsRegexp {
-		if key != "{http.request.uri}" {
-			t.Fatalf("vars_regexp on %q is not modelled", key)
+	for name, vals := range m.Vars {
+		v, ok := q.vars[name]
+		if !ok || !slices.Contains(vals, v) {
+			return false
 		}
-		if !regexp.MustCompile(re.Pattern).MatchString(rdRequestURI(t, q.path)) {
+	}
+	if m.Expression != "" {
+		re, ok := rdExprPattern(m.Expression)
+		if !ok {
+			t.Fatalf("expression %q is not modelled", m.Expression)
+		}
+		if !regexp.MustCompile(re).MatchString(rdRequestURI(t, q.path)) {
 			return false
 		}
 	}
@@ -268,6 +321,13 @@ func rdMatches(t *testing.T, m rdMatch, q rdReq) bool {
 		}
 	}
 	return true
+}
+
+// rdIsGuardSet reports whether m is a path-guard matcher set: the file list (path_regexp) or the
+// dot-segment block (GuardTraversalPattern on the target as sent).
+func rdIsGuardSet(m rdMatch) bool {
+	re, _ := rdExprPattern(m.Expression)
+	return m.PathRegexp != nil || re == GuardTraversalPattern
 }
 
 func slicesAny(ss []string, f func(string) bool) bool {
@@ -292,6 +352,70 @@ func (r *rdRoute) matches(t *testing.T, q rdReq) bool {
 	return false
 }
 
+// rdVarsHandler returns the variables a vars handler sets, or nil for another handler.
+func rdVarsHandler(t *testing.T, raw json.RawMessage) map[string]string {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["handler"] != "vars" {
+		return nil
+	}
+	vars := map[string]string{}
+	for k, v := range m {
+		if k == "handler" {
+			continue
+		}
+		s, ok := v.(string)
+		if !ok {
+			t.Fatalf("vars handler %s: %q is not a string", raw, k)
+		}
+		vars[k] = s
+	}
+	return vars
+}
+
+// rdSetVars runs route r's handlers when they are all vars handlers (a non-terminal route that answers
+// nothing) and reports whether it did.
+func rdSetVars(t *testing.T, r *rdRoute, q *rdReq) bool {
+	t.Helper()
+	set := map[string]string{}
+	for _, raw := range r.Handle {
+		vs := rdVarsHandler(t, raw)
+		if vs == nil {
+			return false
+		}
+		for k, v := range vs {
+			set[k] = v
+		}
+	}
+	if r.Terminal || len(set) == 0 {
+		t.Fatalf("a vars route must be non-terminal and set something: %+v", r)
+	}
+	vars := map[string]string{}
+	for k, v := range q.vars {
+		vars[k] = v
+	}
+	for k, v := range set {
+		vars[k] = v
+	}
+	q.vars = vars
+	return true
+}
+
+// rdWithVars is q with the variables the document's vars routes set for it, for tests that run one
+// matcher on its own.
+func rdWithVars(t *testing.T, out []byte, q rdReq) rdReq {
+	t.Helper()
+	for _, r := range rdRoutes(t, out) {
+		if r.matches(t, q) {
+			rdSetVars(t, r, &q)
+		}
+	}
+	return q
+}
+
 // rdServe returns what the document answers q with.
 func rdServe(t *testing.T, out []byte, q rdReq) rdResult {
 	t.Helper()
@@ -302,7 +426,15 @@ func rdServe(t *testing.T, out []byte, q rdReq) rdResult {
 		if !r.matches(t, q) {
 			continue
 		}
+		if rdSetVars(t, r, &q) {
+			continue
+		}
 		res := rdResult{route: i, set: map[string][]string{}}
+		for _, m := range r.sets {
+			if rdIsGuardSet(m) && rdMatches(t, m, q) {
+				res.guard = true
+			}
+		}
 		for _, raw := range r.Handle {
 			var h rdHandler
 			if err := json.Unmarshal(raw, &h); err != nil {
@@ -349,6 +481,11 @@ func rdServe(t *testing.T, out []byte, q rdReq) rdResult {
 			case "reverse_proxy":
 				res.kind, res.dial = "proxy", h.Upstreams[0].Dial
 				return res
+			case "log_append":
+				if h.Key != "mooring_guard" || h.Value != "1" {
+					t.Fatalf("log_append %s", raw)
+				}
+				res.marked = true
 			default:
 				t.Fatalf("handler %q is not modelled", h.Handler)
 			}
@@ -359,8 +496,9 @@ func rdServe(t *testing.T, out []byte, q rdReq) rdResult {
 	return rdResult{}
 }
 
-// serveOnly returns out without the http:// → https:// redirect routes, for tests that pin the order
-// and count of the routes that serve content. The tests in this file pin where the redirects sit.
+// serveOnly returns out without the http:// → https:// redirect routes and the path-guard routes, for
+// tests that pin the order and count of the routes that serve content. The tests in this file pin
+// where the redirects sit, render_guard_test.go where the guard routes sit.
 func serveOnly(t *testing.T, out []byte) []byte {
 	t.Helper()
 	var doc map[string]any
@@ -373,6 +511,9 @@ func serveOnly(t *testing.T, out []byte) []byte {
 		if ms, _ := r.(map[string]any)["match"].([]any); len(ms) == 1 && ms[0].(map[string]any)["protocol"] == "http" {
 			continue
 		}
+		if ms, _ := r.(map[string]any)["match"].([]any); len(ms) > 0 && isGuardMatchSet(ms[0].(map[string]any)) {
+			continue
+		}
 		kept = append(kept, r)
 	}
 	srv["routes"] = kept
@@ -381,6 +522,16 @@ func serveOnly(t *testing.T, out []byte) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// isGuardMatchSet reports whether a decoded matcher set is a path-guard set (see rdIsGuardSet).
+func isGuardMatchSet(m map[string]any) bool {
+	if m["path_regexp"] != nil {
+		return true
+	}
+	expr, _ := m["expression"].(string)
+	re, _ := rdExprPattern(expr)
+	return re == GuardTraversalPattern
 }
 
 func rdRender(t *testing.T, base BaseConfig, routes []Route, certOnly ...CertHost) []byte {
@@ -400,12 +551,13 @@ const rdSTS = "Strict-Transport-Security"
 
 // The redirect route, exactly: the serving route's host and path set, requests without TLS only, an
 // ACME challenge fetch (the challenge directory and one token, as sent) left out, a 308 to Caddy's own host and URI placeholders, terminal, and placed
-// right before the route it belongs to.
+// right before the route it belongs to (after the dot-segment block and the route's path guard,
+// render_guard_test.go).
 func TestRenderHTTPSRedirectRouteShape(t *testing.T) {
 	out := rdRender(t, baseCfg(), []Route{rdRoute1("app.example.com", "/api", "172.18.0.5:8080")})
 	srv := edgeServer(t, out)
-	if len(srv.Routes) != 3 {
-		t.Fatalf("want redirect, route, default 404; got %d routes:\n%s", len(srv.Routes), out)
+	if len(srv.Routes) != 6 {
+		t.Fatalf("want the ACME flag, the dot-segment block, guard, redirect, route, default 404; got %d routes:\n%s", len(srv.Routes), out)
 	}
 	var route0 json.RawMessage
 	var doc struct {
@@ -420,19 +572,22 @@ func TestRenderHTTPSRedirectRouteShape(t *testing.T) {
 	if err := json.Unmarshal(out, &doc); err != nil {
 		t.Fatal(err)
 	}
-	route0 = doc.Apps.HTTP.Servers["edge"].Routes[0]
+	if got := compact(t, doc.Apps.HTTP.Servers["edge"].Routes[0]); got != rdACMEFlag {
+		t.Errorf("ACME flag route =\n%s\nwant\n%s", got, rdACMEFlag)
+	}
+	route0 = doc.Apps.HTTP.Servers["edge"].Routes[3]
 	want := `{"match":[{"host":["app.example.com"],"path":["/api","/api/*"],"protocol":"http",` +
-		`"not":[{"vars_regexp":{"{http.request.uri}":{"pattern":"^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"}}}]}],` +
+		`"not":[{"vars":{"mooring_acme_challenge":["1"]}}]}],` +
 		`"handle":[{"handler":"static_response","status_code":308,` +
 		`"headers":{"Location":["https://{http.request.host}{http.request.uri}"]}}],"terminal":true}`
 	if got := compact(t, route0); got != want {
 		t.Errorf("redirect route =\n%s\nwant\n%s", got, want)
 	}
 	// The serving route right after it is unchanged: same host and path, no protocol matcher.
-	if got, want := compact(t, srv.Routes[1].Match[0]["host"]), `["app.example.com"]`; got != want {
+	if got, want := compact(t, srv.Routes[4].Match[0]["host"]), `["app.example.com"]`; got != want {
 		t.Errorf("route after the redirect has host %s", got)
 	}
-	if _, ok := srv.Routes[1].Match[0]["protocol"]; ok {
+	if _, ok := srv.Routes[4].Match[0]["protocol"]; ok {
 		t.Error("the serving route must not be limited to one protocol (HTTPS, and the requests the redirect leaves out, reach it)")
 	}
 }
@@ -498,12 +653,29 @@ func TestRenderHTTPRedirectMatrix(t *testing.T) {
 		{"blocked address, https", rdReq{host: "app.example.com", path: "/", tls: true, peer: blocked}, "403", ""},
 		{"blocked address, http, opted-out route", rdReq{host: "plain.example.com", path: "/", peer: blocked}, "403", ""},
 		{"blocked address, http, catch-all", rdReq{host: "tenant1." + apex, path: "/", peer: blocked}, "403", ""},
+		// A target not in origin form gets the dot-segment block's 404 before any redirect, Caddy's own
+		// included (Location would be https://<host>.evil.example/), and never reaches an app.
+		{"opaque target, http", rdReq{host: "app.example.com", path: "x:.evil.example/"}, "404", ""},
+		{"opaque target, https", rdReq{host: "app.example.com", path: "x:.evil.example/", tls: true}, "404", ""},
+		{"opaque target, http, redirect_http false", rdReq{host: "plain.example.com", path: "x:dump.sql"}, "404", ""},
+		{"opaque target, http, a host with a path route only", rdReq{host: "scoped.example.com", path: "x:.evil.example/"}, "404", ""},
+		{"opaque target, http, catch-all", rdReq{host: "tenant1." + apex, path: "http:.env"}, "404", ""},
+		{"opaque target, http, unknown host", rdReq{host: "nobody.example.net", path: "x:.evil.example/"}, "404", ""},
+		// The dot-segment block comes before the block route too.
+		{"opaque target, blocked address", rdReq{host: "app.example.com", path: "x:dump.sql", peer: blocked}, "404", ""},
+		{"asterisk, http", rdReq{host: "app.example.com", path: "*"}, "redirect", ""},
+		{"asterisk, https", rdReq{host: "app.example.com", path: "*", tls: true}, "proxy", "172.18.0.5:8080"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			got := rdServe(t, out, c.q)
 			if got.kind != c.kind || got.dial != c.dial {
 				t.Fatalf("got %s %s (route %d), want %s %s", got.kind, got.dial, got.route, c.kind, c.dial)
+			}
+			if strings.HasPrefix(c.q.path, "x:") || strings.HasPrefix(c.q.path, "http:") {
+				if c.kind == "404" && !got.guard {
+					t.Fatalf("answered by route %d, not the dot-segment block", got.route)
+				}
 			}
 			if got.kind == "redirect" && got.location != "https://{http.request.host}{http.request.uri}" {
 				t.Errorf("Location = %q", got.location)
@@ -530,6 +702,9 @@ func TestRenderHTTPSRedirectPlacement(t *testing.T) {
 		redirect   bool
 		deny       bool
 		hook       bool // matched on the request target as sent (rdWebhookURI), no path matcher
+		guard      bool // the route's path guard (render_guard_test.go pins its shape)
+		dot        bool // the dot-segment block (GuardTraversalPattern), for every host
+		flag       bool // the ACME flag route (rdACMEFlag)
 	}
 	var got []row
 	for _, r := range rs {
@@ -537,29 +712,36 @@ func TestRenderHTTPSRedirectPlacement(t *testing.T) {
 			continue
 		}
 		m := r.sets[0]
+		flag := m.Expression == rdCELMatches(acmeChallengeURI)
 		got = append(got, row{
 			host: strings.Join(m.Host, ","), path: strings.Join(m.Path, ","),
-			redirect: m.Protocol == "http", deny: len(m.Host) == 0 && m.RemoteIP != nil,
-			hook: reflect.DeepEqual(m.VarsRegexp, rdWebhookMatch),
+			redirect: m.Protocol == "http" && !flag, deny: len(m.Host) == 0 && m.RemoteIP != nil,
+			hook: m.Expression == rdWebhookMatch, guard: m.PathRegexp != nil, dot: rdIsGuardSet(m) && m.PathRegexp == nil,
+			flag: flag,
 		})
 	}
 	want := []row{
+		{flag: true},
+		{dot: true},
 		{host: "admin.example.com", redirect: true},
 		{host: "admin.example.com"},
 		{deny: true},
 		{host: "admin.example.com", hook: true, redirect: true},
 		{host: "admin.example.com", hook: true},
+		{host: "app.example.com", path: "/api,/api/*", guard: true},
 		{host: "app.example.com", path: "/api,/api/*", redirect: true},
 		{host: "app.example.com", path: "/api,/api/*"},
+		{host: "app.example.com", guard: true},
 		{host: "app.example.com", redirect: true},
 		{host: "app.example.com"},
+		{host: "plain.example.com", guard: true},
 		{host: "plain.example.com"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("routes =\n%+v\nwant\n%+v", got, want)
 	}
 	for i, r := range rs {
-		if len(r.sets) == 1 && r.sets[0].Protocol == "http" && !r.Terminal {
+		if len(r.sets) == 1 && r.sets[0].Protocol == "http" && !r.Terminal && i != 0 {
 			t.Errorf("redirect route %d is not terminal", i)
 		}
 	}
@@ -595,15 +777,15 @@ func TestRenderDashboardAlwaysRedirected(t *testing.T) {
 	}
 	// The dashboard redirect has no opt-out and is matched on the TCP peer, like the route it guards.
 	rs := rdRoutes(t, out)
-	m := rs[0].sets[0]
-	if m.Protocol != "http" || m.RemoteIP == nil || m.ClientIP != nil || !reflect.DeepEqual(m.RemoteIP.Ranges, rs[1].sets[0].RemoteIP.Ranges) {
+	m := rs[2].sets[0] // after the ACME flag route and the dot-segment block
+	if m.Protocol != "http" || m.RemoteIP == nil || m.ClientIP != nil || !reflect.DeepEqual(m.RemoteIP.Ranges, rs[3].sets[0].RemoteIP.Ranges) {
 		t.Errorf("dashboard redirect must match http + the allowlist on remote_ip: %+v", m)
 	}
 	if !reflect.DeepEqual(m.Not, []rdMatch{rdACMEExemption}) {
 		t.Errorf("dashboard redirect exempts only an ACME challenge fetch, got %+v", m.Not)
 	}
-	// Same for the redirect of the webhook path (any peer).
-	if w := rs[3].sets[0]; w.Protocol != "http" || w.RemoteIP != nil || !reflect.DeepEqual(w.Not, m.Not) || len(w.Path) != 0 || !reflect.DeepEqual(w.VarsRegexp, rdWebhookMatch) {
+	// Same for the redirect of the webhook path (any peer), after the block route.
+	if w := rs[5].sets[0]; w.Protocol != "http" || w.RemoteIP != nil || !reflect.DeepEqual(w.Not, m.Not) || len(w.Path) != 0 || w.Expression != rdWebhookMatch {
 		t.Errorf("webhook redirect = %+v", w)
 	}
 }
@@ -872,11 +1054,20 @@ var acmeTargets = []struct {
 	{"/.well-known/acme-challenge%2fx", true},
 }
 
+// acmeGuarded are the acmeTargets an app route's path guard answers 404 for, over http:// and
+// https://, before any redirect: a ".." segment with ";" or "\" after it (GuardTraversalPattern).
+var acmeGuarded = map[string]bool{
+	"/.well-known/acme-challenge/..;/..;/admin": true, `/.well-known/acme-challenge/..\..\admin`: true,
+	"/.well-known/acme-challenge/..%5c..%5cadmin": true, "/.well-known/acme-challenge/..%5C..%5Cadmin": true,
+}
+
 // Abuse test: under the ACME challenge directory only a single token is left to the app over plain
 // HTTP. Forms an app could read as another path ("..;", a backslash, an encoded byte, more segments,
 // a query) are redirected like any other http:// request, on an app route, a catch-all, the dashboard
 // hostname and with trusted proxies configured; over HTTPS they go to the route as before, and a route
-// with redirect_http: false serves them over HTTP as it serves everything.
+// with redirect_http: false serves them over HTTP as it serves everything. The dot-segment block comes
+// first on every host: the acmeGuarded forms get its 404 over both, on the dashboard hostname too (from
+// an allowlisted peer as well).
 func TestRenderHTTPSRedirectAbuseACMEExemption(t *testing.T) {
 	apex := "apps.example.com"
 	plain := rdRoute1("plain.example.com", "", "172.18.0.6:8080")
@@ -898,23 +1089,43 @@ func TestRenderHTTPSRedirectAbuseACMEExemption(t *testing.T) {
 				{"tenant1." + apex, "", "172.18.0.11:8080"},
 				{"admin.example.com", allowed, "127.0.0.1:9001"},
 			} {
+				// The dot-segment block comes before the dashboard's routes too.
+				guarded := acmeGuarded[c.target]
 				got := rdServe(t, out, rdReq{host: h.host, path: c.target, peer: h.peer})
 				wantKind, wantDial := "proxy", h.dial
 				if c.redirected {
 					wantKind, wantDial = "redirect", ""
 				}
-				if got.kind != wantKind || got.dial != wantDial {
-					t.Errorf("trusted=%v http %s%s: got %s %s, want %s %s", trusted, h.host, c.target, got.kind, got.dial, wantKind, wantDial)
+				if guarded {
+					wantKind, wantDial = "404", ""
 				}
-				if got := rdServe(t, out, rdReq{host: h.host, path: c.target, peer: h.peer, tls: true}); got.kind != "proxy" || got.dial != h.dial {
-					t.Errorf("trusted=%v https %s%s: got %s %s, want the route", trusted, h.host, c.target, got.kind, got.dial)
+				if got.kind != wantKind || got.dial != wantDial || got.guard != guarded {
+					t.Errorf("trusted=%v http %s%s: got %s %s guard=%v, want %s %s", trusted, h.host, c.target, got.kind, got.dial, got.guard, wantKind, wantDial)
+				}
+				wantKind, wantDial = "proxy", h.dial
+				if guarded {
+					wantKind, wantDial = "404", ""
+				}
+				if got := rdServe(t, out, rdReq{host: h.host, path: c.target, peer: h.peer, tls: true}); got.kind != wantKind || got.dial != wantDial {
+					t.Errorf("trusted=%v https %s%s: got %s %s, want %s %s", trusted, h.host, c.target, got.kind, got.dial, wantKind, wantDial)
 				}
 			}
-			if got := rdServe(t, out, rdReq{host: "plain.example.com", path: c.target}); got.kind != "proxy" || got.dial != "172.18.0.6:8080" {
-				t.Errorf("trusted=%v http plain.example.com%s (redirect_http: false): got %s %s", trusted, c.target, got.kind, got.dial)
+			wantKind, wantDial := "proxy", "172.18.0.6:8080"
+			if acmeGuarded[c.target] {
+				wantKind, wantDial = "404", ""
+			}
+			if got := rdServe(t, out, rdReq{host: "plain.example.com", path: c.target}); got.kind != wantKind || got.dial != wantDial {
+				t.Errorf("trusted=%v http plain.example.com%s (redirect_http: false): got %s %s, want %s %s", trusted, c.target, got.kind, got.dial, wantKind, wantDial)
+			}
+			if got := GuardRefuses(routes[0], c.target); got != acmeGuarded[c.target] {
+				t.Errorf("GuardRefuses(%s) = %v", c.target, got)
 			}
 			// The dashboard hostname from an address outside the allowlist: no dashboard route, whatever the path.
-			if got := rdServe(t, out, rdReq{host: "admin.example.com", path: c.target, peer: "192.0.2.66"}); got.kind != "default" {
+			wantKind = "default"
+			if acmeGuarded[c.target] {
+				wantKind = "404"
+			}
+			if got := rdServe(t, out, rdReq{host: "admin.example.com", path: c.target, peer: "192.0.2.66"}); got.kind != wantKind || got.dial != "" {
 				t.Errorf("trusted=%v http admin%s from another address: got %s %s", trusted, c.target, got.kind, got.dial)
 			}
 		}
@@ -956,7 +1167,7 @@ func checkRedirectInvariants(t *testing.T, out []byte) {
 			// Nothing else is left out: at most the trusted-proxy exemption, which has no path in it.
 			for _, n := range m.Not[1:] {
 				if n.RemoteIP == nil || len(n.RemoteIP.Ranges) == 0 || !reflect.DeepEqual(n.Header, map[string][]string{"X-Forwarded-Proto": {"https"}}) ||
-					len(n.Path) != 0 || len(n.VarsRegexp) != 0 || len(n.Host) != 0 || len(n.Not) != 0 {
+					len(n.Path) != 0 || n.Expression != "" || len(n.Host) != 0 || len(n.Not) != 0 {
 					t.Fatalf("route %d: unexpected redirect exemption %+v", i, n)
 				}
 			}
@@ -970,17 +1181,17 @@ func checkRedirectInvariants(t *testing.T, out []byte) {
 				q.peer = netip.MustParsePrefix(m.RemoteIP.Ranges[0]).Addr().String()
 			}
 			m.Path = nil // the route's own path set is checked by the placement tests
-			if m.VarsRegexp != nil {
+			if m.Expression != "" {
 				// Only the dashboard's webhook redirect is matched on the target as sent; that matcher is
 				// checked by rdDashboardInvariants, the exemption next to it here.
-				if !reflect.DeepEqual(m.VarsRegexp, rdWebhookMatch) || m.RemoteIP != nil {
+				if m.Expression != rdWebhookMatch || m.RemoteIP != nil {
 					t.Fatalf("route %d: redirect matched on an unexpected regular expression: %+v", i, m)
 				}
-				m.VarsRegexp = nil
+				m.Expression = ""
 			}
 			for _, c := range acmeTargets {
 				q.path = c.target
-				if got := rdMatches(t, m, q); got != c.redirected {
+				if got := rdMatches(t, m, rdWithVars(t, out, q)); got != c.redirected {
 					t.Fatalf("route %d: http %s redirected=%v, want %v (matcher %+v)", i, c.target, got, c.redirected, m)
 				}
 			}
@@ -1203,8 +1414,8 @@ func rdDashboardInvariants(t *testing.T, out []byte, adminHost, adminUpstream st
 			if h.Handler == "static_response" && h.StatusCode == 404 && len(m.Path) == 0 {
 				continue // the claimed-host shadow under a catch-all
 			}
-			if len(m.Path) != 0 || !reflect.DeepEqual(m.VarsRegexp, rdWebhookMatch) {
-				t.Fatalf("route %d: dashboard hostname open to any address on path %v, target %v", i, m.Path, m.VarsRegexp)
+			if len(m.Path) != 0 || m.Expression != rdWebhookMatch {
+				t.Fatalf("route %d: dashboard hostname open to any address on path %v, target %v", i, m.Path, m.Expression)
 			}
 			if len(m.Header) != 0 || !r.Terminal || len(r.sets) != 1 {
 				t.Fatalf("route %d: webhook matcher %+v", i, m)
@@ -1256,18 +1467,18 @@ func rdDashboardInvariants(t *testing.T, out []byte, adminHost, adminUpstream st
 // The webhook pair, exactly as rendered.
 func TestRenderDashboardWebhookRouteShape(t *testing.T) {
 	out := rdRender(t, adminBase(), []Route{rdRoute1("app.example.com", "", "172.18.0.5:8080")})
-	rs := rdRoutes(t, out) // dashboard redirect, dashboard, webhook redirect, webhook, app…
-	const uri = `"vars_regexp":{"{http.request.uri}":{"pattern":"^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$"}}`
+	rs := rdRoutes(t, out) // ACME flag, dot-segment block, dashboard redirect, dashboard, webhook redirect, webhook, app…
+	const uri = `"expression":"{http.request.uri}.matches(\"^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$\")"`
 	wantRedirect := `{"match":[{"host":["admin.example.com"],"protocol":"http",` + uri + `,` +
-		`"not":[{"vars_regexp":{"{http.request.uri}":{"pattern":"^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"}}}]}],` +
+		`"not":[{"vars":{"mooring_acme_challenge":["1"]}}]}],` +
 		`"handle":[{"handler":"static_response","status_code":308,"headers":{"Location":["https://{http.request.host}{http.request.uri}"]}}],"terminal":true}`
 	wantProxy := `{"match":[{"host":["admin.example.com"],"method":["POST"],` + uri + `}],` +
 		`"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"127.0.0.1:9001"}],` +
 		`"headers":{"request":{"set":{"X-Forwarded-For":["{http.request.remote.host}"]}}}}],"terminal":true}`
-	if got := toJSON(rs[2]); got != wantRedirect {
+	if got := toJSON(rs[4]); got != wantRedirect {
 		t.Errorf("webhook redirect route =\n%s\nwant\n%s", got, wantRedirect)
 	}
-	if got := toJSON(rs[3]); got != wantProxy {
+	if got := toJSON(rs[5]); got != wantProxy {
 		t.Errorf("webhook route =\n%s\nwant\n%s", got, wantProxy)
 	}
 	if _, err := regexp.Compile(rdWebhookURI); err != nil {
@@ -1301,8 +1512,8 @@ func TestRenderWebhookURIAdmitsIssuedTokens(t *testing.T) {
 }
 
 // The dashboard hostname passes a POST for /webhook/<token> or /webhook/pr/<token> from any address
-// to the dashboard; every other request on it still needs ip_allowlist. Order: the allowlisted
-// routes, the block route, then the webhook routes, then apps.
+// to the dashboard; every other request on it still needs ip_allowlist. Order: the dot-segment block,
+// the allowlisted routes, the block route, then the webhook routes, then apps.
 func TestRenderDashboardWebhookRoute(t *testing.T) {
 	base := adminBase() // allowlist 203.0.113.0/24, 2001:db8:aaaa::/48, 192.0.2.5
 	base.Blocked = prefixes("198.51.100.9/32")
@@ -1340,16 +1551,17 @@ func TestRenderDashboardWebhookRoute(t *testing.T) {
 			}
 		})
 	}
-	// The allowlisted peer's webhook call is answered by the allowlisted route (0 redirect, 1 proxy),
-	// any other peer's by the webhook route after the block route (2).
-	if got := rdServe(t, out, rdReq{host: "admin.example.com", path: hook, method: "POST", tls: true, peer: allowed}); got.route != 1 {
-		t.Errorf("allowlisted webhook answered by route %d, want 1", got.route)
+	// After the ACME flag (0) and the dot-segment block (1), the allowlisted peer's webhook call is
+	// answered by the allowlisted route (2 redirect, 3 proxy), any other peer's by the webhook route
+	// after the block route (4).
+	if got := rdServe(t, out, rdReq{host: "admin.example.com", path: hook, method: "POST", tls: true, peer: allowed}); got.route != 3 {
+		t.Errorf("allowlisted webhook answered by route %d, want 3", got.route)
 	}
-	if got := rdServe(t, out, rdReq{host: "admin.example.com", path: hook, method: "POST", tls: true, peer: other}); got.route != 4 {
-		t.Errorf("webhook answered by route %d, want 4 (after the block route and the webhook redirect)", got.route)
+	if got := rdServe(t, out, rdReq{host: "admin.example.com", path: hook, method: "POST", tls: true, peer: other}); got.route != 6 {
+		t.Errorf("webhook answered by route %d, want 6 (after the block route and the webhook redirect)", got.route)
 	}
-	if got := rdServe(t, out, rdReq{host: "admin.example.com", path: hook, method: "POST", peer: other}); got.route != 3 {
-		t.Errorf("http webhook answered by route %d, want 3 (the webhook redirect, after the block route)", got.route)
+	if got := rdServe(t, out, rdReq{host: "admin.example.com", path: hook, method: "POST", peer: other}); got.route != 5 {
+		t.Errorf("http webhook answered by route %d, want 5 (the webhook redirect, after the block route)", got.route)
 	}
 
 	// Without a dashboard hostname there is no webhook route, and app routes render as they do with one.
@@ -1361,8 +1573,9 @@ func TestRenderDashboardWebhookRoute(t *testing.T) {
 	}
 	rdDashboardInvariants(t, plain, "", "")
 	with, without := rdRoutes(t, out), rdRoutes(t, plain)
-	// with: admin redirect, admin, deny, webhook redirect, webhook, app...; without: deny, app...
-	if a, b := toJSON(with[5:]), toJSON(without[1:]); a != b {
+	// with: ACME flag, dot-segment block, admin redirect, admin, deny, webhook redirect, webhook, app...;
+	// without: ACME flag, dot-segment block, deny, app...
+	if a, b := toJSON(with[7:]), toJSON(without[3:]); a != b {
 		t.Errorf("app routes differ with a dashboard hostname:\n%s\n%s", a, b)
 	}
 }
@@ -1388,17 +1601,21 @@ func TestRenderDashboardWebhookAbusePaths(t *testing.T) {
 			host := rdTargetHost(t, c.target, "admin.example.com")
 			q := rdReq{host: host, path: c.target, method: "POST", tls: true, peer: other}
 			got := rdServe(t, out, q)
-			want := "default"
+			notServed := "default"
+			if guardTraversalRe.MatchString(rdRequestURI(t, c.target)) {
+				notServed = "404" // the dot-segment block, before every other route
+			}
+			want := notServed
 			if c.forwarded {
 				want = "proxy"
 				forwarded++
 			}
-			if got.kind != want || (c.forwarded && (got.dial != "127.0.0.1:9001" || got.route != 4)) {
+			if got.kind != want || (c.forwarded && (got.dial != "127.0.0.1:9001" || got.route != 6)) {
 				t.Errorf("trusted=%v POST %s: got %s %s (route %d), want %s", trusted, c.target, got.kind, got.dial, got.route, want)
 			}
 			// Over http:// nothing is passed on: a webhook target is redirected, any other is not served.
 			q.tls = false
-			want = "default"
+			want = notServed
 			if c.forwarded {
 				want = "redirect"
 			}
@@ -1420,23 +1637,30 @@ func TestRenderDashboardWebhookAbusePaths(t *testing.T) {
 			// Another method reaches nothing, whatever the target.
 			for _, method := range []string{"GET", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "post"} {
 				q.method = method
-				if got := rdServe(t, out, q); got.kind != "default" {
+				if got := rdServe(t, out, q); got.kind != notServed {
 					t.Errorf("trusted=%v %s %s: got %s (route %d)", trusted, method, c.target, got.kind, got.route)
 				}
 			}
 			q.method = "POST"
-			// A blocked address gets its 403 before the webhook routes.
+			// A blocked address gets its 403 before the webhook routes; a target the dot-segment block takes
+			// gets its 404, which comes before every other route.
+			wantBlocked := "403"
+			if notServed == "404" {
+				wantBlocked = "404"
+			}
 			q.peer = blocked
 			for _, tls := range []bool{false, true} {
 				q.tls = tls
-				if got := rdServe(t, out, q); got.kind != "403" {
-					t.Errorf("trusted=%v tls=%v blocked POST %s: got %s", trusted, tls, c.target, got.kind)
+				if got := rdServe(t, out, q); got.kind != wantBlocked {
+					t.Errorf("trusted=%v tls=%v blocked POST %s: got %s, want %s", trusted, tls, c.target, got.kind, wantBlocked)
 				}
 			}
-			// The allowlisted peer is served by the allowlisted route, as before (its own hostname only).
+			// The allowlisted peer is served by the allowlisted route, as before (its own hostname only),
+			// after the dot-segment block.
 			if host == "admin.example.com" {
-				if got := rdServe(t, out, rdReq{host: host, path: c.target, method: "POST", tls: true, peer: allowed}); got.kind != "proxy" || got.route != 1 {
-					t.Errorf("trusted=%v allowlisted POST %s: got %s (route %d), want the allowlisted route", trusted, c.target, got.kind, got.route)
+				got := rdServe(t, out, rdReq{host: host, path: c.target, method: "POST", tls: true, peer: allowed})
+				if (notServed == "404" && (got.kind != "404" || got.route != 1)) || (notServed != "404" && (got.kind != "proxy" || got.route != 3)) {
+					t.Errorf("trusted=%v allowlisted POST %s: got %s (route %d), want the allowlisted route or the dot-segment block", trusted, c.target, got.kind, got.route)
 				}
 			}
 		}
@@ -1465,11 +1689,11 @@ func TestRenderDashboardWebhookAcrossAllowlistChange(t *testing.T) {
 	second := rdRender(t, base, routes)
 	rdDashboardInvariants(t, first, "admin.example.com", "127.0.0.1:9001")
 	rdDashboardInvariants(t, second, "admin.example.com", "127.0.0.1:9001")
-	a, b := rdRoutes(t, first), rdRoutes(t, second)
-	if toJSON(a[2:]) != toJSON(b[2:]) {
+	a, b := rdRoutes(t, first), rdRoutes(t, second) // the ACME flag, the dot-segment block, the two allowlisted routes, the rest
+	if toJSON(a[:2]) != toJSON(b[:2]) || toJSON(a[4:]) != toJSON(b[4:]) {
 		t.Errorf("an allowlist change must alter only the two allowlisted dashboard routes")
 	}
-	if toJSON(a[:2]) == toJSON(b[:2]) {
+	if toJSON(a[2:4]) == toJSON(b[2:4]) {
 		t.Error("control: the allowlisted routes should carry the new list")
 	}
 	if got := rdServe(t, second, rdReq{host: "admin.example.com", path: "/", tls: true, peer: "203.0.113.7"}); got.kind != "default" {

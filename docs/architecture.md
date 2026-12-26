@@ -13,7 +13,7 @@ Mooring is one static Go binary, `mooring`. The service is `mooring serve`, run 
 | Process | Started by | Role |
 |---|---|---|
 | `mooring serve` | systemd | Dashboard, API, deploys, every background loop. |
-| Caddy | `mooring serve`, as a child | The edge: ports 80 and 443, TLS, certificates, reverse proxy to app containers. Only with `edge.mode: managed`. |
+| Caddy | `mooring serve`, as a child | The edge: ports 80 and 443, TLS, certificates, the block list and the path guard, reverse proxy to app containers. Only with `edge.mode: managed`. |
 | `nginx` (stream module) | `mooring serve`, as a child | The L4 load balancer for TCP and UDP routes. Only with `edge.l4_enabled: true`. |
 | `docker`, `docker compose`, `git` | `mooring serve`, per command | Short-lived children for deploys, lifecycle actions, fetches and scans. |
 | `mooring-socket-proxy` | Docker (compose project started by Mooring at boot) | Read-only Docker API for the monitor. Not started with `docker.external_proxy: true`. |

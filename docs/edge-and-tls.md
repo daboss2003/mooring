@@ -24,6 +24,8 @@ See also: [Edge certificates](./edge-certificates.md) ·
   change by editing `mooring.yaml` and deploying.
 - The edge proxies only to the addresses of an app's running containers. It never proxies to ports
   9000, 2019 or 2375, or to a loopback or link-local address.
+- The edge answers `404` itself for hidden files, database dumps, backups and key files on every
+  app route ([Path guard](#path-guard)).
 - The configuration is written again after every deploy, scaling change, restart of a container and
   certificate renewal, and every 15 seconds. A configuration equal to the one Caddy runs is not
   loaded again.
@@ -400,7 +402,7 @@ query string. `redirect_http: false` on a route serves that route's hostname and
 | HTTPS, hostname and path of a route | Proxied to the app. |
 | HTTP, hostname and path of a route | `308` redirect to `https://`. |
 | HTTP, hostname and path of a route with `redirect_http: false` | Proxied to the app over plain HTTP. |
-| HTTP, exactly `/.well-known/acme-challenge/<token>` on a route | Not redirected. The token is letters, digits, `-` and `_`, with no further path and no query string. A token the edge is validating is answered by the edge; another token goes to the app. Anything else under that directory gets `308`. |
+| HTTP, exactly `/.well-known/acme-challenge/<token>` on a route | Not redirected. The token is letters, digits, `-` and `_`, with no further path and no query string. A token the edge is validating is answered by the edge; another token goes to the app. Anything else under that directory gets `308`, except a `.` or `..` segment followed by `;` or `\` (`/.well-known/acme-challenge/..;/..;/x`, `..\..\x`, `..%5c..%5cx`), which gets the [path guard](#dot-segments-with-a-semicolon-or-backslash)'s `404` over `http://` and `https://`. |
 | HTTP, hostname of a route, path no route serves | `308` redirect to `https://`. |
 | HTTPS, hostname of a route, path no route serves | `404`. |
 | HTTPS, the dashboard hostname, from an address in `ip_allowlist` | Proxied to the dashboard. |
@@ -408,7 +410,9 @@ query string. `redirect_http: false` on a route serves that route's hostname and
 | HTTPS, the dashboard hostname, `POST` to exactly `/api/v1/apps/<app>/deploy` with no query string, from an address range of an active token with `deploy:write` | Proxied to the dashboard. |
 | HTTPS, the dashboard hostname, anything else | `404`. |
 | HTTP, the dashboard hostname | `308` redirect to `https://`. |
-| HTTP or HTTPS, from a [blocked address](#requests-from-blocked-addresses) | `403`. |
+| HTTP or HTTPS, any hostname, the dashboard hostname included, from any address: a request target that doesn't start with `/` (`GET x:dump.sql`), or a path with a `.` or `..` segment followed by `;` or `\` | `404` from the edge ([Targets without a leading slash](#targets-without-a-leading-slash), [Dot segments with a semicolon or backslash](#dot-segments-with-a-semicolon-or-backslash)). Not redirected, not proxied. A blocked address gets this `404` too. |
+| HTTP or HTTPS, from a [blocked address](#requests-from-blocked-addresses), any other request | `403`. |
+| HTTP or HTTPS, hostname of a route, a [guarded path](#path-guard) the route serves | `404` from the edge. Not redirected, not proxied. |
 | HTTP, a hostname without a route | `404`. |
 | HTTPS, a hostname the edge holds no certificate for | The TLS handshake fails. |
 
@@ -422,6 +426,8 @@ query string. `redirect_http: false` on a route serves that route's hostname and
 - The edge answers certificate validation requests (ACME HTTP-01) on port 80 before any route.
 - The **Edge & TLS** page has a **Plain HTTP** column for each route: `Redirected`, or `Allowed`
   (`redirect_http: false`).
+- A guarded path gets `404` over `http://` too, before the redirect: `http://app.example.com/.env`
+  gets `404`, not `308` ([Path guard](#path-guard)).
 
 ### Response headers
 
@@ -435,6 +441,213 @@ Two route keys add response headers. Both default to `false`.
 `Strict-Transport-Security` is sent on HTTPS responses only. The other two headers are also sent
 on the plain-HTTP responses of a route with `redirect_http: false`. When the app sets one of these
 headers itself, the response carries both values.
+
+## Path guard
+
+The edge answers `404` itself, before the app, for requests whose path names a hidden file or
+folder, a database dump or backup, an editor leftover, a private key file, or a Mooring or Compose
+definition file, for requests whose path has a `.` or `..` segment followed by `;` or `\`
+([Dot segments with a semicolon or backslash](#dot-segments-with-a-semicolon-or-backslash)), and
+for request targets that don't start with `/`
+([Targets without a leading slash](#targets-without-a-leading-slash)). The guard is on for every
+app route: catch-all routes, routes without a running container, PR previews
+and the [ntfy hosted by Mooring](./alerting.md#ntfy-hosted-by-mooring) included. The dot-segment
+and target rules also apply on every other hostname, from every address: the dashboard hostname
+(`ip_allowlist` addresses included), a hostname without a route and the server's bare address.
+
+A path is guarded when one of its segments is:
+
+| Segment | Examples |
+|---|---|
+| A name that starts with `.` (a hidden file or folder), except `/.well-known` and every path under it | `/.env`, `/.env.local`, `/.git/config`, `/.htpasswd`, `/.DS_Store`, `/src/.github/workflows/ci.yml` |
+| A name that ends in `.sql`, `.sql.gz`, `.sql.bz2`, `.sql.xz`, `.sql.zst`, `.sql.zip`, `.sql.7z`, `.dump`, `.bak`, `.backup`, `.old`, `.orig`, `.swp`, `.swo`, `.sqlite`, `.sqlite3` or `.db` | `/dump.sql`, `/backup/db.sql.gz`, `/wp-config.php.bak`, `/data.db` |
+| A name that ends in one `~` after another character | `/index.php~` |
+| `mooring*.yaml`, `compose*.yaml` or `docker-compose*.yaml`, each also with `.yml`. `*` is any characters except `/`. | `/mooring.yaml`, `/mooring-staging.yaml`, `/mooring_prod.yml`, `/compose-prod.yaml`, `/composer.yaml`, `/docker-compose.override.yml`, `/docker-compose_test.yaml` |
+| `id_rsa`, `id_dsa`, `id_ecdsa` or `id_ed25519` | `/.ssh/id_rsa`, `/keys/id_ed25519` |
+
+Not guarded, for example: `/.well-known/security.txt`, `/db.sql.txt`, `/x.old.txt`, `/~user/`,
+`/id_rsa.pub`, `/server.pem`, `/server.key`, `/config.yaml`, `/my-mooring.yaml`, `/x-compose.yml`,
+`/compose.yaml.txt`, `/mooring/config.yaml`, `/search?q=.env`.
+
+How a path is compared:
+
+- Letter case is ignored: `/.ENV` and `/DUMP.SQL` are guarded.
+- The path is compared as the edge reads it: decoded once, `.` and `..` segments resolved,
+  repeated slashes merged. `/%2eenv`, `/static/../.env`, `/x/..%2f.env` and `//.env` are guarded;
+  `/x/../index.html` is not.
+- A `\` counts as a `/`. A name also counts when a `;` or a NUL byte (`%00`) follows it:
+  `/dump.sql;x` and `/db.sql%00.png` are guarded.
+- The query string is not compared.
+- `/.well-known` and every path under it are not guarded by the names above, on every route
+  (`/.well-known/acme-challenge/<token>`, `/.well-known/security.txt`). A path that resolves outside
+  it is guarded (`/.well-known/../.env`), and so is a `.well-known` folder further down
+  (`/x/.well-known/y`). The [dot-segment rule](#dot-segments-with-a-semicolon-or-backslash)
+  applies under `/.well-known/` too.
+- A route guards the paths it serves: with `path_prefix: /api`, `/api/.env`.
+
+The order at the edge for a request to an app route:
+
+1. The [dot-segment](#dot-segments-with-a-semicolon-or-backslash) and
+   [target](#targets-without-a-leading-slash) rules answer `404`, also to a blocked address.
+2. A [blocked address](#requests-from-blocked-addresses) gets `403`.
+3. The path guard of the route that serves the path answers `404`.
+4. The route's `http://` to `https://` redirect ([HTTP and HTTPS](#http-and-https)).
+5. The proxy to the app, or `503` without a running container.
+
+The guard's answer is `404` with an empty body, the same answer as for a hostname without a
+route. It has none of the route's `security_headers` or `hsts` headers. The app does not see the
+request.
+
+### Dot segments with a semicolon or backslash
+
+On every hostname the edge also answers `404` for a request whose path has a `.` or `..` segment
+followed by `;` or `\`: `/.well-known/..;/.env`, `/.well-known/.;/../.env`,
+`/downloads/%2e%2e;/x`, `/x/..\y`. Servers such as Tomcat and Jetty drop `;` parameters, and some
+backends split a path at `\`, so to them such a path names a file outside its folder.
+
+- The path is compared as the client sent it, in any letter case, without the query string. `%2e`
+  counts as `.`, `%3b` as `;` and `%5c` as `\`; the separator before the segment is `/`, `\`,
+  `%2f` or `%5c`.
+- A `\` counts as a separator, so `\.\` gets `404` anywhere in a path: `/regex/%5C.%5Cd`.
+- The rule has no exemptions. It applies under `/.well-known/` (the ACME challenge folder
+  included), to the paths in `path_guard_allow`, on a route with `path_guard: false`, on
+  catch-all routes and routes without a running container, and on every other hostname, one
+  without a route and the server's bare address included, over `http://` and `https://`.
+- On the dashboard hostname it applies to every address, those in `ip_allowlist` included, before
+  the dashboard's `http://` redirect and proxy, the webhook paths and the API deploy path.
+- It comes before the [block list](#requests-from-blocked-addresses): a blocked address gets this
+  `404`, not `403`.
+- The rule is in every configuration the edge loads: on an edge without app routes, and while
+  Caddy runs its start-up configuration after a start of the Caddy process. Its answers are not
+  marked in the start-up configuration.
+- Not refused by this rule: `/a..;`, `/x.;y`, `/a;b`, a `;` or `\` in the query string, and the
+  double-encoded `/%252e%252e;/x`.
+- The answer and its access-log marker are those of the rest of the guard
+  ([Guard answers in the logs](#guard-answers-in-the-logs)): such requests count for the
+  `edge.guarded_path` rule. With the marker on, the `404` a blocked address gets is marked too,
+  and `edge.guarded_path` can place its block again or extend it
+  ([Automatic blocks](./security-responses.md#automatic-blocks)).
+
+### Targets without a leading slash
+
+The edge answers `404` for a request whose target doesn't start with `/`, on every hostname,
+before any app: `GET x:dump.sql`, `GET http:.env`, `GET x:.evil.example/`.
+
+- Over HTTP/2, Caddy 2.11.9 resets the stream of such a request. Caddy 2.6.2 and 2.7.6 accept it,
+  and the edge answers `404`.
+- The target `*` alone (`OPTIONS *`) is not refused.
+- The rule is part of the [dot-segment rule](#dot-segments-with-a-semicolon-or-backslash). It
+  applies in the same places, with no exemptions, and gives the same answer and access-log
+  marker: every route, `path_guard: false` included, under `/.well-known/`, to the paths in
+  `path_guard_allow`, on the dashboard hostname for every address, to a blocked address, on an
+  edge without app routes and in the start-up configuration.
+- Over `http://` such a request gets `404`, not the `308` redirect, on the dashboard hostname too.
+
+### Turn the guard off or let paths through
+
+Two keys of a route in `mooring.yaml`
+([Edge routes](./definition-file.md#edge-routes)):
+
+```yaml
+    routes:
+      - hostname: shop.example.com
+        service: web
+        port: 8080
+        path_guard_allow:
+          - /.nojekyll
+          - /downloads/*
+      - hostname: shop.example.com
+        path_prefix: /api
+        service: api
+        port: 3000
+        path_guard_allow: [/api/export.sql]
+      - hostname: files.example.com
+        service: web
+        port: 8080
+        path_guard: false
+```
+
+- `path_guard: false` turns off the guarded names for the route. The default is `true`. The
+  [dot-segment rule](#dot-segments-with-a-semicolon-or-backslash) still applies on the route.
+- `path_guard_allow` lists the paths the guard lets through on the route: an exact path
+  (`/.nojekyll`) or a folder and every path under it (`/downloads/*`). Entries are compared like
+  the guard: letter case ignored, on the resolved path. `/downloads/../x.sql` is still guarded, and
+  so is `/downloads/..;/x` (the dot-segment rule).
+- An entry that covers every path of the route is refused: a bare `/*`, or the route's
+  `path_prefix` followed by `/*` (`/api/*` on the `/api` route). Use `path_guard: false`.
+- An entry works only on the route that serves the path. In the example, `/api/export.sql` is
+  served by the `/api` route, so it is listed there; on the first route it does nothing. An entry
+  outside the route's `path_prefix` is refused.
+- The two keys can't be used together on one route. The rules for entries and the error texts are
+  in [Path guard entries](./definition-file.md#path-guard-entries).
+- A change takes effect at the next deploy. A PR preview takes both keys from the pull request's
+  `mooring.yaml`.
+- The **Edge & TLS** page has a **Path guard** column: `On`, `Off`, `On, 1 path allowed` or
+  `On, <n> paths allowed`, with the allowed paths listed below it. `Off` is `path_guard: false`:
+  the dot-segment rule still applies there.
+- A stored route whose entries break one of the rules (a route saved before the rule existed, for
+  example) is guarded with no `path_guard_allow`. The journal has, once, at level `WARN`, with
+  `app`, `hostname`, `path_prefix` and `err`:
+  `edge: a stored path guard setting is not valid; the route is guarded with no path_guard_allow until it is saved again (a deploy of its app)`.
+  Fix the entries in `mooring.yaml` and deploy the app.
+
+### Guard answers in the logs
+
+Each answer of the guard has the field `mooring_guard: "1"` in the edge's access log. The
+[security logs](./security-logs.md#kinds) store such a request with `f.guard: true`, and the rule
+[`edge.guarded_path`](./security-detections.md#built-in-rules) fires on 3 different guarded paths
+from one address in 10 minutes. Its default [response](./security-responses.md#default-responses)
+blocks the address for 24 hours.
+
+- The field needs Caddy 2.8.0 or later. Mooring reads the running Caddy's version at start and at
+  every start of the Caddy process, and marks the answers by the binary that runs, without a
+  restart of Mooring. With an older Caddy, or a version it can't read, the guard still answers
+  `404` and its answers are not marked. The journal has, at level `WARN`, with `why`:
+  `edge: path-guard answers are not marked in the access log, so the edge.guarded_path rule can't see them; the guard still answers 404`.
+  When the version can't be read and `security_logs.response.mode` is not `off`, the line also
+  has `http3="off until the next Caddy launch reads its version"`
+  ([Early data and the Caddy version](./security-responses.md#early-data-and-the-caddy-version)).
+  When they are marked again: `edge: path-guard answers are marked in the access log again`.
+  Each line is logged once per change.
+- When Caddy starts on a file whose version Mooring hasn't read yet, the routes are applied at
+  once without the field, then again with it once the version is read.
+- Marked answers are not counted in the edge's request metrics (latency, request rate, request
+  history, the `source: edge` scaling signals) and are not written to the
+  [route error log](./errors.md). They count as `404` answers in the security logs, also for
+  `edge.scan`.
+- The answers of the dot-segment rule and of a target without a leading `/` are marked on every
+  hostname, the dashboard hostname included, and for a blocked address.
+- While answers are marked and the access log is on, a request for a guarded name that no route
+  serves is marked too. It gets the edge's default `404`. This covers a hostname without a route
+  and the server's bare address over `http://` (port 80), and a path outside a hostname's routes
+  over `https://`. Over `https://`, a hostname the edge holds no certificate for fails the TLS
+  handshake first. Over `http://`, a guarded name outside a served hostname's routes gets the
+  `308` redirect first; a path the dot-segment rule refuses and a target without a leading `/`
+  get `404`.
+- The access log is on unless `server.route_error_log_enabled` is `false`, security logs are not
+  collecting and no scaling policy uses `source: edge`.
+
+### Limits of the guard
+
+- [L4 routes](./edge-proxies-and-load-balancing.md#the-l4-load-balancer) (TCP and UDP) do not go
+  through Caddy and are not guarded.
+- A path encoded twice passes: the edge decodes `/%252eenv` once, to `/%2eenv`, which names no
+  hidden file, and the app receives `/%252eenv`. An app that decodes the path a second time reads
+  `/.env`.
+- Files under other names are not guarded, for example `/backup.tar.gz`, `/server.key` or
+  `/config.yaml`.
+- A `path_guard_allow` entry works only on the route that serves the path.
+- The guard's `404` has none of the route's `security_headers` or `hsts` headers.
+- With `edge.mode: external` Mooring runs no edge, and there is no guard.
+
+Check it:
+
+```bash
+curl -sI https://app.example.com/.env
+# HTTP/2 404
+
+sudo journalctl -u mooring | grep 'path-guard answers'
+```
 
 ## Routes without a running container
 
@@ -500,8 +713,12 @@ An open `edge_unroutable` alert for such a hostname resolves with
 ## Requests from blocked addresses
 
 A request from an address on the [block list](./security-responses.md#what-a-blocked-client-gets)
-gets `403` before any app route, over HTTP and HTTPS, and before the dashboard hostname's
-`/webhook/<token>` and `/webhook/pr/<token>` paths. An address in `ip_allowlist` still reaches the dashboard.
+gets `403` before any app route and the guarded names of the [path guard](#path-guard), over HTTP
+and HTTPS, and before the dashboard hostname's `/webhook/<token>` and `/webhook/pr/<token>` paths.
+An address in `ip_allowlist` still reaches the dashboard. A path the
+[dot-segment rule](#dot-segments-with-a-semicolon-or-backslash) refuses and a
+[target without a leading `/`](#targets-without-a-leading-slash) get the guard's `404` instead,
+before the block list.
 
 ## When Caddy refuses a config
 
@@ -600,6 +817,9 @@ curl -sI http://app.example.com/
 
 # A hostname without a route, sent to this server: 404.
 curl -sI -H 'Host: unknown.example.com' http://203.0.113.5/
+
+# A guarded path: 404 from the edge (Path guard).
+curl -sI https://app.example.com/.git/config
 
 # The certificate the edge serves for a hostname.
 echo | openssl s_client -connect app.example.com:443 -servername app.example.com 2>/dev/null \

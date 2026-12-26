@@ -111,9 +111,12 @@ type caddyRoute struct {
 }
 
 type caddyMatch struct {
-	Host     []string       `json:"host,omitempty"`
-	Path     []string       `json:"path,omitempty"`
-	RemoteIP *caddyRemoteIP `json:"remote_ip,omitempty"`
+	Host []string `json:"host,omitempty"`
+	Path []string `json:"path,omitempty"`
+	// PathRegexp matches the decoded, cleaned request path (not lower-cased) against a regular
+	// expression (Caddy's path_regexp; its optional name is left out).
+	PathRegexp *caddyRegexp   `json:"path_regexp,omitempty"`
+	RemoteIP   *caddyRemoteIP `json:"remote_ip,omitempty"`
 	// ClientIP matches the client address Caddy derived through the server's trusted proxies (Caddy
 	// ≥ 2.7; the TCP peer when the peer isn't trusted). Same shape as remote_ip.
 	ClientIP *caddyRemoteIP `json:"client_ip,omitempty"`
@@ -123,9 +126,11 @@ type caddyMatch struct {
 	Protocol string `json:"protocol,omitempty"`
 	// Header matches request headers: field → accepted values (exact).
 	Header map[string][]string `json:"header,omitempty"`
-	// VarsRegexp matches the value of a placeholder against a regular expression: "{placeholder}" →
-	// pattern (Caddy's vars_regexp).
-	VarsRegexp map[string]caddyRegexp `json:"vars_regexp,omitempty"`
+	// Expression is a CEL expression (Caddy's expression matcher); Mooring renders only uriMatches.
+	Expression string `json:"expression,omitempty"`
+	// Vars matches request variables a vars handler set: name → accepted values (exact). Mooring reads
+	// only its own variables, never a placeholder.
+	Vars map[string][]string `json:"vars,omitempty"`
 	// Not negates: the request must match NONE of these matcher sets.
 	Not []caddyMatch `json:"not,omitempty"`
 }
@@ -154,16 +159,31 @@ type caddyHandler struct {
 	// static_response
 	StatusCode int    `json:"status_code,omitempty"`
 	Body       string `json:"body,omitempty"`
+	// log_append: a top-level access-log field Key with the constant Value (Caddy ≥ 2.8.0), added
+	// after the handlers that follow it have answered.
+	Key   string `json:"key,omitempty"`
+	Value string `json:"value,omitempty"`
 	// StaticHeaders are static_response's response headers. Caddy spells them "headers" too, but as a
 	// plain field→values map, not reverse_proxy's {request,response} ops — MarshalJSON emits them under
 	// "headers" for a static_response handler only.
 	StaticHeaders map[string][]string `json:"-"`
+	// Vars are the variables a vars handler sets (name → value), which Caddy reads as the handler's own
+	// top-level keys; MarshalJSON emits them so for a vars handler only.
+	Vars map[string]string `json:"-"`
 }
 
 // MarshalJSON renders a static_response handler's StaticHeaders under Caddy's "headers" key (a
-// different JSON shape from reverse_proxy's header ops, which share the key). Every other handler
-// marshals as the plain struct.
+// different JSON shape from reverse_proxy's header ops, which share the key) and a vars handler as its
+// variables. Every other handler marshals as the plain struct.
 func (h caddyHandler) MarshalJSON() ([]byte, error) {
+	if h.Handler == "vars" {
+		m := map[string]string{}
+		for k, v := range h.Vars {
+			m[k] = v
+		}
+		m["handler"] = "vars" // last: a variable named "handler" can't replace the module name
+		return json.Marshal(m)
+	}
 	type plain caddyHandler
 	if h.Handler == "static_response" && len(h.StaticHeaders) > 0 {
 		return json.Marshal(struct {

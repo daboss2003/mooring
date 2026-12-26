@@ -3,9 +3,12 @@ package edge
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/daboss2003/mooring/internal/store"
@@ -14,10 +17,36 @@ import (
 // RouteStore persists the declarative app_routes set (Layer 1). The edge config is
 // re-rendered as a WHOLE document from this set on every apply (never stored as
 // text — SBD-7).
-type RouteStore struct{ db *store.DB }
+type RouteStore struct {
+	db  *store.DB
+	log *slog.Logger // nil → slog.Default()
+	// warned holds the bad stored guard settings (row id, guard_off, guard_allow) already logged, so
+	// List, which every reconcile calls, warns once per value.
+	warnMu sync.Mutex
+	warned map[string]bool
+}
 
 // NewRouteStore builds a RouteStore.
 func NewRouteStore(db *store.DB) *RouteStore { return &RouteStore{db: db} }
+
+// SetLogger sets where the store's warnings go (nil → slog.Default()). Call it before the store is used.
+func (s *RouteStore) SetLogger(l *slog.Logger) { s.log = l }
+
+func (s *RouteStore) logger() *slog.Logger {
+	if s.log != nil {
+		return s.log
+	}
+	return slog.Default()
+}
+
+// guardAllowColumn is app_routes.guard_allow for an allow list: a JSON array, "" when it is empty.
+func guardAllowColumn(allow []string) (string, error) {
+	if len(allow) == 0 {
+		return "", nil
+	}
+	b, err := json.Marshal(allow)
+	return string(b), err
+}
 
 // ReplaceProject atomically replaces all of one project's routes with the given set
 // — the deploy-time op so a repo's mooring.yaml is the source of truth for its edge
@@ -68,11 +97,16 @@ func (s *RouteStore) ReplaceProject(ctx context.Context, project string, routes 
 	}
 	now := time.Now().Unix()
 	for _, r := range routes {
+		allow, err := guardAllowColumn(r.GuardAllow)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO app_routes(app_id, hostname, upstream, upstream_scheme, path_prefix, redirect_http, http_plain, hsts, security_headers, enabled, tls_ca, lb, catch_all, created_at)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO app_routes(app_id, hostname, upstream, upstream_scheme, path_prefix, redirect_http, http_plain, hsts, security_headers, enabled, tls_ca, lb, catch_all, guard_off, guard_allow, created_at)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			r.AppID, r.Hostname, r.Upstream, r.UpstreamScheme, r.PathPrefix,
-			b2i(!r.PlainHTTP), b2i(r.PlainHTTP), b2i(r.HSTS), b2i(r.SecurityHeaders), b2i(r.Enabled), r.CA, r.LB, b2i(r.CatchAll), now); err != nil {
+			b2i(!r.PlainHTTP), b2i(r.PlainHTTP), b2i(r.HSTS), b2i(r.SecurityHeaders), b2i(r.Enabled), r.CA, r.LB, b2i(r.CatchAll),
+			b2i(r.GuardOff), allow, now); err != nil {
 			return err
 		}
 	}
@@ -95,18 +129,24 @@ func (s *RouteStore) Save(ctx context.Context, r Route) error {
 	} else if taken {
 		return fmt.Errorf("hostname %q path %q is already in use by app %q", r.Hostname, displayPrefix(r.PathPrefix), owner)
 	}
-	if r.id == 0 {
-		_, err := s.db.ExecContext(ctx,
-			`INSERT INTO app_routes(app_id, hostname, upstream, upstream_scheme, path_prefix, redirect_http, http_plain, hsts, security_headers, enabled, tls_ca, lb, catch_all, created_at)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			r.AppID, r.Hostname, r.Upstream, r.UpstreamScheme, r.PathPrefix,
-			b2i(!r.PlainHTTP), b2i(r.PlainHTTP), b2i(r.HSTS), b2i(r.SecurityHeaders), b2i(r.Enabled), r.CA, r.LB, b2i(r.CatchAll), time.Now().Unix())
+	allow, err := guardAllowColumn(r.GuardAllow)
+	if err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE app_routes SET app_id=?, hostname=?, upstream=?, upstream_scheme=?, path_prefix=?, redirect_http=?, http_plain=?, hsts=?, security_headers=?, enabled=?, tls_ca=?, lb=?, catch_all=? WHERE id=?`,
+	if r.id == 0 {
+		_, err := s.db.ExecContext(ctx,
+			`INSERT INTO app_routes(app_id, hostname, upstream, upstream_scheme, path_prefix, redirect_http, http_plain, hsts, security_headers, enabled, tls_ca, lb, catch_all, guard_off, guard_allow, created_at)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			r.AppID, r.Hostname, r.Upstream, r.UpstreamScheme, r.PathPrefix,
+			b2i(!r.PlainHTTP), b2i(r.PlainHTTP), b2i(r.HSTS), b2i(r.SecurityHeaders), b2i(r.Enabled), r.CA, r.LB, b2i(r.CatchAll),
+			b2i(r.GuardOff), allow, time.Now().Unix())
+		return err
+	}
+	_, err = s.db.ExecContext(ctx,
+		`UPDATE app_routes SET app_id=?, hostname=?, upstream=?, upstream_scheme=?, path_prefix=?, redirect_http=?, http_plain=?, hsts=?, security_headers=?, enabled=?, tls_ca=?, lb=?, catch_all=?, guard_off=?, guard_allow=? WHERE id=?`,
 		r.AppID, r.Hostname, r.Upstream, r.UpstreamScheme, r.PathPrefix,
-		b2i(!r.PlainHTTP), b2i(r.PlainHTTP), b2i(r.HSTS), b2i(r.SecurityHeaders), b2i(r.Enabled), r.CA, r.LB, b2i(r.CatchAll), r.id)
+		b2i(!r.PlainHTTP), b2i(r.PlainHTTP), b2i(r.HSTS), b2i(r.SecurityHeaders), b2i(r.Enabled), r.CA, r.LB, b2i(r.CatchAll),
+		b2i(r.GuardOff), allow, r.id)
 	return err
 }
 
@@ -152,7 +192,7 @@ func (s *RouteStore) List() ([]Route, error) {
 	// 1 only for a route whose mooring.yaml says redirect_http: false. Writes keep redirect_http as
 	// the route's effective value.
 	rows, err := s.db.Query(
-		`SELECT id, app_id, hostname, upstream, upstream_scheme, path_prefix, http_plain, hsts, security_headers, enabled, tls_ca, lb, catch_all FROM app_routes ORDER BY hostname, path_prefix`)
+		`SELECT id, app_id, hostname, upstream, upstream_scheme, path_prefix, http_plain, hsts, security_headers, enabled, tls_ca, lb, catch_all, guard_off, guard_allow FROM app_routes ORDER BY hostname, path_prefix`)
 	if err != nil {
 		return nil, err
 	}
@@ -160,11 +200,38 @@ func (s *RouteStore) List() ([]Route, error) {
 	var out []Route
 	for rows.Next() {
 		var r Route
-		var plain, hsts, sec, en, catchAll int
-		if err := rows.Scan(&r.id, &r.AppID, &r.Hostname, &r.Upstream, &r.UpstreamScheme, &r.PathPrefix, &plain, &hsts, &sec, &en, &r.CA, &r.LB, &catchAll); err != nil {
+		var plain, hsts, sec, en, catchAll, guardOff int
+		var allow string
+		if err := rows.Scan(&r.id, &r.AppID, &r.Hostname, &r.Upstream, &r.UpstreamScheme, &r.PathPrefix, &plain, &hsts, &sec, &en, &r.CA, &r.LB, &catchAll, &guardOff, &allow); err != nil {
 			return nil, err
 		}
 		r.PlainHTTP, r.HSTS, r.SecurityHeaders, r.Enabled, r.CatchAll = plain == 1, hsts == 1, sec == 1, en == 1, catchAll == 1
+		r.GuardOff = guardOff == 1
+		var err error
+		if guardOff != 0 && guardOff != 1 {
+			err = fmt.Errorf("guard_off is %d", guardOff)
+		}
+		if allow != "" && err == nil {
+			err = json.Unmarshal([]byte(allow), &r.GuardAllow)
+			if err == nil && r.GuardOff && len(r.GuardAllow) > 0 {
+				err = errors.New("path_guard: false and path_guard_allow together")
+			} else if err == nil {
+				err = ValidateGuardAllow(r.PathPrefix, r.GuardAllow)
+			}
+		}
+		if err != nil {
+			// Intentional: fail closed without failing the render. The write paths never store such a
+			// value, so the row was changed outside Mooring; the route is guarded with no allow list
+			// (also when guard_off says otherwise), and every other route keeps rendering.
+			if s.firstWarning(fmt.Sprintf("%d\x00%d\x00%s", r.id, guardOff, allow)) {
+				s.logger().Warn("edge: a stored path guard setting is not valid; the route is guarded with no path_guard_allow until it is saved again (a deploy of its app)",
+					"app", r.AppID, "hostname", r.Hostname, "path_prefix", r.PathPrefix, "err", err)
+			}
+			r.GuardOff, r.GuardAllow = false, nil
+		}
+		if len(r.GuardAllow) == 0 {
+			r.GuardAllow = nil
+		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -194,6 +261,19 @@ func catchAllOwner(ctx context.Context, q queryRower, apex, exceptProject string
 		return "", false, err
 	}
 	return owner, true, nil
+}
+
+func (s *RouteStore) firstWarning(key string) bool {
+	s.warnMu.Lock()
+	defer s.warnMu.Unlock()
+	if s.warned[key] {
+		return false
+	}
+	if s.warned == nil {
+		s.warned = map[string]bool{}
+	}
+	s.warned[key] = true
+	return true
 }
 
 // ID returns a route's row id (for the UI).

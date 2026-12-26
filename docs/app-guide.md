@@ -170,6 +170,102 @@ At deploy, when `language` is `auto` and no known file is found:
 could not detect the app's stack from the repo — set build.language (node|python|go|ruby|php|static|generic) or use build.language: generic with a base image
 ```
 
+### Static files served as committed
+
+A `static` service without `install` and `build` (set as `language: static`, or detected from
+`index.html`) serves its `dir` as it is in the repository. When that folder holds files that are
+not meant to be public, the deploy log has one warning per service:
+
+```text
+warning: service "site" (static, no build step) serves these repository files as they are: public/.env, public/backup.sql. Remove them from the repository, list them in .dockerignore, or set build.dir to the folder to publish.
+```
+
+- The files counted are the commit's files under `dir` that the repository's root
+  `.dockerignore` does not exclude, read as Docker's builder reads it. A file that a wildcard `dir`
+  names itself counts too: with `dir: "*"`, a `.env` at the root of the repository.
+- `.env` and `.env.*` count, except names ending in `.example`, `.sample` or `.template`. So do
+  names ending in `.sql`, `.sql.gz`, `.sql.bz2`, `.sql.xz`, `.sql.zst`, `.sql.zip` or `.sql.7z`, and
+  key stores ending in `.p12`, `.pfx`, `.jks` or `.ppk`.
+- Files ending in `.pem`, `.key` or `.p8`, and `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519` and other
+  `id_*` files except `*.pub`, count when they hold a private key: PEM
+  (`-----BEGIN … PRIVATE KEY-----`), PGP (`-----BEGIN PGP PRIVATE KEY BLOCK-----`) or SSH2
+  (`---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----`). At most 20 of them are read; a file over 1 MiB or
+  a symbolic link is not. With more than 20, the check is incomplete (see below).
+- The warning names at most 10 paths, then `and <n> more`.
+- It is in the deploy's log and its saved [deploy log](./gitops.md#deploy-logs), and in the journal
+  for webhook, API and preview deploys. It never fails the deploy. A `.dockerignore` that Docker
+  refuses too gives no warning (the build fails on it), and so does a deploy that is cancelled or
+  passes its own deadline.
+- The check lists the commit's files under `dir`, or the repository's files when `dir` is not
+  set: at most 5000, and at most 8 MiB of file names. When `dir` has a wildcard (`*`, `?`, `[`),
+  it lists the folder above the first segment with a wildcard; a wildcard in the first segment
+  lists the whole repository. When `dir` names a file, the check looks at that file. When the
+  list is cut, every deploy of the service has the incomplete-check warning below.
+- With `install` or `build` set, the image serves only `output`, and there is no warning.
+- The edge's [path guard](./edge-and-tls.md#path-guard) answers `404` for `.env` and `.sql` paths
+  on every route, not for names such as `server.pem`, `tls.key` or `store.p12`.
+
+Limits of the check (Docker itself has none of them):
+
+| Limit | Value |
+|---|---|
+| `.dockerignore` patterns, Mooring's two lines included | 1000 |
+| Bytes in one pattern | 1024 |
+| Bytes of all the patterns | 65536 |
+| Unicode classes (`\p`, `\P`) in a pattern | None |
+| Matching the patterns against the files | 6 seconds, and 8 MiB of folder results |
+| Files listed under `dir` | 5000, and 8 MiB of file names |
+| Files read for a private key | 20 |
+| The whole check | 10 seconds |
+
+Past a `.dockerignore` limit, the warning lists every file that would count, without the
+`.dockerignore`:
+
+```text
+warning: service "site" (static, no build step) may serve these repository files as they are: public/.env, public/backup.sql. Mooring could not check them against the .dockerignore: it has more than 1000 patterns. Remove them from the repository, make the .dockerignore smaller, or set build.dir to the folder to publish.
+```
+
+The reason is one of `it has more than 1000 patterns`, `a pattern is longer than 1024 bytes`,
+`its patterns come to more than 65536 bytes`, `a pattern uses a Unicode class (\p or \P)` and
+`applying it to the repository's files takes too much work` (6 seconds or 8 MiB of folder results
+passed).
+
+When the check did not cover every file, the warning says it is incomplete and names the files
+found:
+
+```text
+warning: service "site" (static, no build step) may serve these repository files as they are: .env. Mooring's check is incomplete (it ran out of time), so there may be others. Remove them and any other secrets from the repository, or set build.dir to the folder to publish.
+```
+
+With nothing found:
+
+```text
+warning: service "site" (static, no build step) serves repository files as they are, and Mooring's check of which of them should not be public is incomplete (it looks at the first 5000 of the repository's files only). Remove secrets from the repository, or set build.dir to the folder to publish.
+```
+
+The reasons in the parentheses, joined with `; ` in this order:
+
+| Reason | When |
+|---|---|
+| `it looks at the first <n> of the repository's files only` | `dir` is not set, or lists the whole repository, and the repository has more than 5000 files or more than 8 MiB of file names. |
+| `it looks at the first <n> of the files in "<dir>" only` | The folder the check lists for `dir` has more than 5000 files or more than 8 MiB of file names. `<dir>` is that folder from the repository root, without `./` or a trailing `/`: `dir: ./public/` gives `"public"`. With a wildcard it is the folder above the first segment with a wildcard: `dir: assets/x*` gives `"assets"`. |
+| `it reads at most 20 of the <n> files that may hold a private key` | More than 20 files under `dir` are named like key files (`.pem`, `.key`, `.p8`, `id_*`) and not excluded by `.dockerignore`. |
+| `it ran out of time` | The check, listing the files included, did not finish in 10 seconds. When the listing did not finish, the warning has the form with nothing found. |
+
+In the first two reasons `<n>` is the number of files the check looked at: 5000, or fewer when the
+file names passed 8 MiB first (`it looks at the first 4174 of the files in "site" only`). A folder
+of exactly 5000 files is checked in full.
+
+When a `.dockerignore` limit was passed too, `Mooring could not check them against the
+.dockerignore: <reason>. ` comes before `Mooring's check is incomplete …`.
+
+To clear it: remove the files from the repository, list them in `.dockerignore`, or set `dir` to
+the folder that holds only the files to publish. With `dir` set to a folder of 5000 files or
+fewer, the 5000-file reason does not appear, whatever the size of the repository. A `dir` with a
+wildcard in its first segment (`p*`, `*/static`) is checked against the whole repository, so the
+repository's 5000-file reason stays. A service with
+`install` or `build` set is not checked.
+
 ## A web app with a database
 
 1. Write `mooring.yaml`:
@@ -297,6 +393,9 @@ spec:
 - `hsts` and `security_headers` add response headers. Both default to `false`.
 - An `http://` request for a route is redirected to `https://`. `redirect_http: false` on a route
   serves it over `http://` too ([HTTP and HTTPS](./edge-and-tls.md#http-and-https)).
+- The edge answers `404` for hidden files, dumps, backups and key files on every route, before the
+  app. `path_guard_allow: [/.nojekyll]` lets a path through; `path_guard: false` turns this off
+  for the route ([Path guard](./edge-and-tls.md#path-guard)).
 - A deploy replaces the app's routes with the list in the file. Removing a route from the file
   removes it from the edge.
 
@@ -687,7 +786,9 @@ deploy log shows them in this order:
    the new release has started. Then the commit's files are written to the app's directory
    (`extracting <commit> → run dir`), with the generated Dockerfiles, config files and secret
    files. The generated compose file is written to
-   `/var/lib/mooring/compose/<slug>/docker-compose.yml`.
+   `/var/lib/mooring/compose/<slug>/docker-compose.yml`. A `static` service without a build step
+   gets a warning here when it serves `.env` files, SQL dumps or private keys
+   ([Static files served as committed](#static-files-served-as-committed)).
 5. A cert binding no longer in the file is removed, with the certificate and key copied for it
    (`removed the cert binding for <host> (no longer in mooring.yaml)`). For each cert binding, the
    deploy waits up to 2m30s for the edge to get the certificate.

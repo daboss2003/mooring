@@ -81,7 +81,7 @@ func ParseHost(raw []byte) (*Host, error) { return ParseHostNamed(raw, "host.yam
 // ParseHostNamed is ParseHost with the file's name for its messages.
 func ParseHostNamed(raw []byte, file string) (*Host, error) {
 	var h Host
-	if err := hardenAndDecode(raw, &h); err != nil {
+	if err := hardenAndDecode(raw, &h, true); err != nil {
 		return nil, explainRefusal(raw, file, reflect.TypeOf(h), err)
 	}
 	if err := h.validateEnvelope(); err != nil {

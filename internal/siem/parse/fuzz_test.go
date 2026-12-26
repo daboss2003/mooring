@@ -1,10 +1,12 @@
 package parse
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/daboss2003/mooring/internal/edge"
 	"github.com/daboss2003/mooring/internal/webhookpath"
 )
 
@@ -45,8 +47,21 @@ func FuzzEdgeAccess(f *testing.F) {
 	f.Add([]byte(`{"logger":"http.log.access.x","request":{"headers":{"Sec-Fetch-Site":["evil<script>","none"]}}}`))
 	f.Add(caddyAccessLine(1795440881.5, "mooring.example.com", "//WebHook//pR/"+hookToken+"?t="+hookToken, 401))
 	f.Add([]byte(`{"logger":"http.log.access","request":{"method":"POST","host":"h","uri":"/webhook?x"}}`))
+	// The guard marker in its one real place, and in every place a client or an app could put the name.
+	f.Add([]byte(guardTestLine(","+guardMarker, "", "", "")))
+	f.Add([]byte(`{"mooring_guard":"1","logger":"http.log.access"}`))
+	for _, top := range []string{`,"mooring_guard":1`, `,"mooring_guard":"true"`, `,"mooring_guard":true`, `,"mooring_guard":"1 "`,
+		`,"mooring_guard":null`, `,"mooring_guard":["1"]`, `,"Mooring_Guard":"1"`, `,"mooring_guard":"1","mooring_guard":"0"`,
+		`,"mooring_guard":"\u0031"`, `,"extra":{"mooring_guard":"1"}`} {
+		f.Add([]byte(guardTestLine(top, "", "", "")))
+	}
+	f.Add([]byte(guardTestLine("", ","+guardMarker, "", "")))
+	f.Add([]byte(guardTestLine("", "", `,"Mooring_guard":["1"],"Mooring-Guard":["1"]`, "")))
+	f.Add([]byte(guardTestLine("", "", "", `,"Mooring_guard":["1"],"Mooring-Guard":["1"],"mooring_guard":"1"`)))
+	f.Add([]byte(strings.Replace(guardTestLine("", "", "", ""), `"uri":"/.env"`, `"uri":"/x\",\"mooring_guard\":\"1"`, 1)))
 	allowed := map[string]bool{"method": true, "host": true, "path": true, "query": true, "proto": true, "status": true,
-		"dur_ms": true, "size": true, "bytes_read": true, "ua": true, "sni": true, "user_id": true, "fetch_site": true}
+		"dur_ms": true, "size": true, "bytes_read": true, "ua": true, "sni": true, "user_id": true, "fetch_site": true,
+		"guard": true}
 	now := time.Unix(1795440881, 0)
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		e, ok := EdgeAccess(raw, now)
@@ -65,6 +80,12 @@ func FuzzEdgeAccess(f *testing.F) {
 		}
 		if d := e.TS.Sub(now); d > window || d < -window {
 			t.Fatalf("TS %v outside the window", e.TS)
+		}
+		// f.guard is true, and only for a line whose top-level mooring_guard (that exact key) is the string "1".
+		var top map[string]any
+		_ = json.Unmarshal(raw, &top)
+		if g, has := e.F["guard"]; has != (top[edge.GuardLogField] == edge.GuardLogValue) || has && g != true {
+			t.Fatalf("f.guard = %#v (present %v), top-level %s = %#v", g, has, edge.GuardLogField, top[edge.GuardLogField])
 		}
 		// A webhook path is stored only as its redaction, without a query: no URL token is kept.
 		if p, has := e.F["path"].(string); has {

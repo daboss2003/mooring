@@ -18,15 +18,15 @@ func parsed(t *testing.T, overrides string) *Config {
 	return cfg
 }
 
-// Unset, patterns are mined, automated response is off, and the block list has its defaults.
+// Unset, patterns are mined, automated response blocks, and the block list has its defaults.
 func TestSecurityResponseDefaults(t *testing.T) {
 	c := parsed(t, "")
 	s := c.SecurityLogs
 	if !c.SecurityPatternsOn() || s.Detection.Patterns.MaxCPUPercentOrDefault() != 5 {
 		t.Errorf("patterns: on=%v cpu=%d, want on, 5", c.SecurityPatternsOn(), s.Detection.Patterns.MaxCPUPercentOrDefault())
 	}
-	if m := c.SecurityResponseMode(); m != "off" {
-		t.Errorf("response mode = %q, want off", m)
+	if m := c.SecurityResponseMode(); m != "block" {
+		t.Errorf("response mode = %q, want block", m)
 	}
 	if s.Response.MaxBlocksPerHourOrDefault() != 60 || s.Response.MaxRevokesPerHourOrDefault() != 3 || s.Response.MaxBlockDurationOrDefault() != 24*time.Hour {
 		t.Errorf("response caps = %d, %d, %s", s.Response.MaxBlocksPerHourOrDefault(), s.Response.MaxRevokesPerHourOrDefault(), s.Response.MaxBlockDurationOrDefault())
@@ -51,14 +51,14 @@ func TestSecurityResponseDefaults(t *testing.T) {
 
 func TestSecurityResponseModeValidated(t *testing.T) {
 	mode := func(m string) string { return "security_logs:\n  response:\n    mode: " + m + "\n" }
-	for m, want := range map[string]string{`""`: "off", "off": "off", "recommend": "recommend", "enforce": "enforce"} {
+	for m, want := range map[string]string{`""`: "block", "off": "off", "recommend": "recommend", "block": "block", "enforce": "enforce"} {
 		if got := parsed(t, mode(m)).SecurityResponseMode(); got != want {
 			t.Errorf("mode %s → %q, want %q", m, got, want)
 		}
 	}
-	for _, bad := range []string{"on", "Enforce", "true", "block", `"enforce "`} {
+	for _, bad := range []string{"on", "Enforce", "true", "blocks", `"enforce "`} {
 		mustReject(t, validYAML(t, mode(bad)), "security_logs.response.mode: ")
-		mustReject(t, validYAML(t, mode(bad)), "use off, recommend or enforce")
+		mustReject(t, validYAML(t, mode(bad)), "use off, recommend, block or enforce")
 	}
 	// Refused with security logs off too: a malformed block never boots.
 	mustReject(t, validYAML(t, "security_logs:\n  enabled: false\n  response:\n    mode: on\n"), "security_logs.response.mode")
@@ -183,8 +183,8 @@ func TestSecurityResponseModeWarnings(t *testing.T) {
 	if ok := parsed(t, ""); slices.ContainsFunc(ok.LoadWarnings, func(w string) bool { return strings.Contains(w, "blocking.l4") }) {
 		t.Errorf("blocking.l4 off warned: %q", ok.LoadWarnings)
 	}
-	// Mode off: no such warning.
-	off := strings.Replace(validYAML(t, ""), "ip_allowlist:\n", "ip_allowlist:\n  - 0.0.0.0/0\n", 1)
+	// Mode off: no such warning (the default mode warns: TestSecurityResponseOpenAllowlistWarning).
+	off := strings.Replace(validYAML(t, "security_logs:\n  response:\n    mode: \"off\"\n"), "ip_allowlist:\n", "ip_allowlist:\n  - 0.0.0.0/0\n", 1)
 	if cfg, err := Parse([]byte(off)); err != nil || slices.ContainsFunc(cfg.LoadWarnings, func(w string) bool { return strings.HasPrefix(w, "ip_allowlist contains") }) {
 		t.Errorf("mode off warned about the allowlist (err %v): %q", err, cfg.LoadWarnings)
 	}

@@ -213,7 +213,9 @@ Custom signals:
 - A service with no requests in the last 30 seconds reads as `0` while the edge is serving other
   requests. While the edge has logged no request at all in that time, the signal adds no copy and
   blocks scale-down.
-- `http://` requests the edge answers with the redirect to `https://` are not counted.
+- `http://` requests the edge answers with the redirect to `https://` are not counted, nor are
+  the `404` answers of the [path guard](./edge-and-tls.md#path-guard) (with Caddy 2.8.0 or
+  later).
 - The signal is read from the edge's access log, which is on while an enabled policy uses
   `source: edge`. While Mooring can't read the policies from its database, the access log keeps its
   last setting. The log has

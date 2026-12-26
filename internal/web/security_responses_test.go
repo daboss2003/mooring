@@ -386,7 +386,7 @@ func TestResponsePagesOff(t *testing.T) {
 	e = respEnv(t, nil, nil) // detection on, no responder, no block list
 	sess, csrf := e.detLogin(t, "operator")
 	resp, body := e.get(t, "/security/responses", sess)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "Automated response is not running") || !strings.Contains(body, "security_logs.response.mode") {
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "Automated response is not running") || !strings.Contains(body, "Mooring's startup log says why") {
 		t.Errorf("responses off = %d, want the not-running panel", resp.StatusCode)
 	}
 	e.srv.edgeReason = "edge.mode is external"
@@ -483,7 +483,7 @@ func TestResponsesStatusStates(t *testing.T) {
 		never []string
 	}{
 		{"configured off", siem.ResponseStatus{Mode: "off", Effective: "off", Revoker: true},
-			[]string{"Automated response is off", "set <code>security_logs.response.mode</code> to <code>recommend</code> or <code>enforce</code>", "restart Mooring"},
+			[]string{"Automated response is off", "set <code>security_logs.response.mode</code> to <code>block</code> (the default when it is not set), <code>recommend</code> or <code>enforce</code>", "restart Mooring"},
 			[]string{`name="level"`}},
 		{"paused off", siem.ResponseStatus{Mode: "enforce", Paused: "off", PausedBy: "ann", PausedAt: now.Add(-time.Hour), Effective: "off"},
 			[]string{"Paused by ann on", "Lift the pause to go back to <strong>Enforce</strong>", `name="level" value=""`, "Not available", "Sign-out responses are refused"},

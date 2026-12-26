@@ -62,6 +62,7 @@ fuzz internal/compose   FuzzInterpolateLimit
 fuzz internal/compose   FuzzDotEnvBound
 fuzz internal/safefs    FuzzPaths
 fuzz internal/cfgfile   FuzzRender
+fuzz internal/builder   FuzzDockerignore
 # Security logs: every line an app, the edge or a local user writes is hostile input.
 fuzz internal/siem/query  FuzzParse
 fuzz internal/siem/redact FuzzRedact
@@ -77,6 +78,8 @@ fuzz internal/siem/enrich FuzzOpenDB
 fuzz internal/siem/detect FuzzEvent
 fuzz internal/siem/detect FuzzPatternMine
 fuzz internal/edge        FuzzRenderBlocked
+fuzz internal/edge        FuzzRenderGuard
+fuzz internal/edge        FuzzGuardTraversal
 fuzz internal/edge        FuzzNoticeFilter
 fuzz internal/edge        FuzzCaddySums
 fuzz internal/edge        FuzzCaddySumsSigned

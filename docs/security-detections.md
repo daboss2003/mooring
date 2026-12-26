@@ -3,7 +3,7 @@
 Mooring evaluates detection rules over every [security log](./security-logs.md) event as it is
 collected. A rule that matches records a **detection**; high and critical detections are also sent
 to your [alert channels](./alerting.md). This page covers reviewing detections, tuning and
-snoozing the 49 built-in rules, writing your own rules, and the reference for rule types, the rule
+snoozing the 50 built-in rules, writing your own rules, and the reference for rule types, the rule
 pack and the alerts.
 
 Detection is on by default. Only an **owner** can see detections and change rules; every change
@@ -210,6 +210,7 @@ All built-in rules are on by default. The default responses of the rules that ha
 | `app.device_auth_failures` | Many device requests with a bad signature (device.auth_failed) from one address. | `threshold` | 20 in 10m per `ip` | medium | [T1110](https://attack.mitre.org/techniques/T1110/) |
 | `app.device_shell` | A remote shell was opened on a device (device.shell_opened). | `threshold` | 1 in 1h per `actor` | medium | [T1059](https://attack.mitre.org/techniques/T1059/) |
 | `edge.scan` | Many requests answered 404 for one address: a scanner looking for files and paths. | `threshold` | 100 in 5m per `ip` | low | [T1595.003](https://attack.mitre.org/techniques/T1595/003/) |
+| `edge.guarded_path` | Requests from one address for several different paths the edge's path guard answers with 404 (hidden files, database dumps, backups, private keys): a scanner looking for leaked files. | `distinct` | 3 `f.path` values in 10m per `ip` | low | [T1595.003](https://attack.mitre.org/techniques/T1595/003/) |
 | `edge.spamhaus_ip` | Requests through the edge from an address on the Spamhaus DROP list. | `threshold` | 1 in 1h per `ip` | low | [T1595](https://attack.mitre.org/techniques/T1595/) |
 | `edge.dshield_ip` | Requests through the edge from an address on the DShield block list. | `threshold` | 1 in 1h per `ip` | low | [T1595](https://attack.mitre.org/techniques/T1595/) |
 | `edge.error_anomaly` | Far more 5xx responses for one host name than usual. | `anomaly` | 50 and 5× usual in 10m per `f.host`; learns 3d | medium | [T1499](https://attack.mitre.org/techniques/T1499/) |
@@ -222,6 +223,16 @@ All built-in rules are on by default. The default responses of the rules that ha
 | `pattern.new_error` | An app service's (or the host's) log lines at `warn` or above fall into a template not seen before, after its learning period. | `baseline` | 1 line, reported 5m after the first; learns 7d per app service | medium | |
 | `pattern.spike` | Far more lines of a known log template in a short time than usual at that time of day on the previous days. | `baseline` | 100 lines in 10m and 5× usual per template; the template is 3d old | medium | |
 | `pattern.churn` | An app service's (or the host's) logs make new templates faster than the limits allow. | `baseline` | 1 line past the limits per app service | medium | |
+
+`edge.guarded_path` counts the requests the edge's
+[path guard](./edge-and-tls.md#path-guard) answered (`f.guard:true`). The edge marks them with
+Caddy 2.8.0 or later only; with an older Caddy the rule sees none
+([Guard answers in the logs](./edge-and-tls.md#guard-answers-in-the-logs)). An app's own `404` is
+never counted. The answers of the
+[dot-segment rule](./edge-and-tls.md#dot-segments-with-a-semicolon-or-backslash) and of targets
+that don't start with `/` count on every hostname, the dashboard hostname included, and from a
+blocked address too, except while Caddy runs its start-up configuration, where they are not
+marked.
 
 The `app.*` rules need the events described in
 [Log security events from your app](./security-logs.md#log-security-events-from-your-app), with
@@ -296,6 +307,7 @@ Threat-intelligence lists:
 | `app.device_auth_failures` | `src:app kind:device.auth_failed` |  |
 | `app.device_shell` | `src:app kind:device.shell_opened` |  |
 | `edge.scan` | `src:edge kind:http.request f.status:404` |  |
+| `edge.guarded_path` | `src:edge kind:http.request f.guard:true` |  |
 | `edge.spamhaus_ip` | `src:edge kind:http.request list:spamhaus-drop` |  |
 | `edge.dshield_ip` | `src:edge kind:http.request list:dshield` |  |
 | `edge.error_anomaly` | `src:edge kind:http.request f.status>=500` |  |

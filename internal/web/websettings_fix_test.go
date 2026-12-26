@@ -339,11 +339,11 @@ func TestWebSettingsRestoreClientIPHeaderGuard(t *testing.T) {
 // The response mode's label names exactly the values config.yaml takes.
 func TestWebSettingsResponseModeLabel(t *testing.T) {
 	label := settingsLabels["security_logs.response.mode"]
-	if label != "Automated responses (off, recommend or enforce)" {
+	if label != "Automated responses (off, recommend, block or enforce)" {
 		t.Errorf("label = %q", label)
 	}
 	w := webSetup(t, webSetOpts{})
-	for mode, ok := range map[string]bool{"off": true, "recommend": true, "enforce": true, "suggest": false, "auto": false} {
+	for mode, ok := range map[string]bool{"off": true, "recommend": true, "block": true, "enforce": true, "suggest": false, "auto": false} {
 		doc, err := config.DocumentSet(nil, "security_logs.response.mode", mode)
 		if err != nil {
 			t.Fatal(err)

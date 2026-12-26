@@ -27,7 +27,7 @@ host logs         ─┘                        │                          └
 | Enrichment | Country, city, network and threat-intelligence lists are added for each event's IP address. | [Security logs](./security-logs.md#enrichment) |
 | Store | Hourly compressed files under the data directory, searchable for 14 days. | [Security logs](./security-logs.md#storage-on-the-server) |
 | S3 archive | Each hour is uploaded encrypted to your bucket and kept for 365 days. | [Security logs](./security-logs.md#s3-archive) |
-| Detection | 49 built-in rules and your own rules run over every event. A rule that fires records a detection. | [Security detections](./security-detections.md) |
+| Detection | 50 built-in rules and your own rules run over every event. A rule that fires records a detection. | [Security detections](./security-detections.md) |
 | Incidents | Detections of the same account or address within 24 hours become one incident with a timeline, a state and one alert. | [Security incidents](./security-incidents.md) |
 | Log patterns | Log lines are grouped into templates; a new template or a spike of a known one is a detection. | [Log patterns](./security-patterns.md) |
 | Response | A rule can block an address at the edge or sign a Mooring account out, as a recommendation or automatically. | [Automated response](./security-responses.md) |
@@ -44,7 +44,8 @@ host logs         ─┘                        │                          └
 | S3 archive | off | `security_logs.archive.s3` |
 | Detection rules and incidents | on | `security_logs.detection.enabled` |
 | Log patterns | on | `security_logs.detection.patterns.enabled` |
-| Automated response | off | `security_logs.response.mode` (`recommend` or `enforce`) |
+| Automated response | `block`: automatic blocks at the edge; sign-outs wait as recommendations | `security_logs.response.mode` (`off`, `recommend`, `block` or `enforce`) |
+| Path guard: the edge answers `404` for hidden files, dumps and key files | on | `path_guard` and `path_guard_allow` on a route in `mooring.yaml` ([Path guard](./edge-and-tls.md#path-guard)) |
 | Manual blocks on the block list | available | always; needs `edge.mode: managed` |
 | Blocking on L4 listeners | off | `security_logs.blocking.l4` |
 
@@ -89,7 +90,7 @@ To change a setting:
 
 Next steps: [add the S3 archive](./security-logs.md#set-up-the-archive),
 [log security events from your app](./security-logs.md#log-security-events-from-your-app), and
-[turn on automated response](./security-responses.md#turning-it-on).
+[choose the response mode](./security-responses.md#the-response-mode).
 
 ## Resource use
 
@@ -138,7 +139,7 @@ pages; every search, export and change is recorded in Mooring's audit log.
 | Stop alerts for a known-good account or address | [Mark a false positive](./security-incidents.md#mark-a-false-positive) |
 | See new or spiking log lines | [Log patterns](./security-patterns.md) |
 | Block an address now | [Block an address by hand](./security-responses.md#block-an-address-by-hand) |
-| Have attackers blocked automatically | [Turning it on](./security-responses.md#turning-it-on) |
+| Have attackers blocked automatically, or not | [The response mode](./security-responses.md#the-response-mode) |
 | Unblock an address | [Remove a block](./security-responses.md#remove-a-block) |
 | Run Fail2Ban on the same server | [Fail2Ban](./security-responses.md#fail2ban) |
 

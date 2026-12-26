@@ -37,6 +37,7 @@ var mooringOwnAlerts = []infraRow{
 	{"caddy", "caddy_build_refresh_failed", "caddyrefresh:fail:20000"},
 	{"caddy", "edge_child_restarted", "stalerestart:caddy:42"},
 	{"caddy", "edge_child_stale", "stale:caddy:42:recent"},
+	{"edge", "edge_guard_served", "edge:guard-served"},
 	{"nginx-l4", "edge_child_restarted", "stalerestart:nginx-l4:43"},
 	{"nginx-l4", "edge_child_stale", "stale:nginx-l4:43:check"},
 	{"disk", "disk_pressure", "diskgc"},

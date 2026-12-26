@@ -51,14 +51,43 @@ func ParseNamed(raw []byte, file string) (*Config, error) {
 }
 
 // fileSetsOf reports which keys raw (a config.yaml that decodes) writes, from its node tree: a key
-// written with an empty or zero value is set too. It returns nil — every key counts as set — for a
-// file too large to examine (over yamldiag.MaxInput).
+// written with an empty or zero value is set too, except security_logs.response.mode written empty
+// (fileSetsFrom). It returns nil — every key counts as set — for a file too large to examine (over
+// yamldiag.MaxInput).
 func fileSetsOf(raw []byte) func(path string) bool {
 	ix, err := yamldiag.NewIndex(raw)
 	if err != nil {
 		return nil
 	}
-	return ix.Has
+	return fileSetsFrom(raw, ix)
+}
+
+// FileSets reports whether config.yaml (raw) sets a key, as the effective config judges it: the
+// Sources, the file phase, settings export and adopt. Every reader that tells a key config.yaml sets
+// (which then wins over the dashboard settings) from one it leaves to them uses it. nil — every key
+// counts as set — for a file too large to examine.
+func FileSets(raw []byte) func(path string) bool { return fileSetsOf(raw) }
+
+// emptyModePath is the key config.yaml written with an empty value doesn't set.
+const emptyModePath = "security_logs.response.mode"
+
+// fileSetsFrom is fileSetsOf with raw's index. Intentional (owner, v0.42.0): security_logs.response.mode
+// written empty (`mode:`, `mode: ""`, `mode: ~`) counts as unset, so the dashboard's mode applies, and
+// with none the default block; an empty mode there used to override a dashboard off with block while the
+// Responses page said "not set". Only this key: any other key written empty is still config.yaml's. A
+// file the strict decode refuses keeps the index's answer (it is refused anyway).
+func fileSetsFrom(raw []byte, ix *yamldiag.Index) func(path string) bool {
+	emptyMode := false
+	if ix.Has(emptyModePath) {
+		c := &Config{}
+		emptyMode = yamlStrict(raw, c) == nil && c.SecurityLogs.Response.Mode == ""
+	}
+	return func(path string) bool {
+		if path == emptyModePath && emptyMode {
+			return false
+		}
+		return ix.Has(path)
+	}
 }
 
 // explain turns a refusal (cause: the strict decode's error, or the validation's with its problems)

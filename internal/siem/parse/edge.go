@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/daboss2003/mooring/internal/audit"
+	"github.com/daboss2003/mooring/internal/edge"
 	"github.com/daboss2003/mooring/internal/siem"
 	"github.com/daboss2003/mooring/internal/webhookpath"
 )
@@ -40,12 +41,30 @@ type caddyAccess struct {
 	Duration  float64 `json:"duration"` // seconds
 	Size      float64 `json:"size"`
 	Status    float64 `json:"status"`
+	// Guard is the top-level edge.GuardLogField in any letter case (encoding/json's matching); only
+	// a line that has it is checked for the exact marker (guardMarked).
+	Guard json.RawMessage `json:"mooring_guard"`
+}
+
+// guardMarked reports whether an access-log line is a guard answer of the edge: its top-level key
+// edge.GuardLogField, in that letter case, is the JSON string edge.GuardLogValue.
+// Intentional: nowhere else counts. Caddy writes the top-level keys itself (log_append adds the
+// marker there); a client sets the request headers and an app the response headers (resp_headers),
+// so a header of that name, or the field nested anywhere, must never mark a request.
+func guardMarked(raw []byte) bool {
+	var top map[string]json.RawMessage
+	if json.Unmarshal(raw, &top) != nil {
+		return false
+	}
+	var v string
+	return json.Unmarshal(top[edge.GuardLogField], &v) == nil && v == edge.GuardLogValue
 }
 
 // EdgeAccess parses one Caddy access-log JSON line (logger http.log.access.*) into a
 // KindHTTPRequest event; IP is request.client_ip (the real client behind trusted proxies), else
-// remote_ip. A webhook path (webhookpath.Redact) is recorded redacted, with no query. ok is false
-// for a line that isn't an access log entry.
+// remote_ip. A webhook path (webhookpath.Redact) is recorded redacted, with no query. The edge's own
+// path-guard 404 (guardMarked) has f.guard: true; its path is kept as sent like any other. ok is
+// false for a line that isn't an access log entry.
 func EdgeAccess(raw []byte, now time.Time) (siem.Event, bool) {
 	if !bytes.Contains(raw, []byte(`"http.log.access`)) {
 		return siem.Event{}, false // Caddy's other loggers (tls, admin, …) share the pipe
@@ -92,6 +111,9 @@ func EdgeAccess(raw []byte, now time.Time) (siem.Event, bool) {
 	setNum(f, "dur_ms", a.Duration*1000)
 	setNum(f, "size", a.Size)
 	setNum(f, "bytes_read", a.BytesRead)
+	if len(a.Guard) > 0 && guardMarked(raw) {
+		f["guard"] = true
+	}
 	e.F = f
 	switch {
 	case a.Status >= 500:

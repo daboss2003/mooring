@@ -23,9 +23,42 @@ type edgeRouteView struct {
 	HSTS            bool
 	SecurityHeaders bool
 	Enabled         bool
-	PlainHTTP       bool   // redirect_http: false — http:// is served, not redirected to https://
-	LB              string // replica selection; "least_conn" when the route sets none
-	CatchAll        bool   // a namespace catch-all route (hostname is *.<apex>)
+	PlainHTTP       bool     // redirect_http: false — http:// is served, not redirected to https://
+	PathGuard       string   // the Path guard cell: "On", "Off" or "On, N paths allowed"
+	GuardAllow      []string // path_guard_allow, listed under PathGuard
+	LB              string   // replica selection; "least_conn" when the route sets none
+	CatchAll        bool     // a namespace catch-all route (hostname is *.<apex>)
+}
+
+// edgeRouteViewOf is a stored route's Routes table row.
+func edgeRouteViewOf(rt edge.Route) edgeRouteView {
+	lb := rt.LB
+	if lb == "" {
+		lb = "least_conn"
+	}
+	v := edgeRouteView{
+		ID: rt.ID(), AppID: rt.AppID, Hostname: rt.Hostname, Upstream: rt.Upstream,
+		UpstreamScheme: rt.UpstreamScheme, PathPrefix: rt.PathPrefix,
+		HSTS: rt.HSTS, SecurityHeaders: rt.SecurityHeaders, Enabled: rt.Enabled, LB: lb,
+		CatchAll: rt.CatchAll, PlainHTTP: rt.PlainHTTP,
+	}
+	v.PathGuard, v.GuardAllow = pathGuardView(rt)
+	return v
+}
+
+// pathGuardView is the Path guard cell of rt and the entries listed under it. With the guard off
+// there is nothing to list.
+func pathGuardView(rt edge.Route) (string, []string) {
+	switch n := len(rt.GuardAllow); {
+	case rt.GuardOff:
+		return "Off", nil
+	case n == 0:
+		return "On", nil
+	case n == 1:
+		return "On, 1 path allowed", rt.GuardAllow
+	default:
+		return "On, " + strconv.Itoa(n) + " paths allowed", rt.GuardAllow
+	}
 }
 
 // edgeDarkView is a catch-all the catch-all watch found serving no certificate (banner).
@@ -108,16 +141,7 @@ func (s *Server) handleEdge(w http.ResponseWriter, r *http.Request) {
 	}
 	if routes, err := s.edgeRoutes.List(); err == nil {
 		for _, rt := range routes {
-			lb := rt.LB
-			if lb == "" {
-				lb = "least_conn"
-			}
-			ev.Routes = append(ev.Routes, edgeRouteView{
-				ID: rt.ID(), AppID: rt.AppID, Hostname: rt.Hostname, Upstream: rt.Upstream,
-				UpstreamScheme: rt.UpstreamScheme, PathPrefix: rt.PathPrefix,
-				HSTS: rt.HSTS, SecurityHeaders: rt.SecurityHeaders, Enabled: rt.Enabled, LB: lb,
-				CatchAll: rt.CatchAll, PlainHTTP: rt.PlainHTTP,
-			})
+			ev.Routes = append(ev.Routes, edgeRouteViewOf(rt))
 		}
 	}
 	s.render(w, r, "edge.html", tmplData{

@@ -8,7 +8,8 @@ package config
 // names one value: a scalar leaf, a whole list (edge.base_domains, edge.trusted_proxies, the
 // security_logs lists) or a whole object (edge.dns01). A document holds a path whole or not at all.
 //
-// config.yaml wins: a path present in the file (yamldiag.Index.Has) is taken from the file and the
+// config.yaml wins: a path present in the file (FileSets: yamldiag.Index.Has, except
+// security_logs.response.mode written empty, which the file leaves unset) is taken from the file and the
 // document's value for it is ignored (shown as "overridden"); a path absent from the file is taken
 // from the document when the document has it, else from the defaults.
 

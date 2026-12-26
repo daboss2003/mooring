@@ -4,11 +4,12 @@ A [detection rule](./security-detections.md) can have a **response**: block the 
 at the edge for a time, or sign a Mooring account out of every dashboard session. Mooring records
 each response as a recommendation for an owner to apply, or applies it by itself, depending on the
 mode. Blocks are kept in the edge's **block list**, where an owner can also place blocks by hand.
-This page covers turning responses on, working with recommendations and blocks, and the reference
+This page covers the response mode, working with recommendations and blocks, and the reference
 for what is blocked, the caps, the events and the alerts.
 
-Automated response is off by default. The block list works without it, and with security logs
-off. Only an **owner** can see responses and blocks and change them.
+Automated response runs in `block` mode by default: automatic blocks are placed at the edge, and
+sign-outs wait as recommendations. The block list works without it, and with security logs off.
+Only an **owner** can see responses and blocks and change them.
 
 Before you start:
 
@@ -21,33 +22,84 @@ Before you start:
 
 ---
 
-## Turning it on
+## The response mode
 
-1. Run `sudo mooring config edit` and set `security_logs.response.mode` to `recommend` (the block
-   is in [Configuration](#configuration)).
-2. Run `sudo systemctl restart mooring`.
-3. Open **Security logs**, then the **Responses** tab (`/security/responses`). The **Automated
-   response** panel shows `Recommend` and
-   `Responses are recorded as recommendations for you to apply below.`
-4. Work with the recommendations for a while (next section). When they are the blocks and
-   sign-outs you would have made, set the mode to `enforce` and restart Mooring. The panel shows
-   `Enforce`.
+`security_logs.response.mode` sets what happens to a rule's response:
 
 | Mode | What happens to a rule's response |
 |---|---|
 | `off` | Nothing is recorded or done. At startup, every automatic block still in force is removed. |
 | `recommend` | Every response is recorded as a recommendation on the Responses page. Nothing is blocked or signed out until an owner applies it. |
-| `enforce` | Automatic responses are applied at once, within the [caps](#caps). Recommend-only responses (see [Blocks](#blocks) and [Requests sent by a browser](#requests-sent-by-a-browser)) are recorded as recommendations. |
+| `block` (default) | Automatic blocks are placed at once, within the [caps](#caps). Sign-outs, and recommend-only blocks (see [Blocks](#blocks) and [Requests sent by a browser](#requests-sent-by-a-browser)), are recorded as recommendations. |
+| `enforce` | Automatic blocks and sign-outs are applied at once, within the caps. Recommend-only blocks are recorded as recommendations. |
+
+- Without the key, the mode is `block` while detection runs. With security logs or detection off,
+  the mode is `off`.
+- In `config.yaml`, the key written empty (`mode:`, `mode: ""`, `mode: ''`, `mode: ~` or
+  `mode: null`) counts as not set: the value set in the
+  [dashboard settings](./settings.md) applies, and without one the default `block`. A named mode,
+  quoted or not, is set and wins over the dashboard value.
+- An automatic block needs Caddy 2.11 or later
+  ([Early data and the Caddy version](#early-data-and-the-caddy-version)).
+- Behind a reverse proxy or a CDN other than Cloudflare, without `edge.trusted_proxies`, every
+  request seems to come from the proxy's address. The edge rules then see the proxy as the client,
+  and an automatic block of its address answers every visitor with `403`, for up to 24 hours. Set
+  `edge.trusted_proxies` for the proxy, or set the mode to `recommend`
+  ([Behind a CDN or proxy](#behind-a-cdn-or-proxy)).
+
+To change the mode:
+
+1. Run `sudo mooring config edit` and set `security_logs.response.mode` (the block is in
+   [Configuration](#configuration)). `off` stops every response; `recommend` records each one for
+   an owner to apply.
+
+   ```yaml
+   security_logs:
+     response:
+       mode: recommend
+   ```
+
+2. Run `sudo systemctl restart mooring`.
+3. Open **Security logs**, then the **Responses** tab (`/security/responses`). The **Automated
+   response** panel shows the mode in force:
+
+   | Panel | Text |
+   |---|---|
+   | `Block` | `Automatic blocks are applied within the hourly cap. Sign-outs, and recommend-only blocks such as those for addresses an app reported, wait for you below.` |
+   | `Recommend` | `Responses are recorded as recommendations for you to apply below.` |
+   | `Enforce` | `Automatic responses are applied within the hourly caps. Recommend-only ones, such as blocks for addresses an app reported, wait for you below.` |
+   | `Off` | The first cause and where to change it, ending `, then restart Mooring.` (below). |
+
+   While the key is not set, **Configured mode** shows `Block (default)` and
+   `security_logs.response.mode not set`.
+
+   The `Off` panel names the first of these causes:
+
+   | Cause | Text |
+   |---|---|
+   | Security logs off | `Automated response is off because security logs are off (security_logs.enabled is false): nothing is collected or detected, so no block or sign-out is recommended or made. To turn it on, set security_logs.enabled to true …` |
+   | Detection off | `Automated response is off because detection is off (security_logs.detection.enabled is false): no detection is made, so no block or sign-out is recommended or made. To turn it on, set security_logs.detection.enabled to true …` |
+   | Mode `off` | `Automated response is off: security_logs.response.mode is off; detections are recorded, but no block or sign-out is recommended or made. To turn it on, set security_logs.response.mode to block (the default when it is not set), recommend or enforce …` |
+
+   The text goes on with where to change the key: `in /etc/mooring/config.yaml` when it is set
+   there, `in the dashboard settings, where it is set now (the Settings page or sudo mooring settings set KEY VALUE)`
+   when it is set there, and `in /etc/mooring/config.yaml or in the dashboard settings (…)` when
+   neither sets it. The Settings page is left out with `settings_lock: security` or `all`. It ends
+   `, then restart Mooring.` When the text names `config.yaml`, the panel shows the lines to add.
+
+To have sign-outs made automatically too, work with the sign-out recommendations for a while (next
+section). When they are the sign-outs you would have made, set the mode to `enforce` and restart
+Mooring. The panel shows `Enforce`.
 
 When it does not work:
 
 | What you see | Cause |
 |---|---|
-| The panel shows `Off` after the restart | Security logs or detection are off: the mode is then `off`. Mooring logs `config: security_logs.response.mode is <mode> but detection is off: nothing is recommended or done` (or `security logs are off`). |
-| **Automated response is not running** | It couldn't start. A `security_response` alert with the target `respond` gives the cause. |
+| The panel shows `Off` after the restart | Security logs or detection are off: the mode is then `off`. With the mode set, Mooring logs `config: security_logs.response.mode is <mode> but detection is off: nothing is recommended or done` (or `security logs are off`). |
+| **Automated response is not running**: `Automated response didn't start on this host: detections are recorded, but nothing is blocked or signed out automatically, and no recommendation is made. Mooring's startup log says why; fix the cause, then restart Mooring.` | It couldn't start. Mooring's startup log, and a `security_response` alert with the target `respond`, give the cause. |
 | `Not placed: automatic blocks need Caddy 2.11 or later` on the Blocked addresses page | See [Early data and the Caddy version](#early-data-and-the-caddy-version). |
 | No recommendation appears | No rule with a response has fired. Only the rules in [Default responses](#default-responses) have one until you [set one](#set-the-response-of-a-rule). |
-| `config: ip_allowlist contains <prefix>: every address is protected, so no automatic block can be placed` | `ip_allowlist` contains `0.0.0.0/0` or `::/0`. Every address of that family is protected, and no block of it can be placed. |
+| `config: ip_allowlist contains 0.0.0.0/0: every address is protected, so no automatic block can be placed` (or `::/0`) | `ip_allowlist` contains `0.0.0.0/0` or `::/0`. Every address of that family is protected, and no block of it can be placed. Given whenever the mode in force is not `off` (the default `block` included) and security logs and detection are on; one line, also when both are listed. Logged at each start and each reload. `sudo mooring config check` prints it as `warning: …` and exits `0` (`--errors-only` prints nothing); `sudo mooring doctor` has a `config` warning with the fix `fix it in /etc/mooring/config.yaml, then sudo systemctl restart mooring`. |
 
 ## Apply or dismiss a recommendation
 
@@ -70,6 +122,10 @@ When **Apply** does not work:
 | `The response was not applied: <reason>.` | Refused for one of the [reasons](#response-states-and-reasons). The response is set to `refused`. |
 | `The response was not applied. Mooring's log has the details.` | The block list or the sessions couldn't be written, or the action was done and its record couldn't be written. Mooring's log says which (`the block WAS placed`, `the account WAS signed out`). |
 
+- Each response has a badge, `Automatic` or `Recommend only`. `Recommend only` marks a response
+  Mooring never applies by itself: a [recommend-only block](#blocks), and in `block` mode a
+  sign-out, also while responses are paused. Such a sign-out's `siem.response` event has
+  `automatic: false`. In `recommend` mode every response waits for an owner, whatever its badge.
 - A recommendation whose **Apply** failed stays `recommended` and can be applied again.
 - When the action was done and only the record failed, the event, the timeline entry and the
   sign-out's alert are written, and the record is written at the next **Apply** or **Dismiss** of
@@ -93,8 +149,8 @@ configured mode, and it is kept across a restart.
 
 | Button | Shown in mode | Effect | Page shows |
 |---|---|---|---|
-| **Pause to recommend only** | `enforce` | Responses are recorded as recommendations only. | `Paused: responses are recorded as recommendations only.` |
-| **Pause all responses** | `recommend`, `enforce` | No response is recorded or done, and every automatic block is removed now. | `Paused: no responses are made, and every automatic block was removed.` |
+| **Pause to recommend only** | `block`, `enforce` | Responses are recorded as recommendations only. | `Paused: responses are recorded as recommendations only.` |
+| **Pause all responses** | `recommend`, `block`, `enforce` | No response is recorded or done, and every automatic block is removed now. | `Paused: no responses are made, and every automatic block was removed.` |
 | **Lift the pause** | while paused | Back to the configured mode. | `Pause lifted: responses follow security_logs.response.mode again.` |
 
 When the automatic blocks can't be removed, the pause is in force all the same. The page says
@@ -167,6 +223,8 @@ A refused block shows `The block was refused:` and the reason; the codes are in
 - A response that the rule's query no longer allows is shown with `(not available for this rule)`
   and is never applied.
 - What a rule can have is in [Blocks](#blocks) and [Sign-outs](#sign-outs).
+- Under **Automated response** the page says what each mode does with the rule's detections:
+  `What Mooring does about this rule's detections, by security_logs.response.mode: block (the default) makes a block and records a sign-out for you to apply on the Responses page; enforce makes both; recommend records both for you to apply.`
 
 ## Which detections get a response
 
@@ -249,14 +307,15 @@ password, two-factor setting, role and API tokens are not changed, and no accoun
   account there: a sign-out ends the sessions of all of them.
 - An account name that is not plain text on one line, of at most 256 bytes, is refused
   (`invalid_target`).
-- A sign-out is automatic in `enforce` and a recommendation in `recommend`. Each applied sign-out
-  sends a `critical` [`security_response` alert](#alerts).
+- A sign-out is automatic in `enforce`, and a recommendation in `recommend` and `block`. Each
+  applied sign-out sends a `critical` [`security_response` alert](#alerts).
 
 ### Default responses
 
 | Rule | Response |
 |---|---|
 | `edge.scan` | Block for 1 hour |
+| `edge.guarded_path` | Block for 24 hours |
 | `edge.spamhaus_ip` | Block for 24 hours |
 | `edge.dshield_ip` | Block for 24 hours |
 | `mooring.login_success_after_failures` | Sign out the account that signed in |
@@ -265,7 +324,8 @@ password, two-factor setting, role and API tokens are not changed, and no accoun
 | `mooring.login_travel` | Sign out |
 | `baseline.signin_unusual` | Sign out (Mooring users only) |
 
-Every other built-in rule has no response. The defaults do nothing while the mode is `off`.
+Every other built-in rule has no response. The defaults do nothing while the mode is `off`. In
+`block` mode the sign-outs are recommendations.
 
 ## Caps
 
@@ -410,7 +470,10 @@ check.
 
 ## What a blocked client gets
 
-Every HTTP and HTTPS request through the edge from a blocked address is answered:
+A request from a blocked address whose path has a `.` or `..` segment followed by `;` or `\`, or
+whose target doesn't start with `/`, gets the path guard's `404`
+([Dot segments with a semicolon or backslash](./edge-and-tls.md#dot-segments-with-a-semicolon-or-backslash)).
+Every other HTTP and HTTPS request through the edge from a blocked address is answered:
 
 ```
 HTTP/1.1 403 Forbidden
@@ -422,33 +485,69 @@ Cache-Control: no-store
 
 - The block applies to every app route, catch-all routes and unknown host names included. The
   response names no rule and no reason.
-- The dashboard's route comes first and admits only `ip_allowlist` addresses, which are never
-  blocked.
+- The dashboard's route comes before the block list and admits only `ip_allowlist` addresses,
+  which are never blocked.
+- The path guard's `404` for such a request is marked in the access log with Caddy 2.8.0 or later,
+  and counts for `edge.guarded_path`, whose block request can place the block again or extend it
+  ([Automatic blocks](#automatic-blocks)).
 - ACME HTTP-01 challenges are answered before any route.
 - Blocked requests are in the security logs (`src:edge f.status:403`). They are not counted in the
   edge metrics that drive auto-scaling and are not written to the [route error log](./errors.md).
 
 ## Early data and the Caddy version
 
-With `security_logs.response.mode` `recommend` or `enforce`, the edge refuses HTTP/3 0-RTT (early
-data), as it does with `edge.trusted_proxies`: in early data the client's address is not verified
-yet. HTTP/3 itself stays on. After Mooring starts, the edge serves HTTP/1.1 and HTTP/2 only until
-it has applied the config with the app routes.
+With any mode other than `off` (the default `block` included), the edge refuses HTTP/3 0-RTT
+(early data), as it does with `edge.trusted_proxies`: in early data the client's address is not
+verified yet.
 
 Refusing early data needs Caddy 2.11 or later. With the mode not `off`, Mooring reads the running
-Caddy's version at startup:
+Caddy's version at startup and at every start of the Caddy process. Automatic blocks follow the
+binary that runs, without a restart of Mooring:
 
 - 2.11 or later: automatic blocks are placed.
 - Older, or the version can't be read, and no `edge.trusted_proxies`: automatic blocks are refused
-  (`old_caddy`) and recorded as refused responses. Mooring logs a warning at startup.
-  Recommendations, manual blocks and sign-outs still work.
-- With mode `off` and no `edge.trusted_proxies`, the edge doesn't refuse early data. The Blocked
-  addresses page shows the automatic blocks as `Not placed`, with the reason.
+  (`old_caddy`) and recorded as refused responses. Recommendations, manual blocks and sign-outs
+  still work. When Caddy falls back to an older binary, such as the system `caddy`, automatic
+  blocks stop, and they start again when a 2.11 or later build runs.
+- With mode `off` and no `edge.trusted_proxies`, the edge doesn't refuse early data.
+
+Mooring logs each change once:
+
+| Level | Message |
+|---|---|
+| `WARN`, with `why` | `automated response: automatic blocks are refused until the edge can refuse QUIC 0-RTT` |
+| `INFO` | `automated response: automatic blocks are made again; the edge refuses QUIC 0-RTT` |
+
+The Blocked addresses page shows the automatic blocks as `Not placed: <reason>`:
+
+| Reason | When |
+|---|---|
+| `the running Caddy is <version>, older than 2.11.0; run sudo mooring setup to upgrade it` | The running Caddy is older than 2.11. |
+| `the running Caddy's version couldn't be read: …` | `caddy version` failed. |
+| `the running Caddy's version hasn't been read yet` | Caddy has started on a file whose version Mooring is still reading. A block refused in that moment is not made again once the version is read. |
+| `the edge doesn't refuse QUIC 0-RTT while automated response is off (security_logs.response.mode)` | The mode is `off`. |
+| `Mooring doesn't run the edge on this host: …` | `edge.mode: external`, or the managed edge doesn't run on this host (the start log has `managed edge not owned on this host`). |
+
+HTTP/3 with the mode not `off`:
+
+- From each start of Caddy, on any Caddy version, the edge serves HTTP/1.1 and HTTP/2 only. HTTP/3
+  opens when Mooring has read the running Caddy's version and applied the config again.
+- When Caddy starts on a file whose version Mooring hasn't read before, the app routes are applied
+  at once, without HTTP/3 and the 0-RTT setting, then again once the version is read.
+- When the version can't be read, HTTP/3 stays off until a later start of Caddy reads it. The
+  lines `automated response: automatic blocks are refused until the edge can refuse QUIC 0-RTT`
+  and `edge: path-guard answers are not marked in the access log, …` then have
+  `http3="off until the next Caddy launch reads its version"`.
 
 To fix an old Caddy:
 
-1. Run `sudo mooring doctor`. Its `caddy` check fails, naming `security_logs.response`.
-2. Run `sudo mooring setup`, which upgrades Caddy (see [Edge and TLS](./edge-and-tls.md)).
+1. Run `sudo mooring doctor`. With the mode set to `recommend`, `block` or `enforce`, its `caddy`
+   check fails, naming
+   `security_logs.response`. With the default mode it warns:
+   `! caddy  v<version> at <path> is older than 2.11.0 — automatic blocks are refused until the edge runs Caddy 2.11.0 or newer (security_logs.response.mode is block by default)`.
+2. Run `sudo mooring setup --yes`. It upgrades the system Caddy; when that is still older than
+   2.11, it installs a current build as `<data_dir>/bin/caddy`, also with the default mode
+   ([The Caddy build with the DNS plugin](./edge-certificates.md#the-caddy-build-with-the-dns-plugin)).
 3. Run `sudo systemctl restart mooring`.
 
 ## Behind a CDN or proxy
@@ -460,8 +559,14 @@ To fix an old Caddy:
 - With `edge.trusted_proxies` (see
   [Proxies and load balancing](./edge-proxies-and-load-balancing.md)), detections and blocks use
   the client address the trusted proxy reports, and the proxies' own addresses are never blocked.
-- A proxy or load balancer other than Cloudflare isn't known to Mooring: list its addresses in
-  `edge.trusted_proxies`, or in `security_logs.blocking.never_block`.
+- A proxy or load balancer other than Cloudflare isn't known to Mooring. Without
+  `edge.trusted_proxies`, the tripwire (`edge.guarded_path`) and the other edge rules see the
+  proxy as the client of every request, and the default `block` mode blocks the proxy's address:
+  every visitor who arrives through it gets `403` for up to 24 hours. Set `edge.trusted_proxies`
+  for the proxy (and `edge.client_ip_header` when it reports the client in another header than
+  `X-Forwarded-For`), or set `security_logs.response.mode: recommend`. Listing its addresses in
+  `security_logs.blocking.never_block` stops the blocks, and the rules still see the proxy as the
+  client.
 
 ## L4 listeners
 
@@ -602,13 +707,13 @@ alert has the target `blocklist`. A `security_response` alert has the target `se
 
 ## Configuration
 
-The keys this page documents, in `/etc/mooring/config.yaml`, with `mode` set to `recommend` and
-two example `never_block` entries. The other values are the defaults.
+The keys this page documents, in `/etc/mooring/config.yaml`, with the default mode and two example
+`never_block` entries. The other values are the defaults.
 
 ```yaml
 security_logs:
   response:
-    mode: recommend                   # off (default), recommend or enforce
+    mode: block                       # off, recommend, block (the default when unset) or enforce
     max_blocks_per_hour: 60
     max_revokes_per_hour: 3
     max_block_duration: 24h
@@ -623,7 +728,7 @@ security_logs:
 
 | Key | Default | Range | Meaning |
 |---|---|---|---|
-| `security_logs.response.mode` | `off` | `off`, `recommend`, `enforce` | See [Turning it on](#turning-it-on). Any other value refuses startup. |
+| `security_logs.response.mode` | `block` | `off`, `recommend`, `block`, `enforce` | See [The response mode](#the-response-mode). Any other value refuses startup. Unset is `block` while detection runs; written empty (`mode:`, `mode: ""`, `mode: ~`) counts as unset. |
 | `security_logs.response.max_blocks_per_hour` | `60` | `1`–`1000` | Automatic blocks placed in an hour. |
 | `security_logs.response.max_revokes_per_hour` | `3` | `1`–`100` | Automatic sign-outs in an hour. |
 | `security_logs.response.max_block_duration` | `24h` | `1h`–`7d` | The longest automatic block, also for repeats. |

@@ -1311,7 +1311,8 @@ type cliSettingsSession struct {
 	path  string
 	raw   []byte
 	file  *config.Config
-	ix    *yamldiag.Index // nil: config.yaml can't be examined, and every key counts as set in it
+	ix    *yamldiag.Index        // nil: config.yaml can't be examined, and every key counts as set in it
+	has   func(path string) bool // config.FileSets of raw: which keys config.yaml sets (nil with ix)
 	store *settingsstore.Store
 	// prev is encryption_key_previous as configured (nil: not set), and sigPrev the key the store was
 	// given besides encryption_key (signaturePrevious): nil while prev is declared leaked.
@@ -1341,10 +1342,10 @@ func (s *cliSettingsSession) tamperedRefusal(leakedID int64) error {
 
 // fileSets reports whether config.yaml sets path, and on which line (0: unknown).
 func (s *cliSettingsSession) fileSets(path string) (int, bool) {
-	if s.ix == nil {
+	if s.ix == nil || s.has == nil {
 		return 0, true
 	}
-	if !s.ix.Has(path) {
+	if !s.has(path) {
 		return 0, false
 	}
 	pos, _ := s.ix.Pos(path)
@@ -1420,7 +1421,7 @@ func cliSettingsWrite(ctx context.Context, a *cliSettingsArgs, w cliSettingsOut,
 	}
 	s := &cliSettingsSession{path: a.config, raw: raw, file: file}
 	if ix, ierr := yamldiag.NewIndex(raw); ierr == nil {
-		s.ix = ix
+		s.ix, s.has = ix, config.FileSets(raw)
 	}
 	if _, src, ferr := config.Effective(raw, nil, a.config); ferr != nil {
 		s.fileRefused, s.missing = true, settingsMissingKeys(ferr, src)

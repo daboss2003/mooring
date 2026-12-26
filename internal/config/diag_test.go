@@ -34,16 +34,19 @@ edge:
 // corpusVerdictChanges are the corpus files whose verdict changed on purpose, by index in
 // testdata/accept_reject_corpus.json: the new verdict and why. v0.37.0 (dashboard settings): the
 // file phase leaves to the effective config a Movable key config.yaml doesn't set and the rules that
-// need one (effective.go); Effective with no settings still refuses each of these.
+// need one (effective.go); Effective with no settings still refuses each of these. v0.42.0: a newly
+// allowed value (newValue), which Effective accepts too.
 var corpusVerdictChanges = map[int]struct {
-	accept bool
-	why    string
+	accept   bool
+	why      string
+	newValue bool
 }{
-	3:  {true, "edge.acme_email missing: a required Movable key the dashboard settings may set"},
-	6:  {true, "edge.acme_email and edge.acme_ca missing: required Movable keys the dashboard settings may set"},
-	27: {true, "edge.catch_all without edge.dns01: the file doesn't set edge.dns01, the dashboard settings may"},
-	46: {true, "edge.client_ip_header without edge.trusted_proxies: the file doesn't set edge.trusted_proxies, the dashboard settings may"},
-	77: {true, "admin.subdomain without edge.base_domain: the file doesn't set edge.base_domain, the dashboard settings may"},
+	3:   {true, "edge.acme_email missing: a required Movable key the dashboard settings may set", false},
+	6:   {true, "edge.acme_email and edge.acme_ca missing: required Movable keys the dashboard settings may set", false},
+	27:  {true, "edge.catch_all without edge.dns01: the file doesn't set edge.dns01, the dashboard settings may", false},
+	46:  {true, "edge.client_ip_header without edge.trusted_proxies: the file doesn't set edge.trusted_proxies, the dashboard settings may", false},
+	77:  {true, "admin.subdomain without edge.base_domain: the file doesn't set edge.base_domain, the dashboard settings may", false},
+	303: {true, "security_logs.response.mode: block, a mode since v0.42.0", true},
 }
 
 // The loader is the root-of-trust gate: readable errors must not move one file across the
@@ -82,8 +85,8 @@ func TestParseAcceptRejectUnchanged(t *testing.T) {
 		want := c.Accept
 		if ch, ok := corpusVerdictChanges[i]; ok {
 			want = ch.accept
-			if _, _, eerr := Effective([]byte(y), nil, "config.yaml"); eerr == nil {
-				t.Errorf("corpus %d (%s): Effective with no settings accepts it", i, ch.why)
+			if _, _, eerr := Effective([]byte(y), nil, "config.yaml"); (eerr == nil) != ch.newValue {
+				t.Errorf("corpus %d (%s): Effective with no settings: accept = %v, want %v (err: %v)", i, ch.why, eerr == nil, ch.newValue, eerr)
 			}
 		}
 		if (err == nil) != want {
@@ -161,7 +164,7 @@ func TestProblemsCarryKeyPaths(t *testing.T) {
 		{"server:\n  service_log_max_lines: 5\n", "server.service_log_max_lines", "must be between"},
 		{"backups:\n  enabled: true\n  s3:\n    bucket: b\n    region: r\n    endpoint: e\n", "backups.s3", "requires access_key_id"},
 		{"backups:\n  enabled: true\n  s3:\n    region: r\n    endpoint: e\n    access_key_id: a\n    secret_access_key: s\n", "backups.s3.bucket", "bucket is required"},
-		{"security_logs:\n  response:\n    mode: block\n", "security_logs.response.mode", "use off, recommend or enforce"},
+		{"security_logs:\n  response:\n    mode: blocks\n", "security_logs.response.mode", "use off, recommend, block or enforce"},
 		{"security_logs:\n  blocking:\n    never_block: [\"10.0.0.0/8\", nope]\n", "security_logs.blocking.never_block[1]", "must be an IP address or a CIDR"},
 		{"security_logs:\n  pii:\n    drop_fields: [ok, \"bad name\"]\n", "security_logs.pii.drop_fields[1]", "use letters"},
 		{"security_logs:\n  host_logs:\n    auth_log: rel/auth.log\n", "security_logs.host_logs.auth_log", "absolute path"},

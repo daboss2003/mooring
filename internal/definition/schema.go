@@ -17,11 +17,13 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/daboss2003/mooring/internal/builder"
 	"github.com/daboss2003/mooring/internal/config"
 	"github.com/daboss2003/mooring/internal/edge"
 	"github.com/daboss2003/mooring/internal/ops"
@@ -752,11 +754,60 @@ type Route struct {
 	UpstreamScheme string `yaml:"upstream_scheme,omitempty"` // "" (=http) | http | https — how the edge dials the upstream
 	CA             string `yaml:"ca,omitempty"`              // "" = default issuer; else a named CA from config.yaml edge.cas
 	LB             string `yaml:"lb,omitempty"`              // copy selection when scaled: "" (=least_conn) | least_conn | round_robin | ip_hash | cookie
+	// PathGuard: absent (nil) or true = the edge answers 404 for guarded paths (hidden files, dumps,
+	// backups, key names, definition files) on this route before the app sees them; false = no guard.
+	// A pointer because the default is true. Read it through GuardsPaths.
+	PathGuard *bool `yaml:"path_guard,omitempty"`
+	// PathGuardAllow lists paths the guard lets through on this route: exact paths or "/prefix/*",
+	// checked by edge.ValidateGuardAllow. An empty list is the same as none. Refused together with
+	// path_guard: false.
+	PathGuardAllow []string `yaml:"path_guard_allow,omitempty"`
 }
 
 // RedirectsHTTP reports whether the edge redirects this route's http:// requests to https://: true
 // unless the file says redirect_http: false.
 func (r Route) RedirectsHTTP() bool { return r.RedirectHTTP == nil || *r.RedirectHTTP }
+
+// GuardsPaths reports whether the edge's path guard covers this route: true unless the file says
+// path_guard: false.
+func (r Route) GuardsPaths() bool { return r.PathGuard == nil || *r.PathGuard }
+
+// GuardAllowList is a copy of the route's path_guard_allow entries, nil when there are none.
+func (r Route) GuardAllowList() []string {
+	if len(r.PathGuardAllow) == 0 {
+		return nil
+	}
+	return slices.Clone(r.PathGuardAllow)
+}
+
+// validatePathGuard checks the route at entry: path_guard_allow is refused with path_guard: false,
+// and its entries are checked by edge.ValidateGuardAllow against the route's path_prefix.
+func validatePathGuard(entry string, r Route) error {
+	if len(r.PathGuardAllow) == 0 {
+		return nil
+	}
+	id := r.Hostname
+	if id == "" {
+		id = r.Subdomain
+	}
+	key := entry + ".path_guard_allow"
+	if !r.GuardsPaths() {
+		return atf(key, "edge route %q: path_guard_allow can't be used with path_guard: false — the guard is off for the whole route; remove one of them", id)
+	}
+	err := edge.ValidateGuardAllow(r.PathPrefix, r.PathGuardAllow)
+	if err == nil {
+		return nil
+	}
+	// Shown at the entry that is refused on its own with the same reason; a list refused only as a
+	// whole (too many entries) is shown at the key.
+	for j, a := range r.PathGuardAllow {
+		if one := edge.ValidateGuardAllow(r.PathPrefix, []string{a}); one != nil && one.Error() == err.Error() {
+			key = fmt.Sprintf("%s[%d]", key, j)
+			break
+		}
+	}
+	return atf(key, "edge route %q: %w", id, err)
+}
 
 // Scaling is the opt-in auto-scaling policy (§8A) for one service.
 type Scaling struct {
@@ -1925,6 +1976,14 @@ func (s *Spec) validateNewInput() error {
 	for _, name := range s.serviceNames() {
 		svc := s.Compose.Services[name]
 		at := servicePath(name)
+		// The builder refuses them too, for a definition stored before this rule (builder.Generate).
+		if b := svc.Build; b != nil {
+			for _, p := range [...][2]string{{"dir", b.Dir}, {"output", b.Output}} {
+				if why := builder.BuildPathProblem("build."+p[0], p[1]); why != "" {
+					return atf(at+".build."+p[0], "service %q %s", name, why)
+				}
+			}
+		}
 		for i, v := range svc.Volumes {
 			key := fmt.Sprintf("%s.volumes[%d]", at, i)
 			if mountPathTooLong(v.Target) {
@@ -1991,6 +2050,13 @@ func (s *Spec) validateNewInput() error {
 	// refuses it at its next deploy or edit (checkRoutes).
 	if err := s.DuplicateRoute(); err != nil {
 		return err
+	}
+	// Here, not in validateEdge: a stored definition must stay readable if what path_guard_allow
+	// accepts ever narrows; the edge refuses such a route at its next deploy or edit (checkRoutes).
+	for i, r := range s.Edge.Routes {
+		if err := validatePathGuard(fmt.Sprintf("spec.edge.routes[%d]", i), r); err != nil {
+			return err
+		}
 	}
 	// A negative per-copy reservation would wrap around in the scaler's capacity math (which now saturates).
 	for i, sc := range s.Scaling {

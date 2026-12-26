@@ -459,7 +459,7 @@ deployed 4c1e9a7b2d10</code></pre>
         <div><dt>Roles</dt><dd>Owner, deployer and viewer. Deleting an app asks for the password again, and the 2FA code when one is set.</dd></div>
         <div><dt>Containers</dt><dd>Generated services run without the NET_RAW capability unless a service opts in. Images built for node, python, go, ruby and generic run as a non-root user by default.</dd></div>
         <div><dt>Encryption</dt><dd>Secrets, env history and backups are encrypted with AES-256-GCM under your master key.</dd></div>
-        <div><dt>Security logs</dt><dd>Logs from the edge, the apps, Mooring and the server, with secrets and personal data redacted. 49 built-in detection rules plus your own, incidents, and optional responses such as blocking an address at the edge.</dd></div>
+        <div><dt>Security logs</dt><dd>Logs from the edge, the apps, Mooring and the server, with secrets and personal data redacted. 50 built-in detection rules plus your own, incidents, and automatic blocks at the edge for addresses that probe or scan.</dd></div>
         <div><dt>Vulnerability scans</dt><dd>Trivy scans app images, build checkouts and the server's packages, and alerts on High and Critical findings. Mooring also checks its own version against security advisories.</dd></div>
         <div><dt>Signed releases</dt><dd>A signed APT repository and signed checksums for every release.</dd></div>
       </dl>

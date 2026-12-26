@@ -49,7 +49,7 @@ func TestRenderNoDNS01Unchanged(t *testing.T) {
 		{Hostname: "api.mooring.example.com", Upstream: "api:3000", UpstreamScheme: "http", Enabled: true},
 	}, nil)
 	s := string(out)
-	if strings.Contains(s, "*.") || strings.Contains(s, "challenges") {
+	if strings.Contains(s, `"*.`) || strings.Contains(s, "challenges") { // a wildcard name, not a "*." in a pattern
 		t.Errorf("no DNS-01 configured → no wildcard/DNS challenge:\n%s", s)
 	}
 	if !strings.Contains(s, `"api.mooring.example.com"`) {

@@ -44,6 +44,7 @@ type settingsState struct {
 	fileRaw  []byte
 	fileCfg  *config.Config // config.yaml alone; nil when it doesn't load
 	fileIx   *yamldiag.Index
+	fileHas  func(path string) bool // config.FileSets of fileRaw: which keys config.yaml sets
 	latest   *settingsstore.Version // nil: no version stored
 	tampered bool
 	leaked   bool // with tampered: the newest version is signed with a key declared leaked
@@ -89,6 +90,7 @@ func (s *Server) settingsLoadWith(ctx context.Context, leak *settingsLeakProbe) 
 		} else {
 			st.fileCfg, st.fileRaw = fc, raw
 			st.fileIx, _ = yamldiag.NewIndex(raw)
+			st.fileHas = config.FileSets(raw)
 		}
 	}
 	if s.settings.Store != nil {
@@ -217,7 +219,7 @@ func (st *settingsState) fileSets(path string) bool {
 	if src, ok := st.src[path]; ok && src.Kind == config.SourceFile {
 		return true
 	}
-	return st.fileIx != nil && st.fileIx.Has(path)
+	return st.fileIx != nil && (st.fileHas == nil || st.fileHas(path))
 }
 
 // settingsDashboardSub is admin.subdomain: set, a base_domain change moves the dashboard.

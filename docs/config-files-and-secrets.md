@@ -338,7 +338,10 @@ mooring.yaml:11:21: service "web" volume source "data/${WHERE}" contains $, whic
 ### The `.env` file in the app's directory
 
 A `.env` file committed to the repository is written into the app's directory at each deploy, like
-any other file.
+any other file. The edge answers `404` for `/.env` on every route
+([Path guard](./edge-and-tls.md#path-guard)), and a deploy of a `static` service without a build
+step warns when it serves one
+([Static files served as committed](./app-guide.md#static-files-served-as-committed)).
 
 - Mooring reads it and adds the stored values; a stored value replaces a `.env` key of the same
   name. The compose file is checked with the result. When the app has stored values, Mooring's
@@ -486,9 +489,9 @@ Mooring refuses a value that looks like a credential when it is stored as a non-
 | `.env` import (dashboard and CLI) | The value is stored as a secret. |
 | Config files of an app created before `mooring.yaml` config files existed | The template is refused. |
 
-It looks for PEM private keys, AWS, GitHub, Slack and Stripe token prefixes, JWTs, URLs with
-`user:password@`, and runs of 32 or more letters and digits of mixed kinds. Literals and templates
-in `mooring.yaml` are not checked: do not put a secret value in the file.
+It looks for private keys (PEM, PGP and SSH2), AWS, GitHub, Slack and Stripe token prefixes,
+JWTs, URLs with `user:password@`, and runs of 32 or more letters and digits of mixed kinds.
+Literals and templates in `mooring.yaml` are not checked: do not put a secret value in the file.
 
 Stored variables whose values look like credentials are listed above the **Variables**
 table: `These variables look like secrets but are stored as plain values, shown in clear on this page: KEY, …. Set each one again under Secrets with the same key; that replaces the plain variable.`

@@ -96,7 +96,7 @@ data_dir: "/var/lib/mooring"
 #       max_cpu_percent: 5            # the pattern miner's share of one CPU core (1–25)
 #       exclude_apps: []              # app slugs whose log lines are not mined
 #   response:
-#     mode: "off"                     # "recommend": record what would be done; "enforce": do it
+#     # mode: block                   # off, recommend, block (the default when unset) or enforce
 #     max_blocks_per_hour: 60         # automatic blocks an hour (1–1000)
 #     max_revokes_per_hour: 3         # automatic sign-outs an hour (1–100)
 #     max_block_duration: 24h         # the longest automatic block a repeat reaches (1h–7d)

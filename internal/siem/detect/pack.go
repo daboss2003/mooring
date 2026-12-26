@@ -272,6 +272,13 @@ var pack = []packRule{
 		Query: "src:edge kind:http.request f.status:404", GroupBy: "ip", Count: 100, Window: 5 * minute,
 		Response: blockFor(hour)},
 		packInfo{noun: "requests answered 404"}},
+	{siem.Rule{ID: "edge.guarded_path", Name: "Requests for guarded paths",
+		Description: "Requests from one address for several different paths the edge's path guard answers with 404 " +
+			"(hidden files, database dumps, backups, private keys): a scanner looking for leaked files.",
+		Type: siem.RuleDistinct, Severity: siem.SevLow, MITRE: []string{"T1595.003"},
+		Query: "src:edge kind:http.request f.guard:true", GroupBy: "ip", Field: "f.path", Count: 3, Window: 10 * minute,
+		Response: blockFor(day)},
+		packInfo{noun: "requests for guarded paths", fieldNoun: "guarded paths"}},
 	{siem.Rule{ID: "edge.spamhaus_ip", Name: "Requests from a Spamhaus DROP address",
 		Description: "Requests through the edge from an address on the Spamhaus DROP list.",
 		Type:        siem.RuleThreshold, Severity: siem.SevLow, MITRE: []string{"T1595"},

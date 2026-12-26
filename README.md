@@ -148,6 +148,12 @@ Reference: [docs/cli.md](./docs/cli.md).
 - Secrets are stored encrypted with the master key in `config.yaml`.
 - The service runs as an unprivileged user and does not start with a config file it refuses.
 - A deploy is started by an operator, unless auto-deploy is turned on for the app.
+- The edge answers `404` for hidden files, database dumps, backups and key files on every app
+  route, before the app sees the request.
+- An address that probes for such files, or scans for other paths, is blocked at the edge by
+  default (`security_logs.response.mode: block`).
+- A deploy warns when a static site serves `.env` files, SQL dumps or private keys from the
+  repository.
 
 The threat model and its limits are in [docs/security.md](./docs/security.md). Report a
 vulnerability privately, as described in [CONTRIBUTING.md](./CONTRIBUTING.md), not in a public

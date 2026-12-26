@@ -313,7 +313,8 @@ func (s *Server) writeGeneratedDockerfiles(ctx context.Context, repo *git.Repo, 
 		// Auto-detection (language: auto) reads the files in the service's build dir
 		// (the repo root when build.dir is unset), so a Go service in a subdir of a
 		// Node repo detects correctly.
-		dockerfile, err := builder.Generate(buildSpecFor(name, svc), filesInDir(files, svc.Build.Dir))
+		spec, detect := buildSpecFor(name, svc), filesInDir(files, svc.Build.Dir)
+		dockerfile, err := builder.Generate(spec, detect)
 		if err != nil {
 			return nil, fmt.Errorf("service %q: %w", name, err)
 		}
@@ -337,11 +338,90 @@ func (s *Server) writeGeneratedDockerfiles(ctx context.Context, repo *git.Repo, 
 		}
 		wrote[filepath.Base(dest)], wrote[filepath.Base(dest)+".dockerignore"] = true, true
 		onLine("generated Dockerfile for " + name)
+		if builder.ServesDirAsIs(spec, detect) {
+			s.warnServedRepoFiles(ctx, repo, sha, def.Metadata.Slug, name, spec.Dir, ignore, onLine)
+		}
 	}
 	if err := removeStaleDockerfiles(rd, wrote, onLine); err != nil {
 		return nil, err
 	}
 	return nonrootSvcs, nil
+}
+
+// servedFilesWait bounds warnServedRepoFiles (its listing and reads of the commit's files). A var for tests.
+var servedFilesWait = 10 * time.Second
+
+// servedFilesChecked, when set (tests only), gives the context warnServedRepoFiles checks the files with once it
+// has listed them.
+var servedFilesChecked func(ctx context.Context) context.Context
+
+// warnServedRepoFiles writes the deploy's warning about the committed files a static service with no build step
+// serves as they are (builder.ExposedFiles: .env files, SQL dumps, private keys), judged with ignore, the
+// .dockerignore its build reads. It lists the files under build.dir (dir) itself. An ignore file past the limits
+// the check applies one within makes the warning name every such file (builder.UncheckedExposureWarning), and a
+// check that did not cover every file (the time bound, the files git did not list, the key files not read) says it
+// is incomplete (builder.IncompleteExposureWarning). It never fails the deploy: when the check can't tell (git
+// failing, an ignore file Docker refuses too, the deploy itself ending) there is no warning.
+func (s *Server) warnServedRepoFiles(ctx context.Context, repo *git.Repo, sha, slug, service, dir string, ignore []byte, onLine func(string)) {
+	defer func() {
+		// Intentional: a warning never fails the deploy, a panic in the check included.
+		if rec := recover(); rec != nil {
+			s.logDeployPanic("served files warning", slug, rec, "service", service)
+		}
+	}()
+	deploy := ctx
+	ctx, cancel := context.WithTimeout(ctx, servedFilesWait)
+	defer cancel()
+	folder := builder.ServedFolder(dir)
+	files, cut, err := repo.LsFilesIn(ctx, sha, folder)
+	if err == nil && len(files) == 0 && folder != "" {
+		if repo.FileExists(ctx, sha, folder) {
+			files = []string{folder} // build.dir names a file: COPY serves that file
+		} else if ctx.Err() != nil {
+			err = ctx.Err() // FileExists says false on any error: a lookup the bound cut off is not "no file"
+		}
+	}
+	var e builder.Exposure
+	if err == nil {
+		if servedFilesChecked != nil {
+			ctx = servedFilesChecked(ctx)
+		}
+		e, err = builder.ExposedFiles(ctx, dir, files, ignore, func(rel string) ([]byte, error) {
+			return repo.CatFile(ctx, sha, rel)
+		})
+	}
+	incomplete := e.Incomplete
+	switch {
+	case err != nil && errors.Is(err, context.DeadlineExceeded) && deploy.Err() == nil:
+		// Intentional: the listing too. A check its own bound cut off says so, with what it found by then; only a
+		// git failure (any other error) leaves the warning out.
+		incomplete = append(incomplete, "it ran out of time")
+	case err != nil:
+		if s.log != nil {
+			s.log.Debug("served files warning skipped", "project", slug, "service", service, "err", err)
+		}
+		return
+	}
+	if cut {
+		// len(files), not LsFilesCap: git's 8 MiB output limit cuts a list of long names sooner.
+		why := fmt.Sprintf("it looks at the first %d of the repository's files only", len(files))
+		if folder != "" {
+			why = fmt.Sprintf("it looks at the first %d of the files in %q only", len(files), folder)
+		}
+		incomplete = append([]string{why}, incomplete...)
+	}
+	var line string
+	switch {
+	case len(incomplete) > 0:
+		line = builder.IncompleteExposureWarning(service, e.Paths, e.Unchecked, incomplete)
+	case e.Unchecked != "":
+		line = builder.UncheckedExposureWarning(service, e.Paths, e.Unchecked)
+	default:
+		line = builder.ExposureWarning(service, e.Paths)
+	}
+	if line != "" {
+		onLine(line)
+	}
 }
 
 // removeStaleDockerfiles removes every .mooring/Dockerfile.* not in keep (the Dockerfiles and ignore files
@@ -1895,7 +1975,7 @@ func findCaddyLeaf(root, host string) (crt, key string, ok bool) {
 }
 
 func isRegularFile(p string) bool {
-	fi, err := os.Lstat(p)
+	fi, err := os.Lstat(p) // #nosec G703 -- p is the edge's cert store root + a cert binding hostname (validateCertBinding: hostname grammar, no "/" or "..")
 	return err == nil && fi.Mode().IsRegular()
 }
 

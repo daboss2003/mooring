@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"sync"
 	"sync/atomic"
 
 	"github.com/daboss2003/mooring/internal/alert"
@@ -53,10 +54,13 @@ var edgeAvailable = edge.Available
 type lateBound struct {
 	secLogs atomic.Pointer[securityLogs]
 	web     atomic.Pointer[web.Server]
-	// refuse0RTT: the edge render refuses QUIC 0-RTT (set once the edge block has read the running
-	// Caddy's version); why says why not.
+	// refuse0RTT: the edge render refuses QUIC 0-RTT (set at each read of the running Caddy's version);
+	// why says why not.
 	refuse0RTT atomic.Bool
 	why0RTT    atomic.Pointer[string]
+	// said0RTT is the refusal last logged ("" = none yet, read as refused), guarded by mu0RTT.
+	mu0RTT   sync.Mutex
+	said0RTT string
 }
 
 func (l *lateBound) emit(e siem.Event) bool {
@@ -85,15 +89,62 @@ func (l *lateBound) caddyOK() (bool, string) {
 	return false, "the edge hasn't started"
 }
 
-// set0RTT records, once the edge block has decided it, whether the edge refuses QUIC 0-RTT. When it
-// doesn't because automated response is off (the edge is told to refuse 0-RTT only for it or for
-// trusted proxies), that is the reason; with it on, the running Caddy's version is, recorded before.
+// set0RTT records whether the edge refuses QUIC 0-RTT. When it doesn't because automated response is
+// off (the edge is told to refuse 0-RTT only for it or for trusted proxies), that is the reason; with
+// it on, the running Caddy's version is, recorded before (edgeCaps).
 func (l *lateBound) set0RTT(refuse bool, mode string) {
 	if !refuse && mode == siem.ResponseModeOff {
 		why := "the edge doesn't refuse QUIC 0-RTT while automated response is off (security_logs.response.mode)"
 		l.why0RTT.Store(&why)
 	}
 	l.refuse0RTT.Store(refuse)
+}
+
+// edgeCaps records what the running Caddy takes (caddyCapsGate.changed): the edge refuses QUIC 0-RTT
+// for trusted proxies, and while automated response is on (mode) when the running Caddy takes it
+// (c.Refuse0RTT). With automated response on, a change between refused and not is logged once, at the
+// read that decides it (after a failed read, with the edge serving no HTTP/3 until the next launch); a
+// Caddy launched but not read yet refuses automatic blocks without a line.
+func (l *lateBound) edgeCaps(mode string, trusted bool, c edge.CaddyCaps, v edge.Version, err error, log *slog.Logger) {
+	wanted := mode != siem.ResponseModeOff
+	refuse := trusted || (wanted && c.Known && c.Refuse0RTT)
+	var why string
+	switch {
+	case refuse || !wanted:
+	case err != nil:
+		why = "the running Caddy's version couldn't be read: " + err.Error()
+	case !c.Known:
+		why = "the running Caddy's version hasn't been read yet"
+	default:
+		why = "the running Caddy is " + v.String() + ", older than " + edge.MinCaddyVersion.String() + "; run sudo mooring setup to upgrade it"
+	}
+	if why != "" {
+		l.why0RTT.Store(&why)
+	}
+	l.set0RTT(refuse, mode)
+	if !wanted || (!c.Known && err == nil) || log == nil {
+		return
+	}
+	state := "off"
+	if refuse {
+		state = "on"
+	}
+	l.mu0RTT.Lock()
+	defer l.mu0RTT.Unlock()
+	prev := l.said0RTT
+	if prev == "" {
+		prev = "on"
+	}
+	l.said0RTT = state
+	switch {
+	case state == prev:
+	case refuse:
+		log.Info("automated response: automatic blocks are made again; the edge refuses QUIC 0-RTT")
+	case err != nil:
+		log.Warn("automated response: automatic blocks are refused until the edge can refuse QUIC 0-RTT", "why", why, "http3", caddyUnreadHTTP3)
+	default:
+		log.Warn("automated response: automatic blocks are refused until the edge can refuse QUIC 0-RTT", "why", why)
+	}
 }
 
 // noEdge records that Mooring runs no edge on this host, as the reason automatic blocks are refused.

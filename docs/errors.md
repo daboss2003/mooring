@@ -25,6 +25,8 @@ One entry per route (a hostname and path prefix), under its app:
 - A request whose `Host` matches no route is not recorded. Nor is a request to a hostname the edge
   does not serve for an app: a route on the dashboard hostname, or a route whose `ca` is not in
   `edge.cas`.
+- The `404` answers of the edge's [path guard](./edge-and-tls.md#path-guard) are not recorded,
+  with Caddy 2.8.0 or later. With an older Caddy they are listed as the route's `404`s.
 - Errors through a [catch-all route](./edge-certificates.md#catch-all-routes) are listed under the
   route's `*.<apex>` name.
 - The path is recorded without its query. A path whose first segment is `webhook`, in any letter

@@ -678,6 +678,7 @@ func TestPackDefaultResponses(t *testing.T) {
 		"edge.spamhaus_ip":                     blockResp(24 * time.Hour),
 		"edge.dshield_ip":                      blockResp(24 * time.Hour),
 		"edge.scan":                            blockResp(time.Hour),
+		"edge.guarded_path":                    blockResp(24 * time.Hour),
 		"mooring.login_new_country":            revokeResp,
 		"mooring.login_travel":                 revokeResp,
 		"mooring.login_tor":                    revokeResp,
@@ -695,7 +696,7 @@ func TestPackDefaultResponses(t *testing.T) {
 			t.Errorf("%s: may take %v (%s)", p.ID, actions, why)
 		}
 	}
-	if len(want) != 8 {
+	if len(want) != 9 {
 		t.Fatal(len(want))
 	}
 }

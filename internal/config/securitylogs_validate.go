@@ -72,9 +72,9 @@ func (c *Config) validateSecurityLogs(add addFn) {
 		add("security_logs.feeds.dshield_contact", "security_logs.feeds.dshield_contact: must be an email address (\"\" turns the DShield list off)")
 	}
 	switch s.Response.Mode {
-	case "", "off", "recommend", "enforce":
+	case "", "off", "recommend", "block", "enforce":
 	default:
-		add("security_logs.response.mode", "security_logs.response.mode: use off, recommend or enforce")
+		add("security_logs.response.mode", "security_logs.response.mode: use off, recommend, block or enforce")
 	}
 	if n := len(s.Blocking.NeverBlock); n > maxSecurityNeverBlock {
 		add("security_logs.blocking.never_block", "security_logs.blocking.never_block: at most %d entries", maxSecurityNeverBlock)
@@ -101,7 +101,9 @@ var securityAppSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 // securityResponseWarnings are the load warnings of security_logs.detection.patterns,
 // security_logs.response and security_logs.blocking: values the accessors clamp, a response mode
-// that can't act, and an ip_allowlist that protects every address from automatic blocks.
+// that can't act, and an ip_allowlist that protects every address from automatic blocks. A mode that
+// can't act is warned about only when it is set (recommend, block or enforce), not for the default;
+// the ip_allowlist whenever a mode other than off is in force, the default block included.
 func securityResponseWarnings(c *Config) []string {
 	s := c.SecurityLogs
 	var w []string
@@ -122,7 +124,7 @@ func securityResponseWarnings(c *Config) []string {
 		w = append(w, "security_logs.blocking.l4 is on but edge.l4_enabled is off: L4 listeners are not filtered")
 	}
 	if !s.On() {
-		if m := s.Response.Mode; m == "recommend" || m == "enforce" {
+		if m := s.Response.Mode; securityModeActs(m) {
 			w = append(w, fmt.Sprintf("security_logs.response.mode is %s but security logs are off: nothing is recommended or done", m))
 		}
 		return w
@@ -131,12 +133,12 @@ func securityResponseWarnings(c *Config) []string {
 	clamped("response.max_blocks_per_hour", s.Response.MaxBlocksPerHour, s.Response.MaxBlocksPerHourOrDefault())
 	clamped("response.max_revokes_per_hour", s.Response.MaxRevokesPerHour, s.Response.MaxRevokesPerHourOrDefault())
 	clampedDur("response.max_block_duration", time.Duration(s.Response.MaxBlockDuration), s.Response.MaxBlockDurationOrDefault())
-	mode := s.Response.Mode
-	if mode != "recommend" && mode != "enforce" {
-		return w
-	}
-	if !c.SecurityDetectionOn() {
+	if mode := s.Response.Mode; securityModeActs(mode) && !c.SecurityDetectionOn() {
 		return append(w, fmt.Sprintf("security_logs.response.mode is %s but detection is off: nothing is recommended or done", mode))
+	}
+	// The mode in force: the default block counts too (owner, v0.42.0).
+	if c.SecurityResponseMode() == siem.ResponseModeOff {
+		return w
 	}
 	for _, e := range c.IPAllowlist {
 		if p, err := parsePrefix(e); err == nil && p.Bits() == 0 {
@@ -146,6 +148,10 @@ func securityResponseWarnings(c *Config) []string {
 	}
 	return w
 }
+
+// securityModeActs reports whether a security_logs.response.mode as written in config.yaml is one
+// that recommends or does something ("" and "off" don't name one).
+func securityModeActs(m string) bool { return m == "recommend" || m == "block" || m == "enforce" }
 
 // validSecurityContact reports whether c is usable as feeds.dshield_contact.
 func validSecurityContact(c string) bool {

@@ -268,7 +268,7 @@ func TestRenderBlockedDropsProtected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ranges, ok := isDenyRoute(blockRoutes(t, out)[0])
+	ranges, ok := isDenyRoute(blockRoutes(t, serveOnly(t, out))[0]) // after the ACME flag route
 	if !ok {
 		t.Fatalf("no deny route:\n%s", out)
 	}
@@ -284,7 +284,7 @@ func TestRenderBlockedDropsProtected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := isDenyRoute(blockRoutes(t, out)[0]); ok {
+	if _, ok := isDenyRoute(blockRoutes(t, serveOnly(t, out))[0]); ok {
 		t.Errorf("an unparseable allowlist must render no deny route:\n%s", out)
 	}
 	// An allowlist of every address protects every address.
@@ -324,7 +324,7 @@ func TestRenderBlockedDeterministicAndCapped(t *testing.T) {
 	if !slices.Equal(shuffled, keep) {
 		t.Error("Render modified base.Blocked")
 	}
-	ranges, ok := isDenyRoute(blockRoutes(t, a)[0])
+	ranges, ok := isDenyRoute(blockRoutes(t, serveOnly(t, a))[0]) // after the dot-segment block (render_guard_test.go)
 	if !ok || len(ranges) != maxBlocked {
 		t.Fatalf("rendered %d ranges, want the cap %d", len(ranges), maxBlocked)
 	}

@@ -175,6 +175,9 @@ as `<data_dir>/bin/caddy` (default `/var/lib/mooring/bin/caddy`), owned by the `
 - installs the build with the plugins as `<data_dir>/bin/caddy` when `config.yaml`, with the
   stored dashboard settings, needs one. Pass `--config <path>` when the file is not
   `/etc/mooring/config.yaml`;
+- installs a current build (no plugins) as `<data_dir>/bin/caddy` when the Caddy the edge runs is
+  still older than 2.11 after the upgrade and a setting needs 2.11, or
+  `security_logs.response.mode` is not set while detection is on (automatic blocks need 2.11);
 - with `edge.mode: external`, installs, upgrades and disables nothing for Caddy or nginx.
 
 The service, each time it starts:

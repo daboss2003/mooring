@@ -1,8 +1,8 @@
 // Package respond is automated response: it takes the rule engine's response requests
-// (siem.Responder), records each in mooring.db (migration 0044_security_responses.sql), and in
-// enforce mode applies the automatic ones — a block through the edge block list
-// (internal/blocklist), a session revoke through the dashboard (siem.AccountRevoker) — within the
-// hourly caps. It serves the owner-only Responses page (siem.ResponseService).
+// (siem.Responder), records each in mooring.db (migration 0044_security_responses.sql), and applies
+// the automatic ones within the hourly caps — in block mode the blocks through the edge block list
+// (internal/blocklist), in enforce mode those and the session revokes through the dashboard
+// (siem.AccountRevoker). It serves the owner-only Responses page (siem.ResponseService).
 //
 // One worker (Run) applies the requests in order; the page's changes (Apply, Dismiss, SetPause,
 // LiftForIncident) take the same lock, so a response's state only changes one way at a time.
@@ -52,8 +52,8 @@ type Alerter interface {
 // Options configures the responder.
 type Options struct {
 	DB *store.DB
-	// Mode is security_logs.response.mode as in force (siem.ResponseModeOff / Recommend / Enforce).
-	// Off at Open lifts every automatic block still in force.
+	// Mode is security_logs.response.mode as in force (siem.ResponseModeOff / Recommend / Block /
+	// Enforce). Off at Open lifts every automatic block still in force.
 	Mode              string
 	MaxBlocksPerHour  int
 	MaxRevokesPerHour int
@@ -181,7 +181,7 @@ func Open(ctx context.Context, o Options) (*Responder, error) {
 	}
 	// Intentional: an unknown mode is off (config validation refuses one at load).
 	switch o.Mode {
-	case siem.ResponseModeRecommend, siem.ResponseModeEnforce:
+	case siem.ResponseModeRecommend, siem.ResponseModeBlock, siem.ResponseModeEnforce:
 		r.mode = o.Mode
 	}
 	if r.maxBlocks <= 0 {
@@ -348,13 +348,15 @@ func (r *Responder) logLimited(cat, msg string, args ...any) {
 	r.log.Warn(msg, args...)
 }
 
-// modeRank orders the modes: off < recommend < enforce.
+// modeRank orders the modes: off < recommend < block < enforce.
 func modeRank(m string) int {
 	switch m {
 	case siem.ResponseModeRecommend:
 		return 1
-	case siem.ResponseModeEnforce:
+	case siem.ResponseModeBlock:
 		return 2
+	case siem.ResponseModeEnforce:
+		return 3
 	}
 	return 0
 }

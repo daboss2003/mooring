@@ -1228,6 +1228,9 @@ func captureStdout(t *testing.T, fn func()) string {
 func TestPlanSystemCaddyAndDistroUnits(t *testing.T) {
 	needs211 := func(c *config.Config) { c.Edge.TrustedProxies = []string{"cloudflare"} }
 	external := func(c *config.Config) { c.Edge.Mode = config.EdgeExternal }
+	// Nothing needs 2.11: automated response off (its default, block, wants 2.11; see
+	// TestPlanDefaultResponseModeCaddy).
+	noNeeds := func(c *config.Config) { c.SecurityLogs.Response.Mode = "off" }
 	cases := []struct {
 		name          string
 		system, owned string   // `caddy version` output; "" = not installed
@@ -1239,9 +1242,9 @@ func TestPlanSystemCaddyAndDistroUnits(t *testing.T) {
 	}{
 		{name: "fresh host: install caddy, then disable the caddy.service the package brings",
 			want: []string{descRepo, descAptUpdate, descInstallCaddy, descDisableCaddy}},
-		{name: "distro 2.6.2: upgrade it from Caddy's repo", system: "2.6.2", units: []string{"caddy.service"},
+		{name: "distro 2.6.2: upgrade it from Caddy's repo", system: "2.6.2", units: []string{"caddy.service"}, set: noNeeds,
 			want: []string{descRepo, descAptUpdate, descUpgradeDistro, descDisableCaddy}},
-		{name: "distro 2.6.2 without a caddy.service: the disable step is still planned", system: "2.6.2",
+		{name: "distro 2.6.2 without a caddy.service: the disable step is still planned", system: "2.6.2", set: noNeeds,
 			want: []string{descRepo, descAptUpdate, descUpgradeDistro, descDisableCaddy}},
 		{name: "official v2.11.2: nothing to install", system: "v2.11.2 h1:x", units: []string{"caddy.service"},
 			want: []string{descDisableCaddy}},

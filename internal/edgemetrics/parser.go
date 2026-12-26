@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net"
 	"strings"
+
+	"github.com/daboss2003/mooring/internal/edge"
 )
 
 // accessEntry is the slice of a Caddy JSON access-log line we use. Caddy logs each handled request
@@ -26,6 +28,23 @@ type accessEntry struct {
 	RespHeaders struct {
 		ContentType []string `json:"Content-Type"` // encoding/json matches the key case-insensitively
 	} `json:"resp_headers"`
+	// Guard is the top-level edge.GuardLogField in any letter case and of any type (raw, so a value
+	// of another type never fails the line); guardMarked checks the exact marker.
+	Guard json.RawMessage `json:"mooring_guard"`
+}
+
+// guardMarked reports whether an access-log line is a guard answer of the edge: its top-level key
+// edge.GuardLogField, in that letter case, is the JSON string edge.GuardLogValue.
+// Intentional: nowhere else counts. Caddy writes the top-level keys itself (log_append adds the
+// marker there); a client sets the request headers and an app the response headers (resp_headers),
+// so a header of that name, or the field nested anywhere, must never mark a request.
+func guardMarked(line []byte) bool {
+	var top map[string]json.RawMessage
+	if json.Unmarshal(line, &top) != nil {
+		return false
+	}
+	var v string
+	return json.Unmarshal(top[edge.GuardLogField], &v) == nil && v == edge.GuardLogValue
 }
 
 // AccessRecord is the parsed, attribution-ready view of one access-log line (a superset of what
@@ -45,6 +64,9 @@ type AccessRecord struct {
 	TLS bool
 	// ContentType is the response's first Content-Type value ("" when not logged).
 	ContentType string
+	// Guard reports the edge's own 404 for a path its path guard refuses (the line's top-level
+	// mooring_guard is "1"): the app never saw the request.
+	Guard bool
 }
 
 // EdgeRedirect reports whether rec is the edge's own http:// → https:// redirect: a 308 to a request
@@ -99,7 +121,7 @@ func ParseAccessFull(line []byte) (AccessRecord, bool) {
 		ct = e.RespHeaders.ContentType[0]
 	}
 	return AccessRecord{Host: host, Path: path, Method: e.Request.Method, RemoteIP: ip, ClientIP: client, Status: e.Status,
-		DurMs: e.Duration * 1000.0, TLS: tls, ContentType: ct}, true
+		DurMs: e.Duration * 1000.0, TLS: tls, ContentType: ct, Guard: len(e.Guard) > 0 && guardMarked(line)}, true
 }
 
 // ParseAccess extracts (host, path, latency-ms, status) from one Caddy JSON access-log line. The

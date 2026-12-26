@@ -85,7 +85,7 @@ type Rule struct {
 	SnoozedUntil time.Time     `json:"snoozed_until,omitempty"` // tunable: detections are still recorded, but not sent to the alert channels before this
 	Baseline     string        `json:"baseline,omitempty"`      // RuleBaseline: one of the Baseline* kinds
 	// Response (phase 4, tunable) is what automated response does about the rule's detections when
-	// it is on (security_logs.response.mode recommend or enforce). Zero value: nothing.
+	// it is on (security_logs.response.mode recommend, block or enforce). Zero value: nothing.
 	Response RuleResponse `json:"response"`
 }
 
@@ -410,14 +410,17 @@ type RuleResponse struct {
 
 // Response modes (security_logs.response.mode).
 const (
-	ResponseModeOff       = "off"       // no responses (default)
+	ResponseModeOff       = "off"       // no responses
 	ResponseModeRecommend = "recommend" // responses are recorded as recommendations for the owner to apply
-	ResponseModeEnforce   = "enforce"   // automatic responses are applied; recommend-only ones are recorded
+	// ResponseModeBlock (the default when detection is on and the mode is unset): automatic edge
+	// blocks are applied; every other response (sign-outs, recommend-only ones) is recorded.
+	ResponseModeBlock   = "block"
+	ResponseModeEnforce = "enforce" // automatic responses are applied; recommend-only ones are recorded
 )
 
 // Response states.
 const (
-	ResponseRecommended = "recommended" // waiting for the owner (recommend mode, or recommend-only)
+	ResponseRecommended = "recommended" // waiting for the owner (recommend mode, a sign-out in block mode, or recommend-only)
 	ResponseApplied     = "applied"     // done: the block was placed / the sessions were revoked
 	ResponseRefused     = "refused"     // not done; Reason says why (a protected address, a cap …)
 	ResponseFailed      = "failed"      // tried and failed; Reason says why
@@ -433,7 +436,7 @@ type ResponseRequest struct {
 	// username, or its keyed hash when the username is personal data).
 	Target    string
 	Duration  time.Duration // block: the rule's first-block length
-	Automatic bool          // may be applied without the owner (enforce); false: recommend only
+	Automatic bool          // may be applied without the owner (a block in block or enforce mode, a sign-out in enforce); false: recommend only
 	RuleID    string
 	RuleName  string
 	Severity  Severity

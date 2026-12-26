@@ -172,7 +172,8 @@ func TestParseVerdictsUnchanged(t *testing.T) {
 // input the corpus has as accepted, each with how many it refuses: Parse and ParseNamed refuse it now, ParseStored
 // still reads it.
 var newInputRules = map[string]int{
-	"is declared twice; remove one of them": 1, // v0.35.0: a secret declared twice (#396 lists DATABASE_URL twice)
+	"is declared twice; remove one of them":                          1, // v0.35.0: a secret declared twice (#396 lists DATABASE_URL twice)
+	"are not allowed in a definition: write the plain value instead": 2, // v0.42.0: YAML tags (#373 kind: !!binary QXBw, #375 kind: !custom App)
 }
 
 // newInputRuleOf is the newInputRules entry err is a refusal for, or "".
@@ -239,7 +240,7 @@ func TestHardenRefusalsCarryPositions(t *testing.T) {
 	// An anchor always comes before the alias that uses it, so the anchor is what is reported.
 	var target map[string]int
 	var he *hardenError
-	if err := hardenAndDecode([]byte("a: &x 1\nb: *x\n"), &target); !errors.As(err, &he) || he.line != 1 || he.col != 4 || !strings.Contains(he.msg, "anchors") {
+	if err := hardenAndDecode([]byte("a: &x 1\nb: *x\n"), &target, true); !errors.As(err, &he) || he.line != 1 || he.col != 4 || !strings.Contains(he.msg, "anchors") {
 		t.Errorf("anchor position: %#v (%v)", he, err)
 	}
 	// An alias to nothing is the YAML parser's refusal.
@@ -599,7 +600,7 @@ func TestSecondDocumentIsLocated(t *testing.T) {
 		"a: 1\n---\nb: [\n":      {0, 0},
 		"a: 1\n...\nb: 2\n":      {0, 0},
 	} {
-		if err := hardenAndDecode([]byte(src), &target); !errors.As(err, &xe) || [2]int{xe.line, xe.col} != want || err.Error() != msg {
+		if err := hardenAndDecode([]byte(src), &target, true); !errors.As(err, &xe) || [2]int{xe.line, xe.col} != want || err.Error() != msg {
 			t.Errorf("%q: %#v (%v), want %v", src, xe, err, want)
 		}
 	}

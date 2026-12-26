@@ -13,26 +13,31 @@
     <h2>Automated response</h2>
     <div class="error" role="alert">{{.StatusErr}}</div>
     {{else}}{{with .Status}}
-    <h2><span>Automated response</span> <span class="pill{{if eq .Effective "enforce"}} pill-ok{{else if eq .Effective "recommend"}} pill-warn{{end}}">{{.EffectiveLabel}}</span></h2>
+    <h2><span>Automated response</span> <span class="pill{{if or (eq .Effective "enforce") (eq .Effective "block")}} pill-ok{{else if eq .Effective "recommend"}} pill-warn{{end}}">{{.EffectiveLabel}}</span></h2>
     {{if eq .Effective "off"}}
-      {{if .ConfigOff}}
-      <p>Automated response is off: detections are recorded, but no block or sign-out is recommended or made. To turn it on, set <code>security_logs.response.mode</code> to <code>recommend</code> or <code>enforce</code> in <code>/etc/mooring/config.yaml</code> and restart Mooring.</p>
-      <pre class="stream">security_logs:
+      {{if .ConfigOff}}{{with .OffWhy}}
+      <p>Automated response is off{{if .Logs}} because security logs are off (<code>security_logs.enabled</code> is <code>false</code>): nothing is collected or detected, so no block or sign-out is recommended or made{{else if .Detection}} because detection is off (<code>security_logs.detection.enabled</code> is <code>false</code>): no detection is made, so no block or sign-out is recommended or made{{else}}: <code>security_logs.response.mode</code> is <code>off</code>; detections are recorded, but no block or sign-out is recommended or made{{end}}. To turn it on, set <code>{{.Key}}</code> to {{if or .Logs .Detection}}<code>true</code>{{else}}<code>block</code> (the default when it is not set), <code>recommend</code> or <code>enforce</code>{{end}} {{template "secrespwhere" .}}, then restart Mooring.</p>
+      {{if .File}}<pre class="stream">{{if .Logs}}security_logs:
+  enabled: true{{else if .Detection}}security_logs:
+  detection:
+    enabled: true{{else}}security_logs:
   response:
-    mode: recommend   # or enforce</pre>
-      {{else}}
+    mode: block   # or recommend, enforce{{end}}</pre>{{end}}
+      {{end}}{{else}}
       <p>Paused{{if .PausedBy}} by {{.PausedBy}}{{end}}{{if .PausedAt}} on {{.PausedAt}}{{end}}: no block or sign-out is recommended or made. Lift the pause to go back to <strong>{{.ModeLabel}}</strong>.</p>
       {{end}}
     {{else if eq .Effective "recommend"}}
       <p>Responses are recorded as recommendations for you to apply below.{{if .Paused}} Paused to recommend only{{if .PausedBy}} by {{.PausedBy}}{{end}}{{if .PausedAt}} on {{.PausedAt}}{{end}}; the configured mode is <strong>{{.ModeLabel}}</strong>.{{end}}</p>
+    {{else if eq .Effective "block"}}
+      <p>Automatic blocks are applied within the hourly cap. Sign-outs, and recommend-only blocks such as those for addresses an app reported, wait for you below.</p>
     {{else}}
       <p>Automatic responses are applied within the hourly caps. Recommend-only ones, such as blocks for addresses an app reported, wait for you below.</p>
     {{end}}
     <div class="stat-grid sec-stats">
       <div class="stat-card">
         <div class="stat-label">Configured mode</div>
-        <div class="stat-value sec-stat-value">{{.ModeLabel}}</div>
-        <div class="stat-sub"><code>security_logs.response.mode</code></div>
+        <div class="stat-value sec-stat-value">{{.ModeLabel}}{{if .ModeDefault}}<small> (default)</small>{{end}}</div>
+        <div class="stat-sub"><code>security_logs.response.mode</code>{{if .ModeDefault}} not set{{end}}</div>
       </div>
       <div class="stat-card{{if .BlocksFull}} is-warn{{end}}">
         <div class="stat-label">Automatic blocks this hour</div>
@@ -42,7 +47,7 @@
       <div class="stat-card{{if .RevokesFull}} is-warn{{end}}">
         <div class="stat-label">Sign-outs this hour</div>
         <div class="stat-value sec-stat-value">{{.Revokes}}<small> / {{.MaxRevokes}}</small></div>
-        <div class="stat-sub">{{if .RevokesFull}}Cap reached: further sign-outs are refused this hour{{else}}<code>max_revokes_per_hour</code>{{end}}</div>
+        <div class="stat-sub">{{if eq .Effective "block"}}Block mode recommends sign-outs only{{else if .RevokesFull}}Cap reached: further sign-outs are refused this hour{{else}}<code>max_revokes_per_hour</code>{{end}}</div>
       </div>
       <div class="stat-card{{if not .Revoker}} is-warn{{end}}">
         <div class="stat-label">Dashboard sign-outs</div>
@@ -168,13 +173,13 @@
 {{/* An address's block now (a *blockLive; nil: not a block, or unknown). */}}
 {{define "sec_blocklive"}}{{if .}}<span class="pill{{if .Class}} {{.Class}}{{end}}">{{.Label}}</span>{{if .CoveredBy}}<div class="muted small">by <a class="mono" href="/security/blocks">{{.CoveredBy}}</a></div>{{end}}{{if .Text}}<div class="muted small sec-cellnote">{{.Text}}</div>{{end}}{{else}}<span class="muted">—</span>{{end}}{{end}}
 
+{{/* Where to change the key of a respOffWhy. */}}
+{{define "secrespwhere"}}{{if and .File .Dashboard}}in <code>/etc/mooring/config.yaml</code> or in the dashboard settings{{else if .File}}in <code>/etc/mooring/config.yaml</code>{{else}}in the dashboard settings, where it is set now{{end}}{{if .Dashboard}} ({{if .Page}}the <a href="/settings#row-{{.Key}}">Settings page</a> or {{end}}<code>sudo mooring settings set {{.Key}} {{.Value}}</code>){{end}}{{end}}
+
 {{define "secrespoff"}}
 <section class="panel">
   <h2>Automated response is not running</h2>
-  <p class="muted">Mooring is not running automated response on this host. It runs with detection; set <code>security_logs.response.mode</code> to <code>recommend</code> or <code>enforce</code> in <code>/etc/mooring/config.yaml</code> to have it recommend or make blocks and sign-outs, then restart Mooring. If detection is on, Mooring's startup log says why automated response did not start.</p>
-  <pre class="stream">security_logs:
-  response:
-    mode: recommend   # or enforce</pre>
+  <p class="muted">Automated response didn't start on this host: detections are recorded, but nothing is blocked or signed out automatically, and no recommendation is made. Mooring's startup log says why; fix the cause, then restart Mooring.</p>
   <p class="muted small">Manual blocks work without it: <a href="/security/blocks">Blocked addresses</a>. Reference: <a href="https://github.com/daboss2003/mooring/blob/main/docs/security-responses.md">docs/security-responses.md</a></p>
 </section>
 {{end}}

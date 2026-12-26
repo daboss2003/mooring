@@ -134,8 +134,6 @@ var corpusExceptions = map[string]map[string]string{
 	NameMooring: {
 		// spec.scaling[].min: 1.5 and ports[].internal: 8080.5
 		"must be one of [integer null], found float64": fractionDropped,
-		// kind: !!binary QXBw
-		"kind must be one of [App <nil>], found QXBw": "yaml.v3 decodes a !!binary value from base64; an editor reads the base64 text",
 	},
 	NameHost: {},
 }
@@ -244,10 +242,11 @@ func TestDefinitionCorpusPassesTheSchema(t *testing.T) {
 			name = NameHost
 			_, perr = definition.ParseHost(r.Raw)
 		}
-		if perr != nil && r.Kind == "app" && strings.Contains(perr.Error(), "is declared twice; remove one of them") {
+		if perr != nil && ((r.Kind == "app" && strings.Contains(perr.Error(), "is declared twice; remove one of them")) ||
+			strings.Contains(perr.Error(), "are not allowed in a definition: write the plain value instead")) {
 			// Intentional: refused since the corpus was captured, by a rule for new input (a secret declared twice,
-			// v0.35.0); internal/definition's TestParseVerdictsUnchanged pins which inputs. No longer accepted, so
-			// not judged against the schema.
+			// v0.35.0; an explicit YAML tag, v0.42.0); internal/definition's TestParseVerdictsUnchanged pins which
+			// inputs. No longer accepted, so not judged against the schema.
 			continue
 		}
 		if perr != nil {
@@ -632,6 +631,9 @@ func kindCases(t *testing.T, name string) []kindCase {
 			{path: "spec.git.auto_deploy", kind: "key bool", template: appFile("", "git:\n  repo: \"https://github.com/a/b.git\"\n  ref: main\n  @"), key: "auto_deploy",
 				good: goodBools, bad: wrongForBool},
 			{path: "spec.edge.routes[].redirect_http", kind: "key *bool", template: appFile("", route), key: "redirect_http", good: goodBools, bad: wrongForBool},
+			{path: "spec.edge.routes[].path_guard", kind: "key *bool", template: appFile("", route), key: "path_guard", good: goodBools, bad: wrongForBool},
+			{path: "spec.edge.routes[].path_guard_allow", kind: "key list", template: appFile("", route), key: "path_guard_allow",
+				good: []string{"[]", "[/export.sql, /downloads/*]", `["/.env.example"]`}, bad: wrongForList},
 			{path: "spec.compose.services.*.replicas", kind: "key integer", template: appFile("@", ""), key: "replicas",
 				good: []string{"2", "2.0", "+2", "0x2"}, bad: wrongForNumber, stricter: looseIntegers},
 			{path: "spec.compose.services.*.ports[].internal", kind: "key integer", template: appFile("ports:\n  - protocol: tcp\n    @", ""), key: "internal",

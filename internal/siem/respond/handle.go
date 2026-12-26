@@ -50,6 +50,13 @@ func (r *Responder) decide(ctx context.Context, req siem.ResponseRequest) outcom
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	eff := r.effective()
+	if r.mode == siem.ResponseModeBlock && req.Action == siem.ResponseRevoke {
+		// Intentional: block mode applies automatic blocks only. A sign-out waits for the owner, so it is
+		// recorded as recommend only, also while a pause lowers the mode: the Responses page and the
+		// siem.response event must not call it automatic. (Recommend mode keeps the rule's kind: what
+		// enforce would do.)
+		req.Automatic = false
+	}
 	switch {
 	case eff == siem.ResponseModeOff:
 		return outcome{}

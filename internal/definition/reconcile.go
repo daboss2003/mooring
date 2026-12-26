@@ -257,47 +257,55 @@ func Validate(d *Definition, runDir string, env compose.Env, protectedPaths []st
 		if !declared[r.Service] {
 			return fmt.Errorf("edge route %q targets unknown service %q", r.Hostname, r.Service)
 		}
-		port := r.Port
-		if port == 0 {
-			port = 80
-		}
-		scheme := r.UpstreamScheme
-		if scheme == "" {
-			scheme = "http"
-		}
-		// A subdomain-only route has no literal hostname here (base_domain lives in the
-		// operator's config, not this repo); its label was already validated by
-		// validateEdge. Validate the route SHAPE with a syntactically-valid placeholder —
-		// the real FQDN <subdomain>.<edge.base_domain> is formed and re-validated at deploy.
-		host := r.Hostname
-		// A catch-all (subdomain "*", or an already-expanded "*.apex" hostname) is validated with the
-		// CatchAll flag set, so edge.ValidateRoute accepts the wildcard shape. The real dns01+consent
-		// gate runs at deploy; this offline §6.2 gate checks SHAPE only (like the subdomain placeholder).
-		catchAll := strings.HasPrefix(host, "*.")
-		if host == "" && r.Subdomain != "" {
-			if r.Subdomain == "*" {
-				host, catchAll = "*"+placeholderApex, true
-			} else {
-				host = r.Subdomain + placeholderApex
-			}
-		}
-		er := edge.Route{
-			Hostname:        host,
-			Upstream:        r.Service + ":" + strconv.Itoa(port), // selector, resolved to the container at apply
-			UpstreamScheme:  scheme,
-			PathPrefix:      r.PathPrefix,
-			HSTS:            r.HSTS,
-			SecurityHeaders: r.SecurityHeaders,
-			PlainHTTP:       !r.RedirectsHTTP(),
-			LB:              r.LB,
-			Enabled:         true,
-			CatchAll:        catchAll,
-		}
+		er := placeholderEdgeRoute(r)
 		if err := edge.ValidateRoute(er); err != nil {
-			return fmt.Errorf("edge route %q: %w", host, err)
+			return fmt.Errorf("edge route %q: %w", er.Hostname, err)
 		}
 	}
 	return nil
+}
+
+// placeholderEdgeRoute is the edge route Validate checks for r, with a placeholder hostname for a
+// subdomain shorthand.
+func placeholderEdgeRoute(r Route) edge.Route {
+	port := r.Port
+	if port == 0 {
+		port = 80
+	}
+	scheme := r.UpstreamScheme
+	if scheme == "" {
+		scheme = "http"
+	}
+	// A subdomain-only route has no literal hostname here (base_domain lives in the
+	// operator's config, not this repo); its label was already validated by
+	// validateEdge. Validate the route SHAPE with a syntactically-valid placeholder —
+	// the real FQDN <subdomain>.<edge.base_domain> is formed and re-validated at deploy.
+	host := r.Hostname
+	// A catch-all (subdomain "*", or an already-expanded "*.apex" hostname) is validated with the
+	// CatchAll flag set, so edge.ValidateRoute accepts the wildcard shape. The real dns01+consent
+	// gate runs at deploy; this offline §6.2 gate checks SHAPE only (like the subdomain placeholder).
+	catchAll := strings.HasPrefix(host, "*.")
+	if host == "" && r.Subdomain != "" {
+		if r.Subdomain == "*" {
+			host, catchAll = "*"+placeholderApex, true
+		} else {
+			host = r.Subdomain + placeholderApex
+		}
+	}
+	return edge.Route{
+		Hostname:        host,
+		Upstream:        r.Service + ":" + strconv.Itoa(port), // selector, resolved to the container at apply
+		UpstreamScheme:  scheme,
+		PathPrefix:      r.PathPrefix,
+		HSTS:            r.HSTS,
+		SecurityHeaders: r.SecurityHeaders,
+		PlainHTTP:       !r.RedirectsHTTP(),
+		GuardOff:        !r.GuardsPaths(),
+		GuardAllow:      r.GuardAllowList(),
+		LB:              r.LB,
+		Enabled:         true,
+		CatchAll:        catchAll,
+	}
 }
 
 // placeholderApex stands in for the apex of the namespace a subdomain shorthand expands under: it

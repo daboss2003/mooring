@@ -20,7 +20,7 @@ Each key in the [table below](#keys) takes its value from the first of these tha
 |---|---|
 | A key set in `config.yaml` | Read-only on the page: `Set in config.yaml, line N. Change it there.` `mooring settings set` refuses it with `<key> is set in config.yaml (line N); change it there`. |
 | A dashboard value of a key `config.yaml` also sets | Kept and not used. The page shows `overrides the dashboard value` and a **Remove the dashboard value** box. Deleting the key from `config.yaml` puts the dashboard value in force. The value is still checked against the key's own rules and against keys only `config.yaml` sets (for example `edge.client_ip_header` needs `edge.trusted_proxies`); a value that breaks one is refused with `(<key> is set in the dashboard settings; config.yaml overrides it)`. Saves other than removals, `config check`, `config edit` and reloads refuse it; a start runs, logs `settings: a dashboard value config.yaml overrides breaks a rule; it is not in force, so Mooring starts, but reloads and dashboard saves other than removals are refused until it is removed` (`ERROR`) and `doctor` fails. Remove it with **Remove the dashboard value** or `sudo mooring settings unset <key>`. A change that only removes dashboard values is stored when Mooring would start with the result and the only problems left are those of dashboard values `config.yaml` overrides, so several such values can be removed one after another. Removing a [security key](#security-keys) on the page still needs your password and 2FA code. |
-| A key `config.yaml` sets with an empty value (`journal:`) | Counts as set in `config.yaml`. |
+| A key `config.yaml` sets with an empty value (`journal:`) | Counts as set in `config.yaml`. One exception: `security_logs.response.mode` written empty (`mode:`, `mode: ""`, `mode: ''`, `mode: ~` or `mode: null`) counts as not set, so the dashboard value applies, and without one the default `block`. The Settings page, `mooring settings set`, `config check`, `doctor` and `setup` read it the same way. |
 | A key `config.yaml` writes through a YAML alias (`*name`), a merge (`<<`), or with a tag (`!!binary`, `!!str`) | Counts as set in `config.yaml`. |
 | Keys not in the table | `config.yaml` only ([What stays in `config.yaml`](#what-stays-in-configyaml)). |
 | A `config.yaml` larger than 1 MiB | Every key counts as set in it: the dashboard settings are not applied, and the page shows every key as set in `config.yaml`. |
@@ -667,7 +667,7 @@ defaults: [`config.yaml` reference](./host-file.md).
 | `security_logs.detection.patterns.enabled` | Log pattern learning | security | restart |
 | `security_logs.detection.patterns.max_cpu_percent` | Pattern learning CPU (% of one core) | owner | restart |
 | `security_logs.detection.patterns.exclude_apps` | Apps left out of pattern learning | security | restart |
-| `security_logs.response.mode` | Automated responses (off, recommend or enforce) | security | restart |
+| `security_logs.response.mode` | Automated responses (off, recommend, block or enforce) | security | restart |
 | `security_logs.response.max_blocks_per_hour` | Most automatic blocks per hour | security | restart |
 | `security_logs.response.max_revokes_per_hour` | Most automatic sign-outs per hour | security | restart |
 | `security_logs.response.max_block_duration` | Longest automatic block | security | restart |

@@ -277,6 +277,9 @@ type Reconciler struct {
 	// metric pays nothing). Consulted per reconcile so it reacts to a deploy WITHOUT a restart. nil
 	// = never (the default). See BaseConfig.AccessLog.
 	accessLog func() bool
+	// caps reports what the running Caddy takes (CaddyCaps). Consulted per reconcile because the
+	// binary can change at a relaunch. nil = the base as given, without the path guard's marker.
+	caps func() CaddyCaps
 	// catchAllOK reports whether a namespace apex STILL has operator consent (+ dns01) for a catch-all
 	// route, right now. Consulted per reconcile so revoking consent (`catch_all: false`) or dropping
 	// dns01 drops a STORED catch-all at the next cycle WITHOUT a redeploy — the gate at apply time only
@@ -537,6 +540,23 @@ func (r *Reconciler) ReloadAfterRestart(ctx context.Context) {
 // (≤ the refresh cadence) with no restart. nil (the default) means never emit it.
 func (r *Reconciler) SetAccessLog(fn func() bool) { r.accessLog = fn }
 
+// CaddyCaps is what the running Caddy child takes, from its version, read at each launch.
+type CaddyCaps struct {
+	// Known: the running Caddy's version has been read. Until then a render asks for nothing a
+	// version may refuse, and serves no HTTP/3 while 0-RTT is to be refused.
+	Known bool
+	// GuardLog: at least GuardLogMinCaddy, so the path guard's answers carry the GuardLogField marker
+	// (an older Caddy refuses a document with log_append as a whole).
+	GuardLog bool
+	// Refuse0RTT: at least MinCaddyVersion, so the edge server takes allow_0rtt.
+	Refuse0RTT bool
+}
+
+// SetCaddyCaps registers what the running Caddy takes, consulted per reconcile. It sets
+// BaseConfig.GuardLog, and keeps the base's Refuse0RTT only while the running Caddy takes it. nil
+// (the default) means the base as given, without the marker.
+func (r *Reconciler) SetCaddyCaps(fn func() CaddyCaps) { r.caps = fn }
+
 // SetWildcards registers the per-reconcile DNS-01 wildcard set (see wildcards).
 func (r *Reconciler) SetWildcards(fn func() []WildcardCert) { r.wildcards = fn }
 
@@ -759,6 +779,20 @@ func (r *Reconciler) renderBase() BaseConfig {
 	base := r.base
 	if r.accessLog != nil {
 		base.AccessLog = r.accessLog()
+	}
+	base.GuardLog = false
+	if r.caps != nil {
+		c := r.caps()
+		base.GuardLog = c.Known && c.GuardLog
+		if base.Refuse0RTT && !(c.Known && c.Refuse0RTT) {
+			base.Refuse0RTT = false
+			if !c.Known {
+				// Intentional: no HTTP/3 until the version is read. Caddy applies allow_0rtt only when it
+				// opens the QUIC listener (see BootFloor), so a listener opened now would keep 0-RTT on
+				// for the life of the child even after the push that refuses it.
+				base.NoHTTP3 = true
+			}
+		}
 	}
 	if r.wildcards != nil {
 		base.Wildcards = r.wildcards()

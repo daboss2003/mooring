@@ -887,6 +887,11 @@ What the upgrade does:
   `mooring: NOT restarted. This version refuses /etc/mooring/config.yaml:` with what to fix. A
   service that was running keeps running on the previous version.
 - After fixing the file: `sudo mooring config check`, then `sudo systemctl restart mooring`.
+- Until the service has started on the new version, `sudo mooring doctor` replaces its edge
+  database lines with one `edge hosts` skip line,
+  `<data_dir>/mooring.db is from an older version of Mooring (schema version N; this version's is M): the service upgrades it when it starts, and these checks need it`,
+  with the fix `start the service (sudo systemctl restart mooring), then run doctor again`
+  ([The edge host and api deploy lines](./cli.md#the-edge-host-and-api-deploy-lines)).
 - The package installs `/etc/needrestart/conf.d/mooring.conf`. needrestart lists `mooring.service`
   and does not restart it.
 - `sudo apt upgrade` also upgrades Docker when an update is available. That restarts Docker and
@@ -898,6 +903,151 @@ What the upgrade does:
   stays off. Without `nft`, an enabled unit is disabled (`systemctl disable --now`). It prints the
   same lines as at install when it can't load the rule
   ([Install the Mooring package](#install-the-mooring-package)); the upgrade itself succeeds.
+
+Upgrading from a version before v0.42.0:
+
+- The edge's [path guard](./edge-and-tls.md#path-guard) is on for every route after the upgrade,
+  without a deploy. Requests for hidden files and folders (except `/.well-known/`), database dumps
+  and backups, editor leftovers, private key names and Mooring or Compose definition files get
+  `404` from the edge, before the app. So do paths with a `.` or `..` segment followed by `;` or
+  `\` (`/x/..;/y`), and request targets that don't start with `/` (`GET x:dump.sql`), on every
+  route, `path_guard: false` included, and on every other hostname, the dashboard hostname
+  included, for every address
+  ([Dot segments with a semicolon or backslash](./edge-and-tls.md#dot-segments-with-a-semicolon-or-backslash),
+  [Targets without a leading slash](./edge-and-tls.md#targets-without-a-leading-slash)).
+  Check the apps that must serve such paths: a `/.nojekyll`,
+  an `/export.sql` download, a code host that shows repository files (`.github/`, `.gitignore`),
+  a file store, or Anubis (`/.within.website/`). Add the paths to `path_guard_allow` on the route
+  that serves them, or set `path_guard: false` on it, and deploy the app
+  ([Turn the guard off or let paths through](./edge-and-tls.md#turn-the-guard-off-or-let-paths-through)).
+- At the first start of v0.42.0 with `edge.mode: managed`, Mooring reads the last 14 days of the
+  security logs once, in the background, 1 minute after the start. It looks for requests an app
+  served on a path the guard now answers `404` for, on the route that serves the path. A request
+  counts when the app answered it with a `2xx` status other than `204` and its method is not
+  `HEAD`. Redirects (`3xx`), such as the edge's own `http://` to `https://` redirects and an app's
+  sign-in redirects, don't count.
+  - It reads the 14 days in 9 parts, newest first: the newest hour, then the 2 hours before, then
+    the 4, 8, 16, 32, 64 and 128 hours before those, then the remaining 81 hours. Within a part it
+    reads the oldest requests first.
+  - A path is counted as the edge compares it: decoded, `.` and `..` segments resolved, repeated
+    slashes merged, letter case ignored. Each path counts once per route, whatever its spelling
+    and whichever hostname of a catch-all asked for it; the cleaned path is the one shown. A
+    target that doesn't start with `/` (`GET x:dump.sql`) is shown as the app received it
+    (`dump.sql`), and the alert names it as `<host> dump.sql`.
+  - A hostname with a route of its own, a hostname of a cert binding and the dashboard hostname
+    are never counted for a catch-all route.
+  - Each hostname and path found is logged at level `WARN`, with `host`, `path`, `app`,
+    `requests` and `other_hosts` (the other hostnames of a catch-all the app served it to, at most
+    20):
+    `path guard: an app served this path in the last 14 days and the edge now answers 404 for it; if the app must serve it, add it to path_guard_allow on the route in mooring.yaml and redeploy`.
+    At most 20 such lines; one more line gives the count of the rest.
+  - One `warning` alert, `edge_guard_served`, names up to 10 of them
+    ([Alerts](./alerting.md)). A path asked for on several hostnames of a catch-all is named once,
+    with `(and 1 other host)`, `(and <n> other hosts)` or `(and 20 or more other hosts)`
+    (`a.t.example.com/export.sql (and 1 other host)`). The hostname named is that of the first
+    request that put the path on the list; for a path that was left out first, that is the
+    request answered with a new size.
+  - The other hosts are every other hostname of the catch-all that the app served the path to
+    (`2xx` other than `204`, not `HEAD`), also those that asked before the path was put on the
+    list, such as while its only answers had the size of the app's start page. Each hostname
+    counts once, the named hostname never, and the count stops at 20. `/export.sql` answered with
+    the start page on `b.t.example.com`, then with a size of its own on `a.t.example.com`, is
+    named `a.t.example.com/export.sql (and 1 other host)`.
+  - A path is left out when every size above 0 it was answered with is one that the answers to 3
+    or more other guarded paths on its route had too, as with an app that answers every path with
+    one page. Answers of 0 bytes and answers without a size are not compared, and a path with only
+    such answers is never left out; a file of exactly the shared size is. Up to 4 sizes are kept
+    for a path; a path answered with more different sizes is never left out. A catch-all route
+    counts as one route across its hostnames. The log has one `INFO` line with `count` and
+    `routes`:
+    `path guard: left out paths whose every answer had the same size as the answers to 3 or more other guarded paths on their route (an app answering every path with one page)`,
+    and the alert adds
+    `1 other path is left out: every answer to it had the same size as the answers to 3 or more other guarded paths on its route (an app answering every path with one page).`
+    or
+    `<n> other paths are left out: every answer to them had the same size as the answers to 3 or more other guarded paths on their route (an app answering every path with one page).`
+  - When every path found is left out, there is no alert.
+  - When nothing is found in the whole 14 days, the log has
+    `path guard: no app served a path in the last 14 days that the edge now answers 404 for`
+    (level `INFO`), and there is no alert.
+  - Bounds: 2,000,000 requests and 10 minutes for the whole scan, and 4 GiB for the read of one
+    part. The first bound met ends the scan: the parts before it were read in full, and of the
+    part it stopped in, the oldest requests.
+    The log then has, at level `WARN`, also when nothing was found,
+    `path guard: the scan of the security logs stopped early, so there may be more paths apps served that the edge now answers 404 for`,
+    with `why`, `read` and `requests_examined`, and the alert adds
+    `The scan stopped early (<why>) after it read <read>, so there may be more; the start log lists what it found.`
+    The scan is recorded as run. `why` is `it examines at most 2000000 requests`,
+    `it runs for at most 10 minutes`, `one read of the security logs stops at 4 GiB` or
+    `security-log files were removed while it read them`. `read` is `part of the newest hour`,
+    `the newest hour in full and part of the 2 hours before`,
+    `the newest 3 hours in full and part of the 4 hours before`,
+    `the newest 7 hours in full and part of the 8 hours before`,
+    `the newest 15 hours in full and part of the 16 hours before`,
+    `the newest 31 hours in full and part of the 32 hours before`,
+    `the newest 63 hours in full and part of the 64 hours before`,
+    `the newest 127 hours in full and part of the 128 hours before` or
+    `the newest 255 hours in full and part of the 81 hours before`.
+  - When a bound stops it before it has read any request, the log has, at level `WARN`, with
+    `why`,
+    `path guard: the scan stopped at its bounds before it could read any request from the security logs, so the paths apps served that the edge now answers 404 for are not known; it doesn't run again`,
+    and the scan is recorded as run.
+  - When security-log files are removed before it has read any request, the log has
+    `path guard: the scan for paths apps served that the edge now answers 404 for didn't finish; it runs again at the next start`
+    (level `WARN`, with `err`), no row is written, and the scan runs at the next start.
+  - The settings row `guard_scan` in `mooring.db` records that it ran: the time, then
+    `found <n>`, with `, left out <m>` and `, capped` when so (`found 0, left out <m>` when every
+    path was left out), or `skipped: security logs off` when security logs are off at that
+    start. With the row in place it does not run again. When
+    security logs are on but don't start, or the scan doesn't finish, no row is written and the
+    scan runs at the next start.
+- An unset `security_logs.response.mode` is `block`: automated response places automatic blocks
+  at the edge for the rules that have a block response (`edge.scan`, `edge.guarded_path`,
+  `edge.spamhaus_ip`, `edge.dshield_ip` by default) and records sign-outs as recommendations
+  ([The response mode](./security-responses.md#the-response-mode)). To keep the behaviour of
+  earlier versions, set `security_logs.response.mode: off` with `sudo mooring config edit` and
+  restart Mooring. `recommend` records every response for an owner to apply. A mode written empty
+  (`mode:`, `mode: ~`) counts as not set.
+- Behind a reverse proxy or a CDN other than Cloudflare without `edge.trusted_proxies`, the edge
+  rules see the proxy as the client of every request, and the default `block` mode blocks the
+  proxy: every visitor gets `403` for up to 24 hours. Set `edge.trusted_proxies` for the proxy
+  before the upgrade, or set the mode to `recommend`
+  ([Behind a CDN or proxy](./security-responses.md#behind-a-cdn-or-proxy)).
+- With `0.0.0.0/0` or `::/0` in `ip_allowlist`, the start log, `config check` and `doctor` now
+  warn for the default mode too:
+  `ip_allowlist contains 0.0.0.0/0: every address is protected, so no automatic block can be placed`.
+- With the mode unset and a Caddy older than 2.11, automatic blocks are refused (`old_caddy`).
+  `sudo mooring doctor` warns without failing:
+  `! caddy  v<version> at <path> is older than 2.11.0 — automatic blocks are refused until the edge runs Caddy 2.11.0 or newer (security_logs.response.mode is block by default)`.
+  `sudo mooring setup --yes` upgrades the system Caddy and, when it is still older than 2.11,
+  installs a current build as `<data_dir>/bin/caddy`
+  ([Early data and the Caddy version](./security-responses.md#early-data-and-the-caddy-version)).
+  Restart Mooring afterwards. Automatic blocks follow the Caddy that runs, read at every start of
+  the Caddy process: they stop while a fallback older than 2.11 runs and start again without a
+  restart.
+- With a Caddy older than 2.8.0, the guard still answers `404`, but its answers are not marked in
+  the access log and the `edge.guarded_path` rule sees none. The journal has
+  `edge: path-guard answers are not marked in the access log, so the edge.guarded_path rule can't see them; the guard still answers 404`.
+- There are 50 built-in detection rules: `edge.guarded_path` is new
+  ([Built-in rules](./security-detections.md#built-in-rules)).
+- A deploy of a `static` service without a build step warns about `.env` files, SQL dumps and
+  private keys it serves
+  ([Static files served as committed](./app-guide.md#static-files-served-as-committed)). When
+  the folder in `build.dir` (the whole repository when it is not set or has a wildcard in its
+  first segment) has more than 5000 files, every such deploy warns that the check is incomplete.
+- `mooring.yaml` and `kind: Host` files refuse an explicit YAML tag other than `!!str`
+  (`YAML tags (!!binary) are not allowed in a definition: write the plain value instead`), and
+  `build.dir` and `build.output` refuse white space, `$`, `\` and quotes, and `build.dir` a
+  leading `--` ([Build paths](./definition-file.md#build-paths)). An app already deployed keeps
+  running. Its next deploy is refused until the file is fixed, and so is a rollback to a commit
+  whose file breaks these rules.
+- On Caddy 2.7 to 2.10, a request with a query full of `{…}` placeholders no longer uses up the
+  edge's memory (one such request could, from v0.35.0).
+- Over `http://`, a request target that doesn't start with `/` was copied into the `https://`
+  redirect's `Location`: `GET x:.evil.example/` to `admin.example.com` got
+  `Location: https://admin.example.com.evil.example/`. It now gets `404`.
+- The upgrade changes the database. An older version does not start on it
+  (`… (downgrade refused)`). To go back, restore the
+  [backup](./backup-and-recovery.md#back-up-moorings-state) made before the upgrade.
 
 Upgrading from a version before v0.38.0:
 

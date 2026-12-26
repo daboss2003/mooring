@@ -57,6 +57,7 @@ cluster.
 | Apps of several services from one `mooring.yaml`; images pulled or built from the repository | [App guide](./app-guide.md), [`mooring.yaml` reference](./definition-file.md) |
 | Deploys from Git: fetch, review the commits, deploy, deploy history and rollback, optional auto-deploy and pull-request previews | [Deploy from Git](./gitops.md) |
 | HTTPS for every route, with certificates obtained and renewed by the edge; wildcard certificates through DNS-01 | [Domains and HTTPS](./edge-and-tls.md), [Edge certificates](./edge-certificates.md) |
+| A `404` from the edge for hidden files, database dumps, backups and key files on every route | [Path guard](./edge-and-tls.md#path-guard) |
 | Load balancing over copies of a service; TCP and UDP services through the L4 load balancer | [Proxies and load balancing](./edge-proxies-and-load-balancing.md) |
 | Secrets stored encrypted and referenced by name; config files rendered at deploy | [Config files and secrets](./config-files-and-secrets.md), [Import a `.env` file](./env-import.md) |
 | Auto-scaling of stateless services and restarts of failed ones | [Scaling and self-healing](./scaling-and-self-healing.md) |

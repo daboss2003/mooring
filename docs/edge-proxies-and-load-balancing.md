@@ -36,6 +36,13 @@ Without configuration, every request that arrives through a CDN or a load balanc
 address as its client address. List the proxy's addresses in `edge.trusted_proxies` and apps
 receive the client's address.
 
+Without `edge.trusted_proxies`, the security log rules also see the proxy as the client of every
+request. With automated response in its default `block` mode, a rule such as `edge.guarded_path`
+then blocks the proxy's address, and every visitor who arrives through it gets `403` for up to 24
+hours. Cloudflare's ranges are never blocked; the addresses of other proxies are not protected.
+Set `edge.trusted_proxies` for such a proxy, or set `security_logs.response.mode: recommend`
+([Behind a CDN or proxy](./security-responses.md#behind-a-cdn-or-proxy)).
+
 1. Add the proxies to `config.yaml` (`sudo mooring config edit`):
 
    ```yaml
@@ -100,6 +107,8 @@ When the proxy connects to the server over plain HTTP:
   `X-Forwarded-Proto: http` redirects every request of a proxy that connects over HTTP.
 - A route with `redirect_http: false` is never redirected
   ([HTTP and HTTPS](./edge-and-tls.md#http-and-https)).
+- A guarded path gets `404` before any redirect, whatever the proxy sends
+  ([Path guard](./edge-and-tls.md#path-guard)).
 
 ### Choosing the header
 
@@ -161,12 +170,15 @@ proxies and Cloudflare's ranges are never blocked.
 The edge serves HTTP/3 on UDP 443. It refuses HTTP/3 0-RTT (early data) when either is set:
 
 - `edge.trusted_proxies`;
-- `security_logs.response.mode` `recommend` or `enforce`
+- `security_logs.response.mode` other than `off`, the default `block` included
   ([automated response](./security-responses.md#early-data-and-the-caddy-version)).
 
 A client resuming an HTTP/3 connection then sends its first request after the handshake completes.
-With either setting, the edge serves HTTP/1.1 and HTTP/2 only from the moment Mooring starts it
-until it has loaded the config with the app routes, normally a few seconds.
+With either setting, the edge serves HTTP/1.1 and HTTP/2 only from each start of Caddy until it has
+loaded the config with the app routes, normally a few seconds. With automated response on, HTTP/3
+opens only once Mooring has also read the running Caddy's version, on any Caddy version
+([Early data and the Caddy version](./security-responses.md#early-data-and-the-caddy-version)).
+When that version can't be read, HTTP/3 stays off until a later start of Caddy reads it.
 
 ## Load balancing over copies
 
@@ -221,7 +233,9 @@ spec:
 
 The L4 load balancer puts a public TCP or UDP port in front of a service that does not speak HTTP:
 DNS, MQTT, a database port. It is an nginx `stream` proxy that Mooring starts as a child of the
-`mooring` service and whose config Mooring writes. It is off by default.
+`mooring` service and whose config Mooring writes. It is off by default. L4 routes do not go
+through Caddy: the [path guard](./edge-and-tls.md#path-guard) and the route keys for HTTP do not
+apply to them.
 
 ### Turn it on
 

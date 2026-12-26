@@ -443,7 +443,7 @@ them. Overview: [Security monitoring](./security-overview.md#configuration-block
 | `security_logs.detection.patterns.enabled` | bool | `true` | — | Mines [log patterns](./security-patterns.md#configuration). | restart |
 | `security_logs.detection.patterns.max_cpu_percent` | int | `5` | `1`–`25` | The pattern miner's share of one CPU core. | restart |
 | `security_logs.detection.patterns.exclude_apps` | list of strings | none | Up to 256 app slugs. | Apps whose lines are not mined. | restart |
-| `security_logs.response.mode` | string | `off` | `off`, `recommend` or `enforce`. | [Automated response](./security-responses.md#turning-it-on). | restart |
+| `security_logs.response.mode` | string | `block` | `off`, `recommend`, `block` or `enforce`. | [Automated response](./security-responses.md#the-response-mode). Unset is `block` while detection runs. Written empty (`mode:`, `mode: ""`, `mode: ~`, `mode: null`), it counts as unset: the dashboard value applies, else `block`. | restart |
 | `security_logs.response.max_blocks_per_hour` | int | `60` | `1`–`1000` | Automatic blocks placed in an hour. | restart |
 | `security_logs.response.max_revokes_per_hour` | int | `3` | `1`–`100` | Automatic sign-outs in an hour. | restart |
 | `security_logs.response.max_block_duration` | duration | `24h` | `1h`–`7d` | Longest automatic block. | restart |
@@ -586,6 +586,9 @@ edge:
   # Off by default.
   # l4_enabled: true
   # l4_nginx_digest: ""               # optional SHA-256 pin of the nginx binary
+  # Optional: the SHA-256 (sha256sum) of the Caddy build Mooring downloads for DNS plugins or a
+  # newer version. A download with another SHA-256 is refused. Unset: any download is used.
+  # caddy_sha256: "<64 lower-case hex characters>"
   # DNS provider tokens for wildcard certificates (DNS-01). A dns01 block names one with
   # credential: "<name>"; the dashboard's Settings page offers these names.
   # dns01_credentials:
@@ -645,7 +648,7 @@ data_dir: "/var/lib/mooring"
 #       max_cpu_percent: 5            # the pattern miner's share of one CPU core (1–25)
 #       exclude_apps: []              # app slugs whose log lines are not mined
 #   response:
-#     mode: "off"                     # "recommend": record what would be done; "enforce": do it
+#     # mode: block                   # off, recommend, block (the default when unset) or enforce
 #     max_blocks_per_hour: 60         # automatic blocks an hour (1–1000)
 #     max_revokes_per_hour: 3         # automatic sign-outs an hour (1–100)
 #     max_block_duration: 24h         # the longest automatic block a repeat reaches (1h–7d)

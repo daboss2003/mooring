@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -125,6 +126,13 @@ func (r *Repo) baseEnv(extra ...string) []string {
 
 // run executes a hardened git command, capping stdout/stderr.
 func (r *Repo) run(ctx context.Context, env []string, args ...string) (stdout, stderr []byte, err error) {
+	stdout, stderr, _, err = r.runCut(ctx, env, args...)
+	return stdout, stderr, err
+}
+
+// runCut is run, and cut says whether git wrote more than maxOutputBytes to stdout (stdout is then the first
+// maxOutputBytes).
+func (r *Repo) runCut(ctx context.Context, env []string, args ...string) (stdout, stderr []byte, cut bool, err error) {
 	// #nosec G204 -- r.binary is "git" (Open) and no shell runs. args are static flags, shas and refs
 	// Mooring resolved itself (a rollback's commit is checked to be a full sha), repo paths after "--" or
 	// behind "<sha>:", and a repo URL that ValidateRepoURL accepted, after "--".
@@ -141,7 +149,7 @@ func (r *Repo) run(ctx context.Context, env []string, args ...string) (stdout, s
 	if err != nil && ctx.Err() != nil {
 		err = fmt.Errorf("%w (git: %v)", ctx.Err(), err) // the cancel, not git, ended it
 	}
-	return out.b.Bytes(), errb.b.Bytes(), err
+	return out.b.Bytes(), errb.b.Bytes(), out.cut, err
 }
 
 // gitWaitDelay bounds how long a git command's output pipes are waited for once git has exited
@@ -197,7 +205,8 @@ func (r *Repo) CatFile(ctx context.Context, sha, path string) ([]byte, error) {
 // treeEntry returns the (mode, objectSha) of the single tree entry at path under
 // the commit, or an error if the path doesn't resolve to exactly one entry.
 func (r *Repo) treeEntry(ctx context.Context, sha, path string) (mode, obj string, err error) {
-	out, errb, err := r.run(ctx, nil, "ls-tree", "--full-tree", "-z", sha, "--", path)
+	// --literal-pathspecs: path is a name; ":(top)x" would be the root's x to git, and cat-file reads ":(top)x".
+	out, errb, err := r.run(ctx, nil, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", sha, "--", path)
 	if err != nil {
 		return "", "", classifyErr(errb, err)
 	}
@@ -224,7 +233,10 @@ func (r *Repo) FileExists(ctx context.Context, sha, path string) bool {
 	return err == nil && (mode == "100644" || mode == "100755")
 }
 
-// LsFiles returns up to a cap of regular-file paths in the commit (for the
+// LsFilesCap is how many paths LsFiles and LsFilesIn return at most; LsFiles says nothing when it cuts the list.
+const LsFilesCap = 5000
+
+// LsFiles returns up to LsFilesCap regular-file paths in the commit (for the
 // compose-path wizard; never a filesystem walk).
 func (r *Repo) LsFiles(ctx context.Context, sha string) ([]string, error) {
 	out, errb, err := r.run(ctx, nil, "ls-tree", "-r", "--full-tree", "--name-only", "-z", sha)
@@ -232,10 +244,50 @@ func (r *Repo) LsFiles(ctx context.Context, sha string) ([]string, error) {
 		return nil, classifyErr(errb, err)
 	}
 	names := splitNUL(out)
-	if len(names) > 5000 {
-		names = names[:5000]
+	if len(names) > LsFilesCap {
+		names = names[:LsFilesCap]
 	}
 	return names, nil
+}
+
+// LsFilesIn lists the files of commit sha under dir, a folder named from the repository root ("" or "." is the
+// whole tree), each named from the root as LsFiles names them, at most LsFilesCap. cut is true when git's list
+// held more than it returns: more than LsFilesCap names, or stdout past maxOutputBytes (the last, maybe
+// partial, name is then dropped).
+func (r *Repo) LsFilesIn(ctx context.Context, sha, dir string) (names []string, cut bool, err error) {
+	if !isFullSha(sha) {
+		return nil, false, errors.New("git: ls-tree requires a full commit sha")
+	}
+	// --literal-pathspecs: dir is a name, never pathspec magic (":/x", ":(exclude)x") or a wildcard.
+	args := []string{"--literal-pathspecs", "ls-tree", "-r", "--full-tree", "--name-only", "-z", sha}
+	if dir != "" && dir != "." {
+		if !cleanFolder(dir) {
+			return nil, false, fmt.Errorf("git: %q is not a folder of the repository", dir)
+		}
+		// With the "/", a file named dir is not listed: ls-tree takes "dir" as a file or a folder.
+		args = append(args, "--", dir+"/")
+	}
+	out, errb, over, err := r.runCut(ctx, nil, args...)
+	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, false, fmt.Errorf("git: list files: %w", cerr)
+		}
+		return nil, false, classifyErr(errb, err)
+	}
+	names = splitNUL(out)
+	if over && len(names) > 0 {
+		names = names[:len(names)-1]
+	}
+	if len(names) > LsFilesCap {
+		names, over = names[:LsFilesCap], true
+	}
+	return names, over, nil
+}
+
+// cleanFolder reports whether dir is a folder name git prints: relative, no "", "." or ".." segment, no NUL.
+func cleanFolder(dir string) bool {
+	return dir != "" && !strings.HasPrefix(dir, "/") && !strings.ContainsRune(dir, 0) && path.Clean(dir) == dir &&
+		dir != ".." && !strings.HasPrefix(dir, "../")
 }
 
 // LsTreeRoot lists the names directly under the commit's ROOT tree (NOT recursive),
@@ -305,19 +357,25 @@ func splitNUL(b []byte) []string {
 	return out
 }
 
-// cappedBuffer is an io.Writer that stops accepting bytes past cap.
+// cappedBuffer is an io.Writer that stops accepting bytes past cap; cut says it discarded some.
 type cappedBuffer struct {
 	b   bytes.Buffer
 	cap int
+	cut bool
 }
 
 func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if c.b.Len() >= c.cap {
+		c.cut = true
 		return len(p), nil // discard overflow, report success so the child isn't killed mid-write
 	}
 	room := c.cap - c.b.Len()
 	if len(p) > room {
 		c.b.Write(p[:room])
+		c.cut = true
 		return len(p), nil
 	}
 	return c.b.Write(p)

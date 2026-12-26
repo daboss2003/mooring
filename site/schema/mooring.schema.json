@@ -610,6 +610,16 @@
                         "maxLength": 0
                       }
                     ]
+                  },
+                  "path_guard": {
+                    "type": ["boolean", "string", "null"],
+                    "pattern": "^(y|Y|yes|Yes|YES|on|On|ON|n|N|no|No|NO|off|Off|OFF)$"
+                  },
+                  "path_guard_allow": {
+                    "type": ["array", "null"],
+                    "items": {
+                      "type": ["string", "number", "boolean", "null"]
+                    }
                   }
                 }
               }

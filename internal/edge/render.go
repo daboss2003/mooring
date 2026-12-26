@@ -59,6 +59,14 @@ type Route struct {
 	// DNS-01 wildcard covers it. Persisted (app_routes.catch_all); requires dns01 + operator consent
 	// on the namespace, enforced at deploy.
 	CatchAll bool
+	// GuardOff turns the path guard off for this route: true only when the app's mooring.yaml says
+	// path_guard: false (app_routes.guard_off). The zero value guards, so a route stored before the
+	// guard existed is guarded too.
+	GuardOff bool
+	// GuardAllow lists the paths the guard lets through on this route (mooring.yaml
+	// path_guard_allow; app_routes.guard_allow): exact paths or "/prefix/*". Checked by
+	// ValidateGuardAllow.
+	GuardAllow []string
 	// Unroutable, set by the Reconciler (never persisted), renders the route as a 503 instead of a
 	// proxy: its (app, service) has no running container to dial. The host matcher, security headers
 	// and ACME subject stay, so the certificate keeps renewing and the host answers 503, not 404.
@@ -123,6 +131,9 @@ type BaseConfig struct {
 	// TCP peer, never a forwarded header) is proxied to AdminUpstream without AdminAllowlist; the
 	// dashboard still checks the token. Empty = no such route. A /0 entry is left out.
 	APIDeployRanges []netip.Prefix
+	// GuardLog marks every path-guard answer in the access log with GuardLogField (log_append).
+	// Set only when the running Caddy is at least GuardLogMinCaddy; BootFloor clears it.
+	GuardLog bool
 }
 
 // RefusedHosts reports the hostnames Render leaves out entirely, with the reason in plain text for
@@ -186,7 +197,8 @@ const defaultClientIPHeader = "X-Forwarded-For"
 // Caddy binary may not support, so a missing DNS module or a Caddy too old for trusted proxies fails
 // the first reconcile instead of the boot: the DNS-01 wildcards, the trusted-proxy fields and
 // Refuse0RTT, and the block list (the floor has no app routes, so they would change nothing in it), and
-// with it the API deploy ranges.
+// with it the API deploy ranges, and the path guard's access-log marker. The dot-segment block stays,
+// unmarked: Render puts it in every document.
 func BootFloor(base BaseConfig) BaseConfig {
 	floor := base
 	floor.Wildcards = nil
@@ -203,6 +215,9 @@ func BootFloor(base BaseConfig) BaseConfig {
 	// dashboard's deploy endpoint through it, and the ranges follow the API tokens while the floor is
 	// rendered once. A relaunched Caddy gets the route from the first reconcile, seconds later.
 	floor.APIDeployRanges = nil
+	// No access-log marker: a relaunched Caddy may be any version until serve has read it, and an older
+	// one refuses a document with log_append as a whole.
+	floor.GuardLog = false
 	return floor
 }
 
@@ -640,7 +655,10 @@ func ValidateRoute(r Route) error {
 	if !ValidLB(r.LB) {
 		return fmt.Errorf("lb %q is invalid (least_conn, round_robin, ip_hash or cookie)", r.LB)
 	}
-	return nil
+	if r.GuardOff && len(r.GuardAllow) > 0 {
+		return fmt.Errorf("path_guard: false and path_guard_allow can't be used together (the allow list does nothing with the guard off)")
+	}
+	return ValidateGuardAllow(r.PathPrefix, r.GuardAllow)
 }
 
 // ValidLB reports whether lb is an accepted route replica-selection policy ("" = least_conn).
@@ -764,7 +782,20 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 	// CA is gone from edge.cas. They get no route and no certificate; the Reconciler reports them.
 	refused := RefusedHosts(base, routes, certOnly)
 
-	var httpRoutes []caddyRoute
+	// The dot-segment block (traversalGuardRoute) first, in every document: one host-less route before
+	// the dashboard's routes, the block route, the API deploy and webhook routes, every app route, its
+	// redirect, a catch-all and Caddy's own http:// redirects (which Caddy puts after the last route with
+	// a host matcher). It also answers for a path or host no route serves. Only the ACME flag route, which
+	// answers nothing, goes before it.
+	//
+	// Intentional: no exemption and no condition (owner decision): an allowlisted dashboard peer, a
+	// blocked address (its 404 comes before the block route's 403), path_guard: false and /.well-known/
+	// included, and also the boot floor and an edge without app routes. A redirect copies the target into
+	// its Location, so a target not in origin form turned into another host there (GET x:.evil.example/
+	// → https://admin.example.com.evil.example/). path_guard: false turns off the file list; without this
+	// a sibling route with the guard off (/static/..;/.env) would reach the guarded files of the route
+	// next to it.
+	httpRoutes := []caddyRoute{traversalGuardRoute(base.GuardLog)}
 	var webhookRoutes []caddyRoute   // the dashboard hostname's /webhook/ routes, placed after the block route
 	var apiDeployRoutes []caddyRoute // the dashboard hostname's API deploy route, placed before the webhook routes
 	var subjects []string
@@ -805,7 +836,8 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 		// redirected before the proxy route below. No X-Forwarded-Proto exemption here, with trusted
 		// proxies or without: the dashboard's gate is the TCP peer and a proxied dashboard is not
 		// supported. Any other peer falls through as before (the block route, a claimed-host 404,
-		// Caddy's own redirect) and reaches no dashboard content either.
+		// Caddy's own redirect) and reaches no dashboard content either. The dot-segment block before
+		// these routes answers its targets for the allowlisted peer too.
 		httpRoutes = append(httpRoutes, httpsRedirectRoute(caddyMatch{Host: []string{ah}, RemoteIP: &caddyRemoteIP{Ranges: adminRanges}}, nil))
 		httpRoutes = append(httpRoutes, caddyRoute{
 			// Intentional: remote_ip and the remote.host X-Forwarded-For are the TCP peer even with
@@ -868,7 +900,7 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 				RemoteIP:   &caddyRemoteIP{Ranges: rs},
 				Method:     []string{"POST"},
 				Protocol:   "https",
-				VarsRegexp: map[string]caddyRegexp{requestURIPlaceholder: {Pattern: apiDeployURI}},
+				Expression: uriMatches(apiDeployURI),
 			}
 			apiDeployRoutes = []caddyRoute{{
 				Match: []caddyMatch{m},
@@ -937,17 +969,19 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 			// the host still gets the claimed-host 404 below, so it never reaches the catch-all's app.
 			continue
 		}
-		match := caddyMatch{Host: []string{h}}
-		if p := strings.TrimRight(r.PathPrefix, "/"); p != "" {
-			// The prefix itself (/api) and everything under it (/api/…), never a sibling (/apiv2).
-			match.Path = []string{p, p + "/*"}
-		} else if r.PathPrefix != "" {
-			match.Path = []string{"/*"}
+		// The prefix itself (/api) and everything under it (/api/…), never a sibling (/apiv2).
+		match := caddyMatch{Host: []string{h}, Path: routePathSet(r.PathPrefix)}
+		var own []caddyRoute
+		// The path guard first, before the redirect and the route: a guarded path gets the same 404
+		// over http:// and https://, and never reaches the app. After the block route, so a blocked
+		// address still gets its 403. path_guard: false leaves out this file list only; the
+		// dot-segment block (traversalGuardRoute) covers every route.
+		if !r.GuardOff {
+			own = append(own, guardRoute(match, r.GuardAllow, base.GuardLog))
 		}
 		// The route's http:// → https:// redirect, tried before the route itself: same host and path
 		// set, so a path this route does not serve keeps its own route's choice. Left out only when
 		// mooring.yaml says redirect_http: false.
-		var own []caddyRoute
 		if !r.PlainHTTP {
 			own = append(own, httpsRedirectRoute(match, trustedRanges))
 		}
@@ -1077,9 +1111,22 @@ func Render(base BaseConfig, routes []Route, certOnly []CertHost) ([]byte, error
 		httpRoutes = append(httpRoutes, catchAllRoutes...)
 	}
 
+	// A probe to a host no route serves (or the bare address) gets the default 404 below either way; with
+	// the marker and the access log on, a host-less guard marks the guarded paths among them, so the
+	// security log sees those probes too. Caddy puts its own http:// redirects for the served hosts
+	// before this route (after the last route with a host matcher). The dot-segment block above has
+	// already answered its own targets.
+	if base.GuardLog && base.AccessLog {
+		httpRoutes = append(httpRoutes, guardRoute(caddyMatch{}, nil, true))
+	}
 	// SBD-4: default unmatched Host → 404. A name under no namespace catch-all (or outside every
 	// declared namespace) is never proxied — it falls through to this 404.
 	httpRoutes = append(httpRoutes, caddyRoute{Handle: []caddyHandler{{Handler: "static_response", StatusCode: 404}}})
+
+	// The ACME flag first, when a redirect reads it.
+	if slices.ContainsFunc(httpRoutes, readsACMEVar) {
+		httpRoutes = slices.Insert(httpRoutes, 0, acmeFlagRoute())
+	}
 
 	edgeServer := caddyServer{Listen: []string{":443", ":80"}, Routes: httpRoutes}
 	if trusted {
@@ -1325,7 +1372,8 @@ func forwardedHTTPS(trustedRanges []string) caddyMatch {
 	}
 }
 
-// acmeChallenge matches a request whose target is exactly /.well-known/acme-challenge/<token>.
+// acmeChallenge matches a plain-HTTP request whose target is exactly
+// /.well-known/acme-challenge/<token>: acmeFlagRoute marked it.
 //
 // Intentional: a regular expression on the request target as sent, not a path matcher on
 // /.well-known/acme-challenge/*. Caddy's path matcher compares the decoded, cleaned path, so
@@ -1333,7 +1381,56 @@ func forwardedHTTPS(trustedRanges []string) caddyMatch {
 // reached the app over plain HTTP with the target as sent; an app that reads ";" or "\" as a path
 // separator then served another path without TLS. Everything but a single token is redirected.
 func acmeChallenge() caddyMatch {
-	return caddyMatch{VarsRegexp: map[string]caddyRegexp{requestURIPlaceholder: {Pattern: acmeChallengeURI}}}
+	return caddyMatch{Vars: map[string][]string{acmeChallengeVar: {"1"}}}
+}
+
+// acmeChallengeVar is the request variable acmeFlagRoute sets.
+const acmeChallengeVar = "mooring_acme_challenge"
+
+// acmeFlagRoute is the edge server's first route: it sets acmeChallengeVar on a plain-HTTP request
+// whose target as sent is exactly /.well-known/acme-challenge/<token> (acmeChallengeURI) and answers
+// nothing, so every route after it runs as before.
+//
+// Intentional: one expression for the whole document, read through a variable by every redirect,
+// instead of an expression in each redirect. Caddy builds a CEL environment for each expression
+// matcher: about 130 KB and 0.3 ms per /load each on caddy 2.11.9, which with hundreds of routes
+// added tens of MB to the edge.
+func acmeFlagRoute() caddyRoute {
+	return caddyRoute{
+		Match:  []caddyMatch{{Protocol: "http", Expression: uriMatches(acmeChallengeURI)}},
+		Handle: []caddyHandler{{Handler: "vars", Vars: map[string]string{acmeChallengeVar: "1"}}},
+	}
+}
+
+// readsACMEVar reports whether r leaves out a request acmeFlagRoute marked.
+func readsACMEVar(r caddyRoute) bool {
+	for _, m := range r.Match {
+		for _, n := range m.Not {
+			if len(n.Vars[acmeChallengeVar]) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// uriMatches is an expression matcher (CEL) that is true when the request target as sent
+// ({http.request.uri}) matches the RE2 pattern re: {http.request.uri}.matches("re"). Caddy turns the
+// placeholder into a lookup of the request's value.
+//
+// Intentional: an expression, not vars_regexp. Caddy before 2.11 expands placeholders in the value a
+// vars_regexp reads, so each "{http.request.uri}" a client wrote into its query became another copy
+// of the whole target: one 72 KB request took caddy 2.7.6 past 300 MB. The expression matcher reads
+// the value with the replacer's Get, which expands nothing (Caddy 2.6 to 2.11).
+func uriMatches(re string) string {
+	return requestURIPlaceholder + ".matches(" + celString(re) + ")"
+}
+
+// celString is s as a CEL string literal: every "\" and `"` escaped, nothing else. For the package's
+// own patterns only, which are printable ASCII and hold no "{" followed by a letter (Caddy would read
+// that as a placeholder anywhere in the expression).
+func celString(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
 }
 
 // webhookTarget matches a request whose target is exactly /webhook/<token> or /webhook/pr/<token>.
@@ -1345,7 +1442,7 @@ func acmeChallenge() caddyMatch {
 // one-segment path: ordinary dashboard routes, reached from an address outside ip_allowlist. With the
 // target as sent there is one reading of it, and it is the one the dashboard routes.
 func webhookTarget() caddyMatch {
-	return caddyMatch{VarsRegexp: map[string]caddyRegexp{requestURIPlaceholder: {Pattern: webhookURI}}}
+	return caddyMatch{Expression: uriMatches(webhookURI)}
 }
 
 // httpsRedirectRoute answers a request that arrived without TLS and matches match with a permanent

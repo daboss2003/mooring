@@ -1055,7 +1055,7 @@
               "type": ["string", "null"],
               "anyOf": [
                 {
-                  "enum": ["off", "recommend", "enforce", null]
+                  "enum": ["off", "recommend", "block", "enforce", null]
                 },
                 {
                   "maxLength": 0

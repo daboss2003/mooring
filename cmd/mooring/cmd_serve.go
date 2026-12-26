@@ -589,7 +589,22 @@ func cmdServe(args []string) error {
 	// the edge (non-Linux / no caddy), the edge isn't started — routes still save
 	// and apply once the edge is up. The supervisor is joined before db.Close.
 	edgeRoutes := edge.NewRouteStore(db)
+	// A stored path_guard_allow that doesn't validate is read as none, with a WARN.
+	edgeRoutes.SetLogger(log)
 	secLogs.followEdgeHosts(edgeRoutes.List) // the traffic baseline learns the hosts the edge serves
+	// Once per host: the paths apps served in the last 14 days that the path guard now answers 404 for.
+	// The hosts the edge claims besides the routes' are the ones its renderer claims.
+	serveGuardScanFor(cfg, secLogs, db, guardScanEdge{
+		routes: edgeRoutes.List,
+		certHosts: func() []string {
+			var hs []string
+			for _, h := range cfgStore.AllCertHosts() {
+				hs = append(hs, h.Hostname)
+			}
+			return hs
+		},
+		dashboard: cfg.AdminHostnameResolved(),
+	}, infraAlertsOf(alertStore), log)
 	selfHealStore := selfheal.NewStore(db)
 	scalingStore := scale.NewStore(db)
 	scalingStore.SetLogger(log)
@@ -768,28 +783,17 @@ func cmdServe(args []string) error {
 		}
 		if ok {
 			// Automated response refuses QUIC 0-RTT at the edge, so an address can't be spoofed in early
-			// data to get someone else blocked. Only a Caddy ≥ 2.11 takes the setting (an older one refuses
-			// the whole config), and it is read when the QUIC listener opens: fixed here, at boot.
-			if cfg.SecurityResponseMode() != siem.ResponseModeOff {
-				v, verr := edge.CaddyVersion(ctx, caddyBin())
-				switch {
-				case verr == nil && v.AtLeast(edge.MinCaddyVersion):
-					base.Refuse0RTT = true
-				case verr != nil:
-					why := "the running Caddy's version couldn't be read: " + verr.Error()
-					late.why0RTT.Store(&why)
-				default:
-					why := "the running Caddy is " + v.String() + ", older than " + edge.MinCaddyVersion.String() + "; run sudo mooring setup to upgrade it"
-					late.why0RTT.Store(&why)
-				}
-				if !base.Refuse0RTT {
-					log.Warn("automated response: automatic blocks are refused until the edge can refuse QUIC 0-RTT", "why", *late.why0RTT.Load())
-				}
-			}
-			// Trusted proxies refuse 0-RTT too (the edge needs Caddy ≥ 2.11 for them anyway).
-			late.set0RTT(base.Refuse0RTT || len(cfg.Edge.TrustedProxies) > 0, cfg.SecurityResponseMode())
+			// data to get someone else blocked. Asked for here, so the boot floor serves no HTTP/3 (Caddy
+			// applies the setting only when it opens the QUIC listener); rendered only while the running
+			// Caddy takes it (≥ 2.11: an older one refuses the whole config), which capsGate reads at boot
+			// and at every launch, deciding the caddyOK automatic blocks need with it (trusted proxies
+			// refuse 0-RTT too; the edge needs Caddy ≥ 2.11 for them anyway).
+			base.Refuse0RTT = cfg.SecurityResponseMode() != siem.ResponseModeOff
 			admin := edge.NewAdmin(base.AdminListen)
 			edgeRecon = edge.NewReconciler(edgeRoutes, admin, base, log)
+			// The path guard's access-log marker is rendered only while the running Caddy takes log_append.
+			capsGate := serveCaddyCaps(ctx, cfg, caddyBin(), late, log)
+			edgeRecon.SetCaddyCaps(capsGate.caps)
 			if blocker != nil {
 				edgeRecon.SetBlocklist(blocker.Snapshot)
 				edgeRecon.SetBlockDrop(func(p netip.Prefix, why string) {
@@ -865,16 +869,17 @@ func cmdServe(args []string) error {
 				return render
 			}
 			// A (re)launched Caddy boots on the route-less base config: push the full config again at once
-			// (an unchanged render would otherwise be skipped as already applied → 404 everywhere). On the
-			// same binary as before, that push already carries the wildcards. On a new one they wait until
-			// Sync has read which DNS plugins IT has — reading them runs the binary, which mustn't hold the
-			// routes back on a busy host — and a second push adds them.
+			// (an unchanged render would otherwise be skipped as already applied → 404 everywhere). On a
+			// binary whose version isn't read yet, the routes go first and again once it is read
+			// (edgeLaunchPush). On the same binary as before, that push already carries the wildcards. On
+			// a new one they wait until Sync has read which DNS plugins IT has — reading them runs the
+			// binary, which mustn't hold the routes back on a busy host — and a further push adds them.
 			sup.OnLaunch = func() {
 				var gen uint64
 				if dnsInstaller != nil {
 					gen = dnsInstaller.Launched()
 				}
-				edgeRecon.ReloadAfterRestart(ctx)
+				edgeLaunchPush(ctx, capsGate, caddyRunning(sup.PID(), caddyBin()), edgeRecon.ReloadAfterRestart)
 				if dnsInstaller == nil {
 					return
 				}

@@ -16,6 +16,7 @@ import (
 
 	"github.com/daboss2003/mooring/internal/audit"
 	"github.com/daboss2003/mooring/internal/blocklist"
+	"github.com/daboss2003/mooring/internal/config"
 	"github.com/daboss2003/mooring/internal/siem"
 )
 
@@ -41,7 +42,8 @@ var (
 	respStateFilter = []string{siem.ResponseRecommended, siem.ResponseApplied, siem.ResponseRefused,
 		siem.ResponseFailed, siem.ResponseDismissed, siem.ResponseExpired}
 	respModeLabels = map[string]string{
-		siem.ResponseModeOff: "Off", siem.ResponseModeRecommend: "Recommend", siem.ResponseModeEnforce: "Enforce",
+		siem.ResponseModeOff: "Off", siem.ResponseModeRecommend: "Recommend", siem.ResponseModeBlock: "Block",
+		siem.ResponseModeEnforce: "Enforce",
 	}
 	// respReasonCode is a reason or refusal code as stored: fixed words.
 	respReasonCode = regexp.MustCompile(`^[a-z0-9_]{1,40}$`)
@@ -379,7 +381,9 @@ func (s *Server) blockLives(ctx context.Context, look *blockLookup, rows []respR
 // respStatusView is the responder's state for the page header.
 type respStatusView struct {
 	Mode, ModeLabel           string
-	ConfigOff                 bool // the configured mode is off
+	ConfigOff                 bool        // the configured mode is off
+	OffWhy                    *respOffWhy // ConfigOff: the setting that turns it off, and where to change it
+	ModeDefault               bool        // the mode is block because security_logs.response.mode is unset
 	Paused, PausedLabel       string
 	PausedBy, PausedAt        string
 	Effective, EffectiveLabel string
@@ -388,6 +392,47 @@ type respStatusView struct {
 	BlocksFull, RevokesFull   bool
 	Revoker                   bool
 	Pauses                    []pauseOpt
+}
+
+// respOffWhy is the setting of the running config that turns automated response off, the first of
+// security logs, detection and the mode, and where to change it: config.yaml when the file sets it
+// (its value wins), the dashboard settings when they do, else either. The dashboard settings only
+// when this service has them; their Settings page only while settings_lock leaves the key editable
+// there (the root CLI always can).
+type respOffWhy struct {
+	Key, Value string // the key, and the value the command line names
+	Logs       bool   // security logs are off
+	Detection  bool   // detection is off
+	File       bool   // change it in config.yaml
+	Dashboard  bool   // change it in the dashboard settings
+	Page       bool   // the Settings page can change it
+}
+
+// respOffWhyOf is respOffWhy for the running config.
+func (s *Server) respOffWhyOf() *respOffWhy {
+	v := &respOffWhy{Key: "security_logs.response.mode", Value: siem.ResponseModeBlock}
+	switch {
+	case s.cfg != nil && !s.cfg.SecurityLogs.On():
+		v.Key, v.Value, v.Logs = "security_logs.enabled", "true", true
+	case s.cfg != nil && !s.cfg.SecurityDetectionOn():
+		v.Key, v.Value, v.Detection = "security_logs.detection.enabled", "true", true
+	}
+	v.File, v.Dashboard = true, s.settings.Store != nil
+	if src, ok := s.settings.Sources[v.Key]; ok && v.Dashboard {
+		switch src.Kind {
+		case config.SourceFile:
+			v.Dashboard = false
+		case config.SourceDashboard:
+			v.File = false
+		}
+	}
+	// The three keys are of the security tier: settings_lock security or all makes them read-only there.
+	lock := config.SettingsLockNone
+	if s.cfg != nil {
+		lock = s.cfg.SettingsLock
+	}
+	v.Page = v.Dashboard && lock != config.SettingsLockSecurity && lock != config.SettingsLockAll
+	return v
 }
 
 // pauseOpt is one pause button.
@@ -427,7 +472,7 @@ func respStatusOf(st siem.ResponseStatus, now time.Time) *respStatusView {
 		if st.Paused == siem.ResponseModeRecommend {
 			v.Pauses = append(v.Pauses, pauseOpt{Level: siem.ResponseModeOff, Label: "Pause all responses", Confirm: offConfirm})
 		}
-	case st.Mode == siem.ResponseModeEnforce:
+	case st.Mode == siem.ResponseModeEnforce || st.Mode == siem.ResponseModeBlock:
 		v.Pauses = append(v.Pauses,
 			pauseOpt{Level: siem.ResponseModeRecommend, Label: "Pause to recommend only"},
 			pauseOpt{Level: siem.ResponseModeOff, Label: "Pause all responses", Confirm: offConfirm})
@@ -548,6 +593,10 @@ func (s *Server) showResponses(w http.ResponseWriter, r *http.Request, status in
 		v.StatusErr, failed = "The response state could not be read. Mooring's log has the details.", true
 	} else {
 		v.Status = respStatusOf(st, now)
+		v.Status.ModeDefault = st.Mode == siem.ResponseModeBlock && s.cfg.SecurityResponseModeDefault()
+		if v.Status.ConfigOff {
+			v.Status.OffWhy = s.respOffWhyOf()
+		}
 	}
 	pending, err := s.responses.Responses(ctx, siem.ResponseFilter{States: []string{siem.ResponseRecommended}, Limit: respPendingMax + 1})
 	if err != nil {

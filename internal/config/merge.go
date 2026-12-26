@@ -33,7 +33,7 @@ func newMerge(fileRaw []byte, doc *document) *merge {
 	// Intentional: a file the index can't take (over yamldiag.MaxInput) sets every key — the document
 	// is not applied rather than applied over keys the file may set.
 	if ix, ierr := yamldiag.NewIndex(fileRaw); ierr == nil {
-		m.ix, m.fileSets = ix, ix.Has
+		m.ix, m.fileSets = ix, fileSetsFrom(fileRaw, ix)
 	}
 	return m
 }

@@ -33,7 +33,7 @@ func Parse(raw []byte) (*Definition, error) { return ParseNamed(raw, "mooring.ya
 // "mooring.staging.yaml").
 func ParseNamed(raw []byte, file string) (*Definition, error) {
 	var d Definition
-	if err := hardenAndDecode(raw, &d); err != nil {
+	if err := hardenAndDecode(raw, &d, true); err != nil {
 		return nil, explainRefusal(raw, file, reflect.TypeOf(d), err)
 	}
 	if err := d.validateEnvelope(); err != nil {
@@ -52,7 +52,7 @@ func ParseNamed(raw []byte, file string) (*Definition, error) {
 // and shows no excerpt: the operator never wrote that text, so its positions would point nowhere.
 func ParseStored(raw []byte) (*Definition, error) {
 	var d Definition
-	if err := hardenAndDecode(raw, &d); err != nil {
+	if err := hardenAndDecode(raw, &d, false); err != nil {
 		return nil, storedRefusal(err)
 	}
 	if err := d.validateEnvelope(); err != nil {
@@ -93,8 +93,9 @@ func PeekMetadata(raw []byte) (slug, name string) {
 	return strings.TrimSpace(m.Metadata.Slug), strings.TrimSpace(m.Metadata.Name)
 }
 
-// hardenAndDecode is the shared, type-agnostic parse pipeline for App + Host docs.
-func hardenAndDecode(raw []byte, target any) error {
+// hardenAndDecode is the shared, type-agnostic parse pipeline for App + Host docs. newInput adds the rules for a
+// file someone wrote (refuseTags); a canonical Mooring stored is read without them.
+func hardenAndDecode(raw []byte, target any, newInput bool) error {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return errors.New("empty definition")
 	}
@@ -124,7 +125,38 @@ func hardenAndDecode(raw []byte, target any) error {
 		// A second document that parses carries the position of its "---"; one that does not has none.
 		return &extraDocumentError{line: extra.Line, col: extra.Column}
 	}
+	// Intentional: new input only, and after the typed decode, so a file refused for another reason keeps that
+	// refusal. ParseStored reads Mooring's own canonicals, and yaml.Marshal writes a string that is not UTF-8 as
+	// !!binary: a definition stored from a file with a !!binary value, before tags were refused, must stay
+	// readable. Text a YAML parser reads can't produce such a string any other way, so a canonical of new input
+	// has no tag.
+	if newInput {
+		return refuseTags(&node)
+	}
 	return nil
+}
+
+// refuseTags refuses every explicit YAML tag but !!str (any spelling of tag:yaml.org,2002:str), on any node: a
+// tag makes a value mean something else than it reads (`path_guard: !!binary bm8=` is "no", `!!null [/x]` no
+// list). The non-specific tag `!` leaves no trace in the node; the decoder reads it as no tag.
+func refuseTags(n *yaml.Node) error {
+	if n.Style&yaml.TaggedStyle != 0 && n.Tag != "!!str" {
+		return refusedAt(n, yamldiag.KindSyntax, "YAML tags (%s) are not allowed in a definition: write the plain value instead", shownTag(n.Tag))
+	}
+	for _, c := range n.Content {
+		if err := refuseTags(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// shownTag is tag as a refusal shows it: a tag is the file's text, and %-escapes in it can carry any byte.
+func shownTag(tag string) string {
+	if len(tag) > 40 || strings.IndexFunc(tag, func(r rune) bool { return r <= ' ' || r > '~' }) >= 0 {
+		return "!tag"
+	}
+	return tag
 }
 
 // tier1Keys are the security/identity fields that live ONLY in the SSH-edited

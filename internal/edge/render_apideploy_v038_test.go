@@ -32,7 +32,7 @@ func apiBase() BaseConfig {
 // POST /api/v1/apps/{project}/deploy for an app slug, compared with the target as sent.
 const rdAPIDeployURI = `^/api/v1/apps/[a-z][a-z0-9-]{1,30}/deploy$`
 
-var rdAPIDeployMatch = map[string]rdRegexp{"{http.request.uri}": {Pattern: rdAPIDeployURI}}
+const rdAPIDeployMatch = `{http.request.uri}.matches("` + rdAPIDeployURI + `")`
 
 // apiDeployTargets are request targets on the dashboard hostname, with whether the API deploy route
 // passes a POST over HTTPS for them on from a peer inside the API ranges: only
@@ -118,7 +118,7 @@ func apiDeployRoute(t *testing.T, out []byte, adminHost, adminUpstream string, a
 			if !slicesAny(m.Host, func(h string) bool { return h == adminHost }) {
 				continue
 			}
-			if firstHook < 0 && reflect.DeepEqual(m.VarsRegexp, rdWebhookMatch) {
+			if firstHook < 0 && m.Expression == rdWebhookMatch {
 				firstHook = i
 			}
 			if m.RemoteIP == nil || reflect.DeepEqual(m.RemoteIP.Ranges, allow) {
@@ -129,7 +129,7 @@ func apiDeployRoute(t *testing.T, out []byte, adminHost, adminUpstream string, a
 			}
 			api = i
 			if len(m.Host) != 1 || len(r.sets) != 1 || !r.Terminal || len(m.Path) != 0 || m.ClientIP != nil || len(m.Header) != 0 || len(m.Not) != 0 ||
-				!reflect.DeepEqual(m.Method, []string{"POST"}) || m.Protocol != "https" || !reflect.DeepEqual(m.VarsRegexp, rdAPIDeployMatch) {
+				!reflect.DeepEqual(m.Method, []string{"POST"}) || m.Protocol != "https" || m.Expression != rdAPIDeployMatch {
 				t.Fatalf("route %d: API deploy matcher %+v", i, m)
 			}
 			for _, s := range m.RemoteIP.Ranges {
@@ -157,16 +157,16 @@ func TestRenderAPIDeployRouteShape(t *testing.T) {
 	base := apiBase()
 	base.Blocked = prefixes("198.51.100.9/32")
 	out := rdRender(t, base, []Route{rdRoute1("app.example.com", "", "172.18.0.5:8080")})
-	rs := rdRoutes(t, out) // dashboard redirect, dashboard, deny, API deploy, webhook redirect, webhook, app…
+	rs := rdRoutes(t, out) // ACME flag, dot-segment block, dashboard redirect, dashboard, deny, API deploy, webhook redirect, webhook, app…
 	want := `{"match":[{"host":["admin.example.com"],"remote_ip":{"ranges":["198.51.100.0/24","2001:db8:cc::/48"]},` +
-		`"method":["POST"],"protocol":"https","vars_regexp":{"{http.request.uri}":{"pattern":"^/api/v1/apps/[a-z][a-z0-9-]{1,30}/deploy$"}}}],` +
+		`"method":["POST"],"protocol":"https","expression":"{http.request.uri}.matches(\"^/api/v1/apps/[a-z][a-z0-9-]{1,30}/deploy$\")"}],` +
 		`"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"127.0.0.1:9001"}],` +
 		`"headers":{"request":{"set":{"X-Forwarded-For":["{http.request.remote.host}"]}}}}],"terminal":true}`
-	if got := toJSON(rs[3]); got != want {
+	if got := toJSON(rs[5]); got != want {
 		t.Errorf("API deploy route =\n%s\nwant\n%s", got, want)
 	}
-	if got := apiDeployRoute(t, out, "admin.example.com", "127.0.0.1:9001", []string{"203.0.113.0/24", "2001:db8:aaaa::/48", "192.0.2.5/32"}); got != 3 {
-		t.Errorf("API deploy route at %d, want 3", got)
+	if got := apiDeployRoute(t, out, "admin.example.com", "127.0.0.1:9001", []string{"203.0.113.0/24", "2001:db8:aaaa::/48", "192.0.2.5/32"}); got != 5 {
+		t.Errorf("API deploy route at %d, want 5", got)
 	}
 	rdDashboardInvariants(t, out, "admin.example.com", "127.0.0.1:9001")
 	checkRedirectInvariants(t, out)
@@ -177,15 +177,16 @@ func TestRenderAPIDeployRouteShape(t *testing.T) {
 	plain := base
 	plain.APIDeployRanges = nil
 	without := rdRoutes(t, rdRender(t, plain, []Route{rdRoute1("app.example.com", "", "172.18.0.5:8080")}))
-	if a, b := toJSON(append(rs[:3:3], rs[4:]...)), toJSON(without); a != b {
+	if a, b := toJSON(append(rs[:5:5], rs[6:]...)), toJSON(without); a != b {
 		t.Errorf("the API ranges must add one route and change nothing else:\n%s\n%s", a, b)
 	}
 }
 
 // Abuse test: from a peer inside the API ranges the dashboard receives exactly a POST over HTTPS for
 // /api/v1/apps/<slug>/deploy as sent; any other method, target, scheme, or a peer outside the ranges is
-// answered as before (the edge's 404, or for plain http Caddy's own redirect). A blocked address gets its
-// 403 first; forwarded headers and a trusted proxy's client address change nothing (the TCP peer decides).
+// answered as before (the edge's 404, or for plain http Caddy's own redirect; the dot-segment block's 404
+// for a target it matches, from every peer). A blocked address gets its 403 first; forwarded headers and a
+// trusted proxy's client address change nothing (the TCP peer decides).
 func TestRenderAPIDeployAbusePaths(t *testing.T) {
 	const allowed, outside, blocked = "203.0.113.7", "192.0.2.200", "198.51.100.9"
 	for _, trusted := range []bool{false, true} {
@@ -201,22 +202,26 @@ func TestRenderAPIDeployAbusePaths(t *testing.T) {
 		proxied := 0
 		for _, c := range apiDeployTargets {
 			host := rdTargetHost(t, c.target, "admin.example.com")
+			other := "default"
+			if guardTraversalRe.MatchString(rdRequestURI(t, c.target)) {
+				other = "404" // the dot-segment block, before the API deploy route
+			}
 			for _, peer := range []string{"198.51.100.77", "2001:db8:cc::5"} {
 				q := rdReq{host: host, path: c.target, method: "POST", tls: true, peer: peer}
 				got := rdServe(t, out, q)
-				if c.proxied != (got.kind == "proxy") || (c.proxied && (got.route != api || got.dial != "127.0.0.1:9001")) || (!c.proxied && got.kind != "default") {
+				if c.proxied != (got.kind == "proxy") || (c.proxied && (got.route != api || got.dial != "127.0.0.1:9001")) || (!c.proxied && got.kind != other) {
 					t.Errorf("trusted=%v POST %s from %s: got %s %s (route %d), proxied want %v", trusted, c.target, peer, got.kind, got.dial, got.route, c.proxied)
 				}
 				// Plain http: no route of its own, so the answer is the one without the API ranges.
 				q.tls = false
-				if got := rdServe(t, out, q); got.kind != "default" {
+				if got := rdServe(t, out, q); got.kind != other {
 					t.Errorf("trusted=%v http POST %s from %s: got %s (route %d), want the default answer", trusted, c.target, peer, got.kind, got.route)
 				}
 				q.tls = true
 				// Another method reaches nothing.
 				for _, method := range []string{"GET", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "post"} {
 					q.method = method
-					if got := rdServe(t, out, q); got.kind != "default" {
+					if got := rdServe(t, out, q); got.kind != other {
 						t.Errorf("trusted=%v %s %s: got %s (route %d)", trusted, method, c.target, got.kind, got.route)
 					}
 				}
@@ -236,20 +241,27 @@ func TestRenderAPIDeployAbusePaths(t *testing.T) {
 				if trusted {
 					q.peer = "2001:db8:dd::1" // a trusted proxy reporting a client inside the ranges
 				}
-				if got := rdServe(t, out, q); got.kind != "default" {
+				if got := rdServe(t, out, q); got.kind != other {
 					t.Errorf("trusted=%v POST %s from %s (client %q): got %s (route %d)", trusted, c.target, q.peer, client, got.kind, got.route)
 				}
 			}
-			// A blocked address inside the ranges gets its 403 first, over both schemes.
+			// A blocked address inside the ranges gets its 403 first, over both schemes; a target the
+			// dot-segment block takes gets its 404, which comes before every other route.
+			wantBlocked := "403"
+			if other == "404" {
+				wantBlocked = "404"
+			}
 			for _, tls := range []bool{true, false} {
-				if got := rdServe(t, out, rdReq{host: host, path: c.target, method: "POST", tls: tls, peer: blocked}); got.kind != "403" {
-					t.Errorf("trusted=%v tls=%v blocked POST %s: got %s", trusted, tls, c.target, got.kind)
+				if got := rdServe(t, out, rdReq{host: host, path: c.target, method: "POST", tls: tls, peer: blocked}); got.kind != wantBlocked {
+					t.Errorf("trusted=%v tls=%v blocked POST %s: got %s, want %s", trusted, tls, c.target, got.kind, wantBlocked)
 				}
 			}
-			// The allowlisted peer keeps the allowlisted route (its own hostname only).
+			// The allowlisted peer keeps the allowlisted route (its own hostname only), after the ACME flag
+			// and the dot-segment block.
 			if host == "admin.example.com" {
-				if got := rdServe(t, out, rdReq{host: host, path: c.target, method: "POST", tls: true, peer: allowed}); got.kind != "proxy" || got.route != 1 {
-					t.Errorf("trusted=%v allowlisted POST %s: got %s (route %d), want the allowlisted route", trusted, c.target, got.kind, got.route)
+				got := rdServe(t, out, rdReq{host: host, path: c.target, method: "POST", tls: true, peer: allowed})
+				if (other == "404" && (got.kind != "404" || got.route != 1)) || (other != "404" && (got.kind != "proxy" || got.route != 3)) {
+					t.Errorf("trusted=%v allowlisted POST %s: got %s (route %d), want the allowlisted route or the dot-segment block", trusted, c.target, got.kind, got.route)
 				}
 			}
 		}

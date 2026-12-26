@@ -11,8 +11,8 @@ import (
 // world-ish and stored unencrypted). Returns a reason + true on a hit.
 func LiteralSecretLint(body []byte) (string, bool) {
 	s := string(body)
-	if strings.Contains(s, "-----BEGIN") && privKeyRe.MatchString(s) {
-		return "contains a PEM private key — bind it as {{hm.secret:KEY}} instead of pasting it", true
+	if strings.Contains(s, "BEGIN") && privKeyRe.MatchString(s) {
+		return "contains a private key — bind it as {{hm.secret:KEY}} instead of pasting it", true
 	}
 	for _, m := range tokenMarkers {
 		if strings.Contains(s, m.needle) {
@@ -33,7 +33,12 @@ func LiteralSecretLint(body []byte) (string, bool) {
 // almost always a secret, even when it isn't high-entropy.
 var urlCredsRe = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:[^/\s@]+@`)
 
-var privKeyRe = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+// privKeyRe matches the first line of a private key: PEM (any type, OpenSSH's included), PGP's armour and SSH2's
+// (RFC 4716, ssh.com's).
+var privKeyRe = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|---- BEGIN SSH2 [A-Z0-9 ]*PRIVATE KEY ----`)
+
+// HasPrivateKey reports whether b holds a private-key header (privKeyRe).
+func HasPrivateKey(b []byte) bool { return privKeyRe.Match(b) }
 
 var tokenMarkers = []struct{ needle, what string }{
 	{"AKIA", "AWS access key id"},

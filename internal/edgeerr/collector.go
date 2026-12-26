@@ -64,11 +64,17 @@ func (c *Collector) Ingest(line []byte) {
 }
 
 // IngestRecord records an ALREADY-PARSED access record — so a caller that also feeds the metrics
-// collector can json-parse each access-log line only once. Non-error responses (< 400) and requests
-// whose Host resolves to no route are dropped (never recorded against a service). An error through a
-// catch-all route is recorded under the route's own *.apex name, so its tenant names are one route.
+// collector can json-parse each access-log line only once. Non-error responses (< 400), the edge's
+// own path-guard 404s (rec.Guard) and requests whose Host resolves to no route are dropped (never
+// recorded against a service). An error through a catch-all route is recorded under the route's own
+// *.apex name, so its tenant names are one route.
 func (c *Collector) IngestRecord(rec edgemetrics.AccessRecord) {
 	if rec.Status < 400 {
+		return
+	}
+	if rec.Guard {
+		// Intentional: the edge's path guard answered this 404 itself; it is no error of the app's. The
+		// security logs keep it (edge.guarded_path).
 		return
 	}
 	// host is the route's: the normalized Host (a case-variant Host is one route), or a catch-all's *.apex.

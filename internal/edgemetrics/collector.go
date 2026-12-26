@@ -45,6 +45,11 @@ func (c *Collector) IngestRecord(rec AccessRecord) {
 		// double the request rate and pull p95 down, so the redirect is no sample of the service.
 		return
 	}
+	if rec.Guard {
+		// Intentional: the edge's path guard answered this 404 itself and the app never saw the request;
+		// a scanner's probes must not scale the service or count as its traffic. The security logs keep it.
+		return
+	}
 	key, ok := c.idx.Lookup(rec.Host, rec.Path)
 	if !ok {
 		return

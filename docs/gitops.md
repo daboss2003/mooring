@@ -312,7 +312,9 @@ nothing is written; the app's state is `update_blocked`, and **Deploy history** 
    in. `docker-compose.yml`, `.dockerignore` and `.mooring` at the root, and anything under them,
    are left out. Mooring writes the root `.dockerignore` itself
    ([files and modes](./config-files-and-secrets.md#files-and-modes)). A symbolic link in the app's
-   directory on the path of a file fails the deploy.
+   directory on the path of a file fails the deploy. For a `static` service without a build step,
+   the log warns about the `.env` files, SQL dumps and private keys it serves
+   ([Static files served as committed](./app-guide.md#static-files-served-as-committed)).
 4. Builds every service that has a `build` block, [scheduled services](./scheduled-tasks.md)
    included. The log has one line per image: its id, when it was created, and whether this deploy
    built it or it was unchanged. On a server with 2 CPUs or fewer, images are built one at a time;
@@ -616,8 +618,21 @@ Success: the log ends with `deployed <commit>` and that entry is marked **(curre
 - A rollback runs the same steps as a deploy, for the older commit, the
   [stop of conflicting containers](#what-a-deploy-does) included. Build services are built again
   from that commit; image services reuse their image.
-- A rollback checks the older `mooring.yaml` as a deploy does. A version that breaks a
-  [volume rule](./definition-file.md#volumes) is refused.
+- A rollback reads the older commit's `mooring.yaml` as new input and checks it as a deploy does.
+  A version that breaks a [volume rule](./definition-file.md#volumes), has a YAML tag
+  ([File rules](./definition-file.md#file-rules)) or a refused `build.dir` or `build.output`
+  ([Build paths](./definition-file.md#build-paths)) is refused, and the app is marked
+  `update_blocked`:
+
+  ```text
+  $ rollback shop → a3d910b93122
+  mooring.yaml:2:7: YAML tags (!custom) are not allowed in a definition: write the plain value instead
+    1 | apiVersion: mooring/v1
+    2 | kind: !custom App
+      |       ^
+
+  [failed: mooring.yaml:2:7: YAML tags (!custom) are not allowed in a definition: write the plain value instead]
+  ```
 - Only git deploys can be rolled back to. A dashboard change such as a scaling edit is listed but
   has no commit.
 - A rollback turns auto-deploy off for the app and pauses API deploys; see
@@ -740,7 +755,7 @@ Each line is masked before it is written. These are replaced with `[redacted]`:
   the deploy started.
 - Text shaped like a credential, as in the messages of the
   [security logs](./security-logs.md#secrets): JSON Web Tokens, `Bearer` and `Basic` credentials,
-  PEM private keys, AWS access key IDs, GitHub, Slack and Stripe live keys, the password in a URL,
+  PEM and PGP private keys, AWS access key IDs, GitHub, Slack and Stripe live keys, the password in a URL,
   and the value of a `key=value`, `key: value` or `"key":"value"` pair whose key is a secret name.
 
 The value of a pair whose key names personal data is replaced too: by its hash (`h:` and 16 hex

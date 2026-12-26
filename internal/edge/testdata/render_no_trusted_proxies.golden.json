@@ -49,6 +49,34 @@
             {
               "match": [
                 {
+                  "protocol": "http",
+                  "expression": "{http.request.uri}.matches(\"^/\\\\.well-known/acme-challenge/[A-Za-z0-9_-]+$\")"
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "vars",
+                  "mooring_acme_challenge": "1"
+                }
+              ]
+            },
+            {
+              "match": [
+                {
+                  "expression": "{http.request.uri}.matches(\"(?i)^(?:[^/*]|\\\\*.|[^?]*(?:[/\\\\\\\\]|%2f|%5c)(?:\\\\.|%2e){1,2}(?:[;\\\\\\\\]|%3b|%5c))\")"
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 404
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
                   "host": [
                     "admin.example.com"
                   ],
@@ -61,10 +89,10 @@
                   "protocol": "http",
                   "not": [
                     {
-                      "vars_regexp": {
-                        "{http.request.uri}": {
-                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
-                        }
+                      "vars": {
+                        "mooring_acme_challenge": [
+                          "1"
+                        ]
                       }
                     }
                   ]
@@ -125,17 +153,13 @@
                     "admin.example.com"
                   ],
                   "protocol": "http",
-                  "vars_regexp": {
-                    "{http.request.uri}": {
-                      "pattern": "^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$"
-                    }
-                  },
+                  "expression": "{http.request.uri}.matches(\"^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$\")",
                   "not": [
                     {
-                      "vars_regexp": {
-                        "{http.request.uri}": {
-                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
-                        }
+                      "vars": {
+                        "mooring_acme_challenge": [
+                          "1"
+                        ]
                       }
                     }
                   ]
@@ -163,11 +187,7 @@
                   "method": [
                     "POST"
                   ],
-                  "vars_regexp": {
-                    "{http.request.uri}": {
-                      "pattern": "^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$"
-                    }
-                  }
+                  "expression": "{http.request.uri}.matches(\"^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$\")"
                 }
               ],
               "handle": [
@@ -197,13 +217,40 @@
                   "host": [
                     "shop.example.com"
                   ],
+                  "path_regexp": {
+                    "pattern": "(?i)(?:[/\\\\]\\.|\\.(?:sql(?:\\.(?:gz|bz2|xz|zst|zip|7z))?|dump|bak|backup|old|orig|swp|swo|sqlite3?|db)(?:[/;\\x00]|$)|[^/~]~(?:[/;\\x00]|$)|[/\\\\](?:mooring|(?:docker-)?compose)[^/]*\\.ya?ml(?:[/;\\x00]|$)|[/\\\\]id_(?:rsa|dsa|ecdsa|ed25519)(?:[/;\\x00]|$))"
+                  },
+                  "not": [
+                    {
+                      "path": [
+                        "/.well-known",
+                        "/.well-known/*"
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 404
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "shop.example.com"
+                  ],
                   "protocol": "http",
                   "not": [
                     {
-                      "vars_regexp": {
-                        "{http.request.uri}": {
-                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
-                        }
+                      "vars": {
+                        "mooring_acme_challenge": [
+                          "1"
+                        ]
                       }
                     }
                   ]
@@ -298,13 +345,44 @@
                     "/socket.io",
                     "/socket.io/*"
                   ],
+                  "path_regexp": {
+                    "pattern": "(?i)(?:[/\\\\]\\.|\\.(?:sql(?:\\.(?:gz|bz2|xz|zst|zip|7z))?|dump|bak|backup|old|orig|swp|swo|sqlite3?|db)(?:[/;\\x00]|$)|[^/~]~(?:[/;\\x00]|$)|[/\\\\](?:mooring|(?:docker-)?compose)[^/]*\\.ya?ml(?:[/;\\x00]|$)|[/\\\\]id_(?:rsa|dsa|ecdsa|ed25519)(?:[/;\\x00]|$))"
+                  },
+                  "not": [
+                    {
+                      "path": [
+                        "/.well-known",
+                        "/.well-known/*"
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 404
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "api.apps.example.com"
+                  ],
+                  "path": [
+                    "/socket.io",
+                    "/socket.io/*"
+                  ],
                   "protocol": "http",
                   "not": [
                     {
-                      "vars_regexp": {
-                        "{http.request.uri}": {
-                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
-                        }
+                      "vars": {
+                        "mooring_acme_challenge": [
+                          "1"
+                        ]
                       }
                     }
                   ]
@@ -376,13 +454,40 @@
                   "host": [
                     "api.apps.example.com"
                   ],
+                  "path_regexp": {
+                    "pattern": "(?i)(?:[/\\\\]\\.|\\.(?:sql(?:\\.(?:gz|bz2|xz|zst|zip|7z))?|dump|bak|backup|old|orig|swp|swo|sqlite3?|db)(?:[/;\\x00]|$)|[^/~]~(?:[/;\\x00]|$)|[/\\\\](?:mooring|(?:docker-)?compose)[^/]*\\.ya?ml(?:[/;\\x00]|$)|[/\\\\]id_(?:rsa|dsa|ecdsa|ed25519)(?:[/;\\x00]|$))"
+                  },
+                  "not": [
+                    {
+                      "path": [
+                        "/.well-known",
+                        "/.well-known/*"
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 404
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "api.apps.example.com"
+                  ],
                   "protocol": "http",
                   "not": [
                     {
-                      "vars_regexp": {
-                        "{http.request.uri}": {
-                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
-                        }
+                      "vars": {
+                        "mooring_acme_challenge": [
+                          "1"
+                        ]
                       }
                     }
                   ]
@@ -452,13 +557,40 @@
                   "host": [
                     "vault.lan"
                   ],
+                  "path_regexp": {
+                    "pattern": "(?i)(?:[/\\\\]\\.|\\.(?:sql(?:\\.(?:gz|bz2|xz|zst|zip|7z))?|dump|bak|backup|old|orig|swp|swo|sqlite3?|db)(?:[/;\\x00]|$)|[^/~]~(?:[/;\\x00]|$)|[/\\\\](?:mooring|(?:docker-)?compose)[^/]*\\.ya?ml(?:[/;\\x00]|$)|[/\\\\]id_(?:rsa|dsa|ecdsa|ed25519)(?:[/;\\x00]|$))"
+                  },
+                  "not": [
+                    {
+                      "path": [
+                        "/.well-known",
+                        "/.well-known/*"
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 404
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "vault.lan"
+                  ],
                   "protocol": "http",
                   "not": [
                     {
-                      "vars_regexp": {
-                        "{http.request.uri}": {
-                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
-                        }
+                      "vars": {
+                        "mooring_acme_challenge": [
+                          "1"
+                        ]
                       }
                     }
                   ]
@@ -518,13 +650,40 @@
                   "host": [
                     "down.example.com"
                   ],
+                  "path_regexp": {
+                    "pattern": "(?i)(?:[/\\\\]\\.|\\.(?:sql(?:\\.(?:gz|bz2|xz|zst|zip|7z))?|dump|bak|backup|old|orig|swp|swo|sqlite3?|db)(?:[/;\\x00]|$)|[^/~]~(?:[/;\\x00]|$)|[/\\\\](?:mooring|(?:docker-)?compose)[^/]*\\.ya?ml(?:[/;\\x00]|$)|[/\\\\]id_(?:rsa|dsa|ecdsa|ed25519)(?:[/;\\x00]|$))"
+                  },
+                  "not": [
+                    {
+                      "path": [
+                        "/.well-known",
+                        "/.well-known/*"
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 404
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "down.example.com"
+                  ],
                   "protocol": "http",
                   "not": [
                     {
-                      "vars_regexp": {
-                        "{http.request.uri}": {
-                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
-                        }
+                      "vars": {
+                        "mooring_acme_challenge": [
+                          "1"
+                        ]
                       }
                     }
                   ]
@@ -717,6 +876,34 @@
             {
               "match": [
                 {
+                  "protocol": "http",
+                  "expression": "{http.request.uri}.matches(\"^/\\\\.well-known/acme-challenge/[A-Za-z0-9_-]+$\")"
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "vars",
+                  "mooring_acme_challenge": "1"
+                }
+              ]
+            },
+            {
+              "match": [
+                {
+                  "expression": "{http.request.uri}.matches(\"(?i)^(?:[^/*]|\\\\*.|[^?]*(?:[/\\\\\\\\]|%2f|%5c)(?:\\\\.|%2e){1,2}(?:[;\\\\\\\\]|%3b|%5c))\")"
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 404
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
                   "host": [
                     "admin.example.com"
                   ],
@@ -729,10 +916,10 @@
                   "protocol": "http",
                   "not": [
                     {
-                      "vars_regexp": {
-                        "{http.request.uri}": {
-                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
-                        }
+                      "vars": {
+                        "mooring_acme_challenge": [
+                          "1"
+                        ]
                       }
                     }
                   ]
@@ -793,17 +980,13 @@
                     "admin.example.com"
                   ],
                   "protocol": "http",
-                  "vars_regexp": {
-                    "{http.request.uri}": {
-                      "pattern": "^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$"
-                    }
-                  },
+                  "expression": "{http.request.uri}.matches(\"^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$\")",
                   "not": [
                     {
-                      "vars_regexp": {
-                        "{http.request.uri}": {
-                          "pattern": "^/\\.well-known/acme-challenge/[A-Za-z0-9_-]+$"
-                        }
+                      "vars": {
+                        "mooring_acme_challenge": [
+                          "1"
+                        ]
                       }
                     }
                   ]
@@ -831,11 +1014,7 @@
                   "method": [
                     "POST"
                   ],
-                  "vars_regexp": {
-                    "{http.request.uri}": {
-                      "pattern": "^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$"
-                    }
-                  }
+                  "expression": "{http.request.uri}.matches(\"^/webhook/(pr/)?[A-Za-z0-9_-]{16,128}$\")"
                 }
               ],
               "handle": [

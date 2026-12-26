@@ -514,6 +514,11 @@ bytes, and fields past the 64th, are left out.
 - `http.request` also has `fetch_site` when the request has a `Sec-Fetch-Site` header with a value
   browsers send: `cross-site`, `same-origin`, `same-site` or `none` (letter case and surrounding
   spaces ignored). Another value is not stored.
+- `http.request` has `guard: true` (a boolean) when the edge's
+  [path guard](./edge-and-tls.md#path-guard) answered the request with `404`: the access-log line
+  has the top-level field `mooring_guard` with the string `"1"`, which the edge writes with Caddy
+  2.8.0 or later. A request header or response header of that name, or the field anywhere else in
+  the line, does not set it. The `path` is stored as sent. Search: `kind:http.request f.guard:true`.
 - A `sudo.command` event has `ambiguous: true`, at `warn`, without `command`, `target_user` or the
   directory, when the line's fields are out of sudo's order (TTY, PWD, USER, GROUP, ENV, COMMAND),
   repeated or unknown, as with a directory named `/tmp/COMMAND=x`.
@@ -567,7 +572,7 @@ are redacted.
 
 In messages and text fields the following are also redacted:
 
-- JSON Web Tokens, `Bearer` and `Basic` credentials, PEM private keys, AWS access key IDs, GitHub,
+- JSON Web Tokens, `Bearer` and `Basic` credentials, PEM and PGP private keys, AWS access key IDs, GitHub,
   Slack and Stripe live keys, and the password in a URL (`scheme://user:password@host`);
 - the value of a `key=value`, `key: value` or `"key":"value"` pair whose key is a secret name;
 - such pairs inside a percent-encoded value (`?variables=%7B%22password%22%3A%22…%22%7D`), which

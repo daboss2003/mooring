@@ -50,8 +50,8 @@ type SecurityLogsPatterns struct {
 	ExcludeApps   []string `yaml:"exclude_apps"`
 }
 
-// SecurityLogsResponse is automated response (needs detection): Mode "" or "off" (default),
-// "recommend" or "enforce"; the hourly caps on automatic blocks (default 60, 1–1000) and session
+// SecurityLogsResponse is automated response (needs detection): Mode "off", "recommend", "block"
+// or "enforce" ("" = block); the hourly caps on automatic blocks (default 60, 1–1000) and session
 // revokes (default 3, 1–100); MaxBlockDuration, the longest automatic block a repeat reaches
 // (default 24h, 1h–7d).
 type SecurityLogsResponse struct {
@@ -247,17 +247,25 @@ func (p SecurityLogsPatterns) MaxCPUPercentOrDefault() int {
 }
 
 // SecurityResponseMode is the automated-response mode in force: siem.ResponseModeOff ("off") when
-// detection is off or the mode is unset, else the configured "recommend" or "enforce" (Validate
-// refuses any other value).
+// detection is off or the mode is "off", siem.ResponseModeBlock ("block") when it is unset, else the
+// configured "recommend", "block" or "enforce" (Validate refuses any other value).
 func (c *Config) SecurityResponseMode() string {
 	if !c.SecurityDetectionOn() {
 		return "off"
 	}
 	switch m := c.SecurityLogs.Response.Mode; m {
-	case "recommend", "enforce":
+	case "":
+		return "block"
+	case "recommend", "block", "enforce":
 		return m
 	}
 	return "off"
+}
+
+// SecurityResponseModeDefault reports whether the mode in force is the default: detection is on and
+// security_logs.response.mode is unset, so automated response runs in block mode.
+func (c *Config) SecurityResponseModeDefault() bool {
+	return c.SecurityDetectionOn() && c.SecurityLogs.Response.Mode == ""
 }
 
 // MaxBlocksPerHourOrDefault is MaxBlocksPerHour clamped (unset → the default).

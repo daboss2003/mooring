@@ -49,8 +49,9 @@ Data sources:
 - Requests through a [catch-all route](./edge-certificates.md#catch-all-routes) count for the
   route's service while the edge serves the route (its base domain has `dns01` and
   `catch_all: true`).
-- The edge's own `http://` to `https://` redirects and the `403` answers to
-  [blocked addresses](./edge-and-tls.md#requests-from-blocked-addresses) are not counted.
+- The edge's own `http://` to `https://` redirects, the `403` answers to
+  [blocked addresses](./edge-and-tls.md#requests-from-blocked-addresses) and the `404` answers of
+  the [path guard](./edge-and-tls.md#path-guard) (with Caddy 2.8.0 or later) are not counted.
 - Mooring checks the access log when it starts and 2 seconds after each minute. A minute is measured
   only when a check at or before the minute's start found the log on, every check from then until the
   first check that started after the minute ended found it on, and no two checks in a row were more

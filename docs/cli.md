@@ -364,7 +364,7 @@ is loaded:
 
 | Name | Checks | Can `fail` |
 |---|---|---|
-| `caddy` | The Caddy the edge runs: the Mooring-installed build `<data_dir>/bin/caddy` when it is a recorded build, else the system `caddy`. Missing fails. Older than 2.11 fails with `edge.trusted_proxies`, a `dns01` block or `catch_all`. Skipped with `edge.mode: external`. | yes |
+| `caddy` | The Caddy the edge runs: the Mooring-installed build `<data_dir>/bin/caddy` when it is a recorded build, else the system `caddy`. Missing fails. Older than 2.11 fails with `edge.trusted_proxies`, a `dns01` block, `catch_all`, or `security_logs.response.mode` set to `recommend`, `block` or `enforce` while detection runs; it warns when the mode is not set and detection is on (`… automatic blocks are refused until the edge runs Caddy 2.11.0 or newer (security_logs.response.mode is block by default)`). Skipped with `edge.mode: external`. | yes |
 | `caddy (system)` | The system `caddy` older than 2.11 while the edge runs the Mooring-installed build. | no |
 | `caddy conflict` | An enabled or running distribution `caddy.service`. | yes |
 | `dns plugin <provider>` | The Caddy DNS plugin of each `dns01` provider. An unknown provider fails; a missing plugin fails when `caddyserver.com:443` is unreachable. | yes |
@@ -468,7 +468,12 @@ With `edge.mode: managed`, doctor reads the routes, cert bindings and API tokens
 | `api deploy` | ok | `POST /api/v1/apps/<app>/deploy through <host> is open at the edge to <ranges> (the address ranges of active API tokens with deploy:write; each request still needs its token)` | — |
 | `api deploy` | ok | `no active API token has deploy:write: POST /api/v1/apps/<app>/deploy through <host> is open only to ip_allowlist` | — |
 | `edge hosts` | skip | `could not read <data_dir>/mooring.db: …` | `run doctor with sudo` |
+| `edge hosts` | skip | `<data_dir>/mooring.db is from an older version of Mooring (schema version N; this version's is M): the service upgrades it when it starts, and these checks need it` | `start the service (sudo systemctl restart mooring), then run doctor again` |
+| `edge hosts` | skip | `<data_dir>/mooring.db: the database has not been set up yet; the service sets it up at its next start` | `start the service (sudo systemctl restart mooring), then run doctor again` |
 
+- Before the service has upgraded `mooring.db` to this version (after a package upgrade, until
+  the next start), or set it up, the `edge host` and `api deploy` lines are replaced by one
+  `edge hosts` skip line.
 - One `edge host` line for each hostname the edge leaves out
   ([Hostnames the edge leaves out](./edge-and-tls.md#hostnames-the-edge-leaves-out)). `<reason>` is
   `is the dashboard hostname`, with the fix
@@ -526,7 +531,7 @@ What `--yes` does:
 |---|---|---|
 | Install `caddy` | No `caddy` on `PATH`. Managed edge only. | Adds Caddy's apt repository and installs the package. A failed install stops setup. |
 | Upgrade `caddy` | The system `caddy` is older than 2.11. Managed edge only. | Upgrades from the same repository. On failure setup warns, keeps the current `caddy` and goes on. |
-| Install a Caddy build | A `dns01` plugin is missing, or Caddy is older than 2.11 and a setting needs 2.11, or the file at `<data_dir>/bin/caddy` is not a recorded build. | Downloads a build from `caddyserver.com` to `<data_dir>/bin/caddy` after checking it ([The Caddy build with the DNS plugin](./edge-certificates.md#the-caddy-build-with-the-dns-plugin)). With `edge.caddy_sha256` set, a download with another SHA-256 is not installed ([Pin the download](./edge-certificates.md#pin-the-download)). |
+| Install a Caddy build | A `dns01` plugin is missing, or Caddy is older than 2.11 (after the upgrade step) and a setting needs 2.11 or `security_logs.response.mode` is not set while detection is on, or the file at `<data_dir>/bin/caddy` is not a recorded build. | Downloads a build from `caddyserver.com` to `<data_dir>/bin/caddy` after checking it ([The Caddy build with the DNS plugin](./edge-certificates.md#the-caddy-build-with-the-dns-plugin)). With `edge.caddy_sha256` set, a download with another SHA-256 is not installed ([Pin the download](./edge-certificates.md#pin-the-download)). |
 | Install `nginx` | `--l4`. Managed edge only. | Installs `nginx` and `libnginx-mod-stream`. |
 | Disable units | Managed edge only. | Disables the distribution's `caddy` and `nginx` services. |
 | Install `nftables` | `/usr/sbin/nft` is missing, `mooring-loopback-guard.service` is installed, and the loopback guard is to be loaded. `apt-get` only. Without the unit there is no such step, and the loopback guard step warns `mooring-loopback-guard.service isn't installed: …`. | `apt-get install -y nftables`. On failure setup warns and goes on. |
