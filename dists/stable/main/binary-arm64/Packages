@@ -1,0 +1,18 @@
+Package: mooring
+Priority: optional
+Section: 
+Installed-Size: 24490
+Maintainer: Samson Olawale Oluwafemi <samsonoluwafemi203@gmail.com>
+Architecture: arm64
+Version: 0.42.0
+Suggests: caddy, nginx, libnginx-mod-stream
+Filename: pool/main/m/mooring/mooring_0.42.0_linux_arm64.deb
+Size: 10176966
+MD5sum: c4a6aa9f4b46de8cbab676d39652318f
+SHA1: 46ab60c1bcb3df021dfe2e0263d1dbd63f9a3ab7
+SHA256: baf662de72ac54192633efb1a336042749da119d2cf6902816026644a79b6799
+SHA512: 1956a5ed1101c603609bb951e5dfa8f4dcf7536700c05fa0b300b9b9314c8bfe5951f3bef3ebfce047b000959067242a32ab69077c91911e4225dd9a00edb343
+Description: Security-first self-hosted ops dashboard. Run your apps on your own server
+ with automatic HTTPS, monitoring, and safe deploys — managed from one dashboard.
+Homepage: https://github.com/daboss2003/mooring
+
